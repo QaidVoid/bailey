@@ -1885,9 +1885,21 @@ fn build_isolation_plan(
 
     let mut binds = Vec::new();
     let mut links = Vec::new();
-    let mut roots: Vec<PathBuf> = Vec::new();
+    // Each bound directory as its host source and where it lands. A path
+    // beneath one arrives through it, but only at the root's landing spot: a
+    // grant relocated anywhere else, such as a generated `resolv.conf`
+    // staged under a granted `/run`, still needs a bind of its own.
+    let mut roots: Vec<(PathBuf, PathBuf)> = Vec::new();
     for path in paths {
-        if roots.iter().any(|root| path.starts_with(root)) {
+        let at = relocation
+            .get(&path)
+            .cloned()
+            .unwrap_or_else(|| path.clone());
+        let arrives = roots.iter().any(|(source, landed)| {
+            path.strip_prefix(source)
+                .is_ok_and(|rest| landed.join(rest) == at)
+        });
+        if arrives {
             continue;
         }
         let meta = match probe_grant(&path)? {
@@ -1922,18 +1934,18 @@ fn build_isolation_plan(
         }
         let is_dir = meta.is_dir();
         if is_dir {
-            roots.push(path.clone());
+            roots.push((path.clone(), at.clone()));
         }
-        let at = relocation
-            .get(&path)
-            .cloned()
-            .unwrap_or_else(|| path.clone());
         binds.push(BindMount {
             source: path,
             at,
             is_dir,
         });
     }
+    // Mounted in this order, so a bind must follow any bind it lands inside.
+    // Sorting by host source alone lets a relocated file land first and be
+    // covered by its destination's directory.
+    binds.sort_by(|a, b| a.at.cmp(&b.at));
 
     let mut conceal = Vec::new();
     for path in &denied_paths {
@@ -1941,23 +1953,31 @@ fn build_isolation_plan(
         // where the host keeps it once its parent has been relocated.
         // Covering the host path would leave the denied one reachable at
         // its new location, which is the grant leaking exactly what the
-        // deny was written to withhold.
-        let Some(bind) = binds.iter().find(|bind| path.starts_with(&bind.source)) else {
+        // deny was written to withhold. A relocated grant beneath a bound
+        // directory shows the same host path in both places, so every bind
+        // that carries it gets a cover.
+        let carriers: Vec<&BindMount> = binds
+            .iter()
+            .filter(|bind| path.starts_with(&bind.source))
+            .collect();
+        if carriers.is_empty() {
             continue;
-        };
-        let Ok(relative) = path.strip_prefix(&bind.source) else {
-            continue;
-        };
+        }
         let is_dir = match probe_grant(path)? {
             // A denied path that does not exist needs no cover: there is
             // nothing on the host, so nothing can arrive inside the bind.
             GrantState::Missing => continue,
             GrantState::Live(meta) => meta.is_dir(),
         };
-        conceal.push(Conceal {
-            path: bind.at.join(relative),
-            is_dir,
-        });
+        for bind in carriers {
+            let Ok(relative) = path.strip_prefix(&bind.source) else {
+                continue;
+            };
+            conceal.push(Conceal {
+                path: bind.at.join(relative),
+                is_dir,
+            });
+        }
     }
 
     // The remount happens inside the reconstructed root, so an island is named
@@ -4373,6 +4393,123 @@ mod tests {
         });
         let plan = plan_for(&policy, &[]);
         assert!(plan.binds.is_empty(), "a missing path is not bound");
+    }
+
+    fn read_rule(path: PathBuf, at: Option<PathBuf>) -> FsRule {
+        FsRule {
+            path,
+            access: Access::READ,
+            at,
+        }
+    }
+
+    fn bind_pairs(plan: &IsolationPlan) -> Vec<(&Path, &Path)> {
+        plan.binds
+            .iter()
+            .map(|bind| (bind.source.as_path(), bind.at.as_path()))
+            .collect()
+    }
+
+    fn bind_index(plan: &IsolationPlan, source: &Path, at: &Path) -> usize {
+        bind_pairs(plan)
+            .iter()
+            .position(|pair| *pair == (source, at))
+            .unwrap_or_else(|| {
+                panic!(
+                    "no bind of {} at {}: {:?}",
+                    source.display(),
+                    at.display(),
+                    bind_pairs(plan)
+                )
+            })
+    }
+
+    /// The generated `resolv.conf` is staged under the runtime directory. A
+    /// policy granting `/run` must not swallow it: the file has to land over
+    /// `/etc/resolv.conf`, after `/etc` itself, or every lookup asks the
+    /// host's resolver from inside the private namespace and fails.
+    #[test]
+    fn a_relocated_file_beneath_a_bound_directory_lands_where_it_is_placed() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = dir.path().join("run");
+        let etc = dir.path().join("etc");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::create_dir_all(&etc).unwrap();
+        let staged = run.join("resolv.conf");
+        std::fs::write(&staged, "nameserver 10.0.2.3\n").unwrap();
+        std::fs::write(etc.join("resolv.conf"), "nameserver 127.0.0.1\n").unwrap();
+        let landing = etc.join("resolv.conf");
+
+        let mut policy = Policy::default();
+        policy.filesystem.push(read_rule(run.clone(), None));
+        policy.filesystem.push(read_rule(etc.clone(), None));
+        policy
+            .filesystem
+            .push(read_rule(staged.clone(), Some(landing.clone())));
+
+        let plan = plan_for(&policy, &[]);
+        bind_index(&plan, &run, &run);
+        assert!(
+            bind_index(&plan, &etc, &etc) < bind_index(&plan, &staged, &landing),
+            "the file must be mounted after the directory it lands in: {:?}",
+            bind_pairs(&plan)
+        );
+    }
+
+    /// Binds mount in plan order, so a relocated file whose host path sorts
+    /// before its destination's directory must still follow that directory.
+    #[test]
+    fn a_relocated_file_mounts_after_the_directory_it_lands_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let early = dir.path().join("a");
+        let late = dir.path().join("z");
+        std::fs::create_dir_all(&early).unwrap();
+        std::fs::create_dir_all(&late).unwrap();
+        let source = early.join("file");
+        std::fs::write(&source, "").unwrap();
+        let landing = late.join("file");
+
+        let mut policy = Policy::default();
+        policy.filesystem.push(read_rule(late.clone(), None));
+        policy
+            .filesystem
+            .push(read_rule(source.clone(), Some(landing.clone())));
+
+        let plan = plan_for(&policy, &[]);
+        assert!(
+            bind_index(&plan, &late, &late) < bind_index(&plan, &source, &landing),
+            "{:?}",
+            bind_pairs(&plan)
+        );
+    }
+
+    /// A project relocated out of a granted home shows the same host files in
+    /// two places. A denied file inside it must be covered in both, or the
+    /// deny holds at one spelling and leaks at the other.
+    #[test]
+    fn a_deny_is_covered_everywhere_a_relocated_grant_shows_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let project = home.join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let secret = project.join(".env");
+        std::fs::write(&secret, "TOKEN=x\n").unwrap();
+
+        let mut policy = Policy::default();
+        policy.filesystem.push(read_rule(home.clone(), None));
+        policy.filesystem.push(read_rule(
+            project.clone(),
+            Some(PathBuf::from("/workspace")),
+        ));
+        policy.denied.push(secret.clone());
+
+        let plan = plan_for(&policy, &[]);
+        let covered: Vec<&Path> = plan.conceal.iter().map(|c| c.path.as_path()).collect();
+        assert!(covered.contains(&secret.as_path()), "{covered:?}");
+        assert!(
+            covered.contains(&Path::new("/workspace/.env")),
+            "{covered:?}"
+        );
     }
 
     /// The staging directory a plan names exists the moment the plan is built,
