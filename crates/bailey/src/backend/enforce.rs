@@ -313,7 +313,7 @@ pub struct EnforceBackend {
     /// The generated `/etc/hosts` built from these is what pins the names a
     /// client resolves inside the sandbox to the addresses the netfilter
     /// rules admit. Empty when the policy names no hostname.
-    pub pins: Vec<crate::cli::Pin>,
+    pub(crate) pins: Vec<crate::cli::Pin>,
     /// The per-run directory holding the combined trust bundle, when the run
     /// intercepts. The isolation plan binds the bundle file inside it over
     /// the system bundle paths, and the run removes the directory at the end.

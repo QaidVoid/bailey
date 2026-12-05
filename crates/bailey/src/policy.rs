@@ -106,27 +106,60 @@ impl Destination {
         matches!(self, Self::Any)
     }
 
+    /// Whether a recorded host is covered by this destination.
+    ///
+    /// The recorded host is canonicalised before comparison, so a mapped dial
+    /// `::ffff:1.2.3.4` matches a V4 rule as `1.2.3.4`. A rule is never
+    /// canonicalised, so a mapped rule stays IPv6 and does not match a V4 host.
+    /// `Any` and `Name` match whatever the host is, including none. An address
+    /// or block rule matches only an IP literal of its own family.
+    pub(crate) fn matches_host(&self, host: Option<&str>) -> bool {
+        match self {
+            Self::Any | Self::Name(_) => true,
+            Self::Address(addr) => canonical(host).is_some_and(|host| host == *addr),
+            Self::Block(base, prefix) => {
+                canonical(host).is_some_and(|host| block_contains(*base, *prefix, host))
+            }
+        }
+    }
+
     /// Whether the rule names a block that contains the loopback addresses.
     /// A deny naming them would contradict a forward or publication of the
     /// same port, so resolution refuses it.
     pub fn covers_loopback(&self) -> bool {
         match self {
             Self::Address(addr) => addr.is_loopback(),
-            Self::Block(addr, prefix) => match addr {
-                std::net::IpAddr::V4(v4) => {
-                    let bits = u32::from(*v4);
-                    let loopback = u32::from(std::net::Ipv4Addr::LOCALHOST) & mask(*prefix, 32);
-                    bits & mask(*prefix, 32) == loopback
-                }
-                std::net::IpAddr::V6(v6) => {
-                    let bits = u128::from(*v6);
-                    let loopback = u128::from(std::net::Ipv6Addr::LOCALHOST) & mask6(*prefix);
-                    bits & mask6(*prefix) == loopback
-                }
-            },
+            Self::Block(base, prefix) => {
+                let loopback = match base {
+                    std::net::IpAddr::V4(_) => std::net::Ipv4Addr::LOCALHOST.into(),
+                    std::net::IpAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
+                };
+                block_contains(*base, *prefix, loopback)
+            }
             Self::Any | Self::Name(_) => false,
         }
     }
+}
+
+/// Whether `addr` lies in the block `base/prefix`. The base is masked, and an
+/// address of the other family is never contained.
+fn block_contains(base: std::net::IpAddr, prefix: u8, addr: std::net::IpAddr) -> bool {
+    match (base, addr) {
+        (std::net::IpAddr::V4(base), std::net::IpAddr::V4(addr)) => {
+            u32::from(base) & mask(prefix, 32) == u32::from(addr) & mask(prefix, 32)
+        }
+        (std::net::IpAddr::V6(base), std::net::IpAddr::V6(addr)) => {
+            u128::from(base) & mask6(prefix) == u128::from(addr) & mask6(prefix)
+        }
+        _ => false,
+    }
+}
+
+/// A recorded host as an address in canonical form, or `None` when it is not
+/// an IP literal.
+fn canonical(host: Option<&str>) -> Option<std::net::IpAddr> {
+    let host: std::net::IpAddr = host?.parse().ok()?;
+    Some(host.to_canonical())
 }
 
 /// The address bits kept by a CIDR prefix of the given width.

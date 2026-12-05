@@ -15,11 +15,13 @@
 //! from a single run is a gamble.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 
 use crate::backend::world;
+use crate::cli;
 use crate::event::{AccessEvent, AccessKind, Resolution, Resource, Usage};
-use crate::policy::{Access, Egress, Policy, ResourceLimits};
+use crate::policy::{Access, DenyRule, Destination, Egress, Policy, ResourceLimits};
 
 /// The risk assigned to an ungranted access.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,12 +56,17 @@ pub struct Finding {
 
 /// Diff `trace` against `policy` and return the ungranted accesses, classified
 /// by risk. Findings are deduplicated and sorted for a stable presentation.
-pub fn reconcile(trace: &[AccessEvent], policy: &Policy, target_dir: &Path) -> Vec<Finding> {
+pub(crate) fn reconcile(
+    trace: &[AccessEvent],
+    policy: &Policy,
+    pins: &[cli::Pin],
+    target_dir: &Path,
+) -> Vec<Finding> {
     let mut seen = BTreeSet::new();
     let mut findings = Vec::new();
 
     for event in trace {
-        if is_granted(event, policy) {
+        if is_granted(event, policy, pins) {
             continue;
         }
         let key = (event.kind, format!("{:?}", event.resource));
@@ -383,18 +390,56 @@ fn mib_text(bytes: u64) -> String {
     }
 }
 
-fn is_granted(event: &AccessEvent, policy: &Policy) -> bool {
+fn is_granted(event: &AccessEvent, policy: &Policy, pins: &[cli::Pin]) -> bool {
     match (&event.kind, &event.resource) {
         (AccessKind::Read, Resource::Path(path)) => fs_granted(policy, path, Access::READ),
         (AccessKind::Write, Resource::Path(path)) => fs_granted(policy, path, Access::WRITE),
         (AccessKind::Execute, Resource::Path(path)) => fs_granted(policy, path, Access::EXECUTE),
-        (AccessKind::Connect, Resource::Net { port, .. }) => match &policy.network.egress {
-            Egress::AllowAll => true,
-            Egress::DenyAll => false,
-            Egress::Allow(rules) => rules.iter().any(|rule| rule.port == Some(*port)),
-        },
+        (AccessKind::Connect, Resource::Net { host, port }) => {
+            let host = host.as_deref();
+            if policy
+                .network
+                .deny
+                .iter()
+                .any(|rule| deny_matches(rule, host, *port, pins))
+            {
+                return false;
+            }
+            match &policy.network.egress {
+                Egress::AllowAll => true,
+                Egress::DenyAll => false,
+                Egress::Allow(rules) => rules
+                    .iter()
+                    .any(|rule| rule.port == Some(*port) && rule.host.matches_host(host)),
+            }
+        }
         (AccessKind::Bind, Resource::Net { port, .. }) => policy.network.bind_ports.contains(port),
         _ => false,
+    }
+}
+
+/// Whether a deny rule refuses a connect to `host` on `port`.
+///
+/// A name deny matches the addresses its pin resolved to, never every host on
+/// the port. A name with no pin refuses nothing. A portless wildcard is not
+/// emitted by the enforcement layer and refuses nothing here either.
+fn deny_matches(rule: &DenyRule, host: Option<&str>, port: u16, pins: &[cli::Pin]) -> bool {
+    if rule.port.is_some_and(|bound| bound != port) {
+        return false;
+    }
+    match &rule.host {
+        Destination::Any => rule.port.is_some(),
+        Destination::Name(name) => {
+            let Some(host) = host.and_then(|host| host.parse::<IpAddr>().ok()) else {
+                return false;
+            };
+            let host = host.to_canonical();
+            pins.iter()
+                .filter(|pin| &pin.name == name)
+                .flat_map(|pin| &pin.addresses)
+                .any(|address| address.to_canonical() == host)
+        }
+        Destination::Address(_) | Destination::Block(_, _) => rule.host.matches_host(host),
     }
 }
 
@@ -552,7 +597,8 @@ fn toml_egress_allow(ports: &BTreeSet<u16>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy::FsRule;
+    use crate::cli::Pin;
+    use crate::policy::{DenyRule, Destination, EgressRule, FsRule, Protocol};
     use std::path::PathBuf;
 
     fn event(kind: AccessKind, path: &str) -> AccessEvent {
@@ -619,7 +665,7 @@ mod tests {
             at: None,
         });
         let trace = [event(AccessKind::Read, "/game/data.pak")];
-        let findings = reconcile(&trace, &policy, Path::new("/game"));
+        let findings = reconcile(&trace, &policy, &[], Path::new("/game"));
         assert!(findings.is_empty());
     }
 
@@ -630,7 +676,7 @@ mod tests {
             event(AccessKind::Read, "/game/data.pak"),
             event(AccessKind::Read, "/game/data.pak"),
         ];
-        let findings = reconcile(&trace, &policy, Path::new("/game"));
+        let findings = reconcile(&trace, &policy, &[], Path::new("/game"));
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].risk, Risk::Low);
     }
@@ -639,7 +685,7 @@ mod tests {
     fn credential_read_is_high_risk() {
         let policy = Policy::default();
         let trace = [event(AccessKind::Read, "/home/user/.ssh/id_rsa")];
-        let findings = reconcile(&trace, &policy, Path::new("/game"));
+        let findings = reconcile(&trace, &policy, &[], Path::new("/game"));
         assert_eq!(findings.len(), 1);
         assert!(findings[0].risk.is_high());
     }
@@ -648,7 +694,7 @@ mod tests {
     fn egress_is_high_risk() {
         let policy = Policy::default();
         let trace = [net_event(AccessKind::Connect, 443)];
-        let findings = reconcile(&trace, &policy, Path::new("/game"));
+        let findings = reconcile(&trace, &policy, &[], Path::new("/game"));
         assert_eq!(findings.len(), 1);
         assert!(findings[0].risk.is_high());
     }
@@ -839,5 +885,510 @@ mod tests {
     fn no_peaks_gives_no_suggestion() {
         let base = ResourceLimits::default();
         assert!(suggest_resources(&usage(None, None), &base).is_none());
+    }
+
+    fn connect(host: Option<&str>, port: u16) -> AccessEvent {
+        AccessEvent {
+            kind: AccessKind::Connect,
+            resource: Resource::Net {
+                host: host.map(str::to_owned),
+                port,
+            },
+            pid: 1,
+            timestamp_ns: 0,
+            resolution: Resolution::NotApplicable,
+        }
+    }
+
+    fn rule(host: Destination, port: u16) -> EgressRule {
+        EgressRule {
+            host,
+            port: Some(port),
+            protocol: Protocol::Tcp,
+        }
+    }
+
+    fn policy_allowing(rules: Vec<EgressRule>) -> Policy {
+        let mut policy = Policy::default();
+        policy.network.egress = Egress::Allow(rules);
+        policy
+    }
+
+    fn deny_rule(host: Destination, port: Option<u16>) -> DenyRule {
+        DenyRule { host, port }
+    }
+
+    fn pin(name: &str, addresses: &[&str]) -> Pin {
+        Pin {
+            name: name.to_owned(),
+            addresses: addresses
+                .iter()
+                .map(|address| address.parse().unwrap())
+                .collect(),
+        }
+    }
+
+    fn findings_for(events: &[AccessEvent], policy: &Policy, pins: &[Pin]) -> Vec<Finding> {
+        reconcile(events, policy, pins, Path::new("/game"))
+    }
+
+    /// An address rule is bounded by the address it names, not just the port.
+    #[test]
+    fn an_address_rule_refuses_a_different_host() {
+        let policy = policy_allowing(vec![rule(
+            Destination::Address("1.2.3.4".parse().unwrap()),
+            443,
+        )]);
+        assert!(
+            is_granted(&connect(Some("1.2.3.4"), 443), &policy, &[]),
+            "the named address on the named port is granted"
+        );
+        assert_eq!(
+            findings_for(&[connect(Some("5.6.7.8"), 443)], &policy, &[]).len(),
+            1,
+            "the other host is a finding"
+        );
+    }
+
+    #[test]
+    fn an_address_rule_refuses_a_port_mismatch() {
+        let policy = policy_allowing(vec![rule(
+            Destination::Address("1.2.3.4".parse().unwrap()),
+            443,
+        )]);
+        assert!(!is_granted(&connect(Some("1.2.3.4"), 80), &policy, &[]));
+    }
+
+    #[test]
+    fn an_address_rule_matches_an_ipv6_literal() {
+        let policy = policy_allowing(vec![rule(
+            Destination::Address("2001:db8::1".parse().unwrap()),
+            443,
+        )]);
+        assert!(is_granted(&connect(Some("2001:db8::1"), 443), &policy, &[]));
+        assert!(!is_granted(
+            &connect(Some("2001:db8::2"), 443),
+            &policy,
+            &[]
+        ));
+    }
+
+    #[test]
+    fn a_block_rule_grants_only_addresses_inside_the_prefix() {
+        let policy = policy_allowing(vec![rule(
+            Destination::Block("10.0.0.0".parse().unwrap(), 8),
+            443,
+        )]);
+        assert!(is_granted(&connect(Some("10.9.9.9"), 443), &policy, &[]));
+        assert_eq!(
+            findings_for(&[connect(Some("11.0.0.1"), 443)], &policy, &[]).len(),
+            1,
+            "an address outside the prefix is a finding"
+        );
+    }
+
+    /// The base is masked before comparison, so a CIDR written with host bits
+    /// set still names the prefix it spells.
+    #[test]
+    fn a_block_rule_masks_its_base_before_matching() {
+        let policy = policy_allowing(vec![rule(
+            Destination::Block("10.1.2.3".parse().unwrap(), 8),
+            443,
+        )]);
+        assert!(is_granted(&connect(Some("10.9.9.9"), 443), &policy, &[]));
+        assert!(is_granted(&connect(Some("10.1.2.3"), 443), &policy, &[]));
+        assert!(!is_granted(&connect(Some("11.0.0.1"), 443), &policy, &[]));
+    }
+
+    /// A zero prefix keeps no bits, so it covers its whole family and nothing
+    /// from the other one.
+    #[test]
+    fn a_zero_length_block_matches_every_host_of_its_family() {
+        let v4 = policy_allowing(vec![rule(
+            Destination::Block("0.0.0.0".parse().unwrap(), 0),
+            443,
+        )]);
+        assert!(is_granted(&connect(Some("203.0.113.7"), 443), &v4, &[]));
+        assert_eq!(
+            findings_for(&[connect(Some("2001:db8::1"), 443)], &v4, &[]).len(),
+            1,
+            "an IPv4 zero prefix does not match an IPv6 host"
+        );
+
+        let v6 = policy_allowing(vec![rule(
+            Destination::Block("::".parse().unwrap(), 0),
+            443,
+        )]);
+        assert!(is_granted(&connect(Some("2001:db8::1"), 443), &v6, &[]));
+        assert_eq!(
+            findings_for(&[connect(Some("203.0.113.7"), 443)], &v6, &[]).len(),
+            1,
+            "an IPv6 zero prefix does not match an IPv4 host"
+        );
+    }
+
+    #[test]
+    fn an_ipv4_block_does_not_match_an_ipv6_host() {
+        let policy = policy_allowing(vec![rule(
+            Destination::Block("10.0.0.0".parse().unwrap(), 8),
+            443,
+        )]);
+        assert!(!is_granted(
+            &connect(Some("2001:db8::1"), 443),
+            &policy,
+            &[]
+        ));
+    }
+
+    #[test]
+    fn allow_all_grants_every_connect_and_deny_all_grants_none() {
+        let mut allow_all = Policy::default();
+        allow_all.network.egress = Egress::AllowAll;
+        assert!(is_granted(&connect(Some("1.2.3.4"), 443), &allow_all, &[]));
+        assert!(is_granted(&connect(None, 443), &allow_all, &[]));
+        assert!(is_granted(
+            &connect(Some("example.com"), 443),
+            &allow_all,
+            &[]
+        ));
+
+        let mut deny_all = Policy::default();
+        deny_all.network.egress = Egress::DenyAll;
+        assert!(!is_granted(&connect(Some("1.2.3.4"), 443), &deny_all, &[]));
+        assert!(!is_granted(&connect(None, 443), &deny_all, &[]));
+    }
+
+    #[test]
+    fn only_the_matching_entry_of_a_rule_list_grants_the_connect() {
+        let policy = policy_allowing(vec![
+            rule(Destination::Address("1.2.3.4".parse().unwrap()), 443),
+            rule(Destination::Address("5.6.7.8".parse().unwrap()), 443),
+        ]);
+        assert!(is_granted(&connect(Some("1.2.3.4"), 443), &policy, &[]));
+        assert!(is_granted(&connect(Some("5.6.7.8"), 443), &policy, &[]));
+        assert_eq!(
+            findings_for(&[connect(Some("9.9.9.9"), 443)], &policy, &[]).len(),
+            1,
+            "an address no entry names is a finding"
+        );
+    }
+
+    /// A name rule pins resolution, but reconciliation has only the recorded
+    /// host, so the rule keeps the port fallback whatever the host says.
+    #[test]
+    fn a_name_rule_matches_any_host_on_its_port() {
+        let policy = policy_allowing(vec![rule(Destination::Name("example.com".to_owned()), 443)]);
+        for host in [
+            Some("1.2.3.4"),
+            Some("example.com"),
+            Some("example.org"),
+            None,
+        ] {
+            assert!(
+                is_granted(&connect(host, 443), &policy, &[]),
+                "a name rule grants by port alone, host {host:?}"
+            );
+        }
+        assert_eq!(
+            findings_for(&[connect(Some("example.com"), 80)], &policy, &[]).len(),
+            1,
+            "the name rule does not grant another port"
+        );
+    }
+
+    #[test]
+    fn an_any_rule_matches_any_host_on_its_port() {
+        let policy = policy_allowing(vec![rule(Destination::Any, 443)]);
+        for host in [Some("1.2.3.4"), Some("example.com"), None] {
+            assert!(
+                is_granted(&connect(host, 443), &policy, &[]),
+                "a wildcard rule grants by port alone, host {host:?}"
+            );
+        }
+        assert_eq!(
+            findings_for(&[connect(Some("1.2.3.4"), 80)], &policy, &[]).len(),
+            1,
+            "the wildcard rule does not grant another port"
+        );
+    }
+
+    #[test]
+    fn an_address_rule_refuses_a_connect_with_no_host() {
+        let policy = policy_allowing(vec![rule(
+            Destination::Address("1.2.3.4".parse().unwrap()),
+            443,
+        )]);
+        assert!(!is_granted(&connect(None, 443), &policy, &[]));
+    }
+
+    #[test]
+    fn an_address_rule_refuses_a_host_that_is_not_an_ip_literal() {
+        let policy = policy_allowing(vec![rule(
+            Destination::Address("1.2.3.4".parse().unwrap()),
+            443,
+        )]);
+        assert!(!is_granted(
+            &connect(Some("example.com"), 443),
+            &policy,
+            &[]
+        ));
+    }
+
+    #[test]
+    fn a_block_rule_refuses_a_connect_with_no_host() {
+        let policy = policy_allowing(vec![rule(
+            Destination::Block("10.0.0.0".parse().unwrap(), 8),
+            443,
+        )]);
+        assert_eq!(
+            findings_for(&[connect(None, 443)], &policy, &[]).len(),
+            1,
+            "the block rule cannot grant a host that was not recorded"
+        );
+    }
+
+    #[test]
+    fn a_block_rule_refuses_a_host_that_is_not_an_ip_literal() {
+        let policy = policy_allowing(vec![rule(
+            Destination::Block("10.0.0.0".parse().unwrap(), 8),
+            443,
+        )]);
+        assert_eq!(
+            findings_for(&[connect(Some("example.com"), 443)], &policy, &[]).len(),
+            1,
+            "the block rule cannot grant a name recorded as the host"
+        );
+    }
+
+    /// A connect to an address the policy does not name is a finding that
+    /// still carries the recorded destination, so the report can name it.
+    #[test]
+    fn the_review_reproduction_reports_both_connects_with_host_and_port() {
+        let policy = policy_allowing(vec![rule(
+            Destination::Address("1.2.3.4".parse().unwrap()),
+            443,
+        )]);
+        let trace = [connect(Some("5.6.7.8"), 443), connect(Some("5.6.7.8"), 80)];
+        let findings = findings_for(&trace, &policy, &[]);
+        assert_eq!(
+            findings.len(),
+            2,
+            "both connects are ungranted: {findings:?}"
+        );
+        assert!(findings.iter().all(|finding| finding.risk.is_high()));
+        let mut seen: Vec<(String, u16)> = findings
+            .iter()
+            .map(|finding| match &finding.resource {
+                Resource::Net { host, port } => {
+                    (host.clone().expect("the connect names a host"), *port)
+                }
+                other => panic!("expected a network finding, got {other:?}"),
+            })
+            .collect();
+        seen.sort();
+        assert_eq!(
+            seen,
+            [("5.6.7.8".to_owned(), 80), ("5.6.7.8".to_owned(), 443)]
+        );
+    }
+
+    /// The host is canonicalised before a rule sees it: a mapped dial is an
+    /// IPv4 packet, so a V4 rule grants it and a V6 rule does not.
+    #[test]
+    fn a_mapped_host_matches_an_ipv4_address_rule_but_not_an_ipv6_one() {
+        let v4 = policy_allowing(vec![rule(
+            Destination::Address("1.2.3.4".parse().unwrap()),
+            443,
+        )]);
+        assert!(is_granted(&connect(Some("::ffff:1.2.3.4"), 443), &v4, &[]));
+        assert_eq!(
+            findings_for(&[connect(Some("::ffff:5.6.7.8"), 443)], &v4, &[]).len(),
+            1,
+            "a different mapped address is not granted"
+        );
+
+        let v6 = policy_allowing(vec![rule(
+            Destination::Address("::ffff:1.2.3.4".parse().unwrap()),
+            443,
+        )]);
+        assert!(!is_granted(&connect(Some("::ffff:1.2.3.4"), 443), &v6, &[]));
+    }
+
+    #[test]
+    fn a_mapped_block_rule_does_not_match_a_mapped_host() {
+        let policy = policy_allowing(vec![rule(
+            Destination::Block("::ffff:10.0.0.0".parse().unwrap(), 104),
+            443,
+        )]);
+        assert!(!is_granted(
+            &connect(Some("::ffff:10.9.9.9"), 443),
+            &policy,
+            &[]
+        ));
+    }
+
+    #[test]
+    fn a_plain_ipv4_host_does_not_match_an_ipv6_address_rule() {
+        let policy = policy_allowing(vec![rule(
+            Destination::Address("::ffff:1.2.3.4".parse().unwrap()),
+            443,
+        )]);
+        assert!(!is_granted(&connect(Some("1.2.3.4"), 443), &policy, &[]));
+    }
+
+    #[test]
+    fn a_zero_length_ipv6_block_does_not_match_a_mapped_host() {
+        let policy = policy_allowing(vec![rule(
+            Destination::Block("::".parse().unwrap(), 0),
+            443,
+        )]);
+        assert!(!is_granted(&connect(Some("1.2.3.4"), 443), &policy, &[]));
+        assert!(!is_granted(
+            &connect(Some("::ffff:1.2.3.4"), 443),
+            &policy,
+            &[]
+        ));
+    }
+
+    #[test]
+    fn a_zero_length_ipv6_block_does_not_match_a_plain_ipv4_host() {
+        let policy = policy_allowing(vec![rule(
+            Destination::Block("::".parse().unwrap(), 0),
+            443,
+        )]);
+        assert_eq!(
+            findings_for(&[connect(Some("203.0.113.7"), 443)], &policy, &[]).len(),
+            1,
+            "the V6 block does not grant a V4 host"
+        );
+    }
+
+    fn deny_policy(host: Destination, port: Option<u16>, egress: Egress) -> Policy {
+        let mut policy = Policy::default();
+        policy.network.egress = egress;
+        policy.network.deny.push(deny_rule(host, port));
+        policy
+    }
+
+    #[test]
+    fn a_portless_address_deny_refuses_a_connect_under_allow() {
+        let policy = deny_policy(
+            Destination::Address("5.6.7.8".parse().unwrap()),
+            None,
+            Egress::Allow(vec![rule(Destination::Any, 443)]),
+        );
+        assert_eq!(
+            findings_for(&[connect(Some("5.6.7.8"), 443)], &policy, &[]).len(),
+            1,
+            "the deny retracts the wildcard allowance"
+        );
+        assert!(is_granted(&connect(Some("1.2.3.4"), 443), &policy, &[]));
+    }
+
+    #[test]
+    fn a_portless_address_deny_refuses_a_connect_under_allow_all() {
+        let policy = deny_policy(
+            Destination::Address("5.6.7.8".parse().unwrap()),
+            None,
+            Egress::AllowAll,
+        );
+        assert_eq!(
+            findings_for(&[connect(Some("5.6.7.8"), 443)], &policy, &[]).len(),
+            1,
+            "the deny retracts allow all"
+        );
+        assert!(is_granted(&connect(Some("1.2.3.4"), 443), &policy, &[]));
+    }
+
+    #[test]
+    fn a_portless_any_deny_does_not_refuse_a_connect() {
+        let policy = deny_policy(Destination::Any, None, Egress::AllowAll);
+        assert!(is_granted(&connect(Some("1.2.3.4"), 443), &policy, &[]));
+    }
+
+    /// A name deny names addresses, not every host on the port. Each pinned
+    /// address is refused and an unpinned one is granted.
+    #[test]
+    fn a_name_deny_refuses_a_pinned_host_and_allows_another() {
+        let policy = deny_policy(
+            Destination::Name("blocked.example".to_owned()),
+            Some(443),
+            Egress::AllowAll,
+        );
+        let pins = [
+            pin("blocked.example", &["93.184.216.34", "::ffff:203.0.113.7"]),
+            pin("other.example", &["198.51.100.9"]),
+        ];
+        let findings = findings_for(
+            &[
+                connect(Some("93.184.216.34"), 443),
+                connect(Some("203.0.113.7"), 443),
+                connect(Some("198.51.100.9"), 443),
+            ],
+            &policy,
+            &pins,
+        );
+        assert_eq!(
+            findings.len(),
+            2,
+            "both pinned addresses are refused: {findings:?}"
+        );
+        let hosts: Vec<String> = findings
+            .iter()
+            .map(|finding| match &finding.resource {
+                Resource::Net { host, .. } => host.clone().unwrap(),
+                other => panic!("expected a network finding, got {other:?}"),
+            })
+            .collect();
+        assert!(hosts.contains(&"93.184.216.34".to_owned()));
+        assert!(hosts.contains(&"203.0.113.7".to_owned()));
+        assert!(!hosts.contains(&"198.51.100.9".to_owned()));
+    }
+
+    #[test]
+    fn a_name_deny_does_not_refuse_another_port() {
+        let policy = deny_policy(
+            Destination::Name("blocked.example".to_owned()),
+            Some(443),
+            Egress::AllowAll,
+        );
+        let pins = [pin("blocked.example", &["93.184.216.34"])];
+        assert!(is_granted(
+            &connect(Some("93.184.216.34"), 80),
+            &policy,
+            &pins
+        ));
+    }
+
+    /// A name with no pin refuses nothing: there is no address to deny.
+    #[test]
+    fn a_name_deny_with_no_pins_refuses_nothing() {
+        let policy = deny_policy(
+            Destination::Name("blocked.example".to_owned()),
+            Some(443),
+            Egress::AllowAll,
+        );
+        assert!(is_granted(
+            &connect(Some("93.184.216.34"), 443),
+            &policy,
+            &[]
+        ));
+    }
+
+    /// The deny list is checked ahead of egress, so it retracts an allowance
+    /// that would otherwise grant the connect.
+    #[test]
+    fn a_deny_rule_retracts_an_allowance() {
+        let policy = deny_policy(
+            Destination::Address("5.6.7.8".parse().unwrap()),
+            Some(443),
+            Egress::Allow(vec![rule(Destination::Any, 443)]),
+        );
+        assert_eq!(
+            findings_for(&[connect(Some("5.6.7.8"), 443)], &policy, &[]).len(),
+            1,
+            "the deny wins over the allowance"
+        );
+        assert!(is_granted(&connect(Some("1.2.3.4"), 443), &policy, &[]));
     }
 }

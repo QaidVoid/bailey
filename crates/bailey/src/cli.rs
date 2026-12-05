@@ -943,11 +943,11 @@ fn permit_egress_port(policy: &mut crate::policy::Policy, port: u16) {
 
 /// A hostname an egress rule names, with the addresses it resolved to.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Pin {
+pub(crate) struct Pin {
     /// The hostname as the policy wrote it.
-    pub name: String,
+    pub(crate) name: String,
     /// Every address the resolver answered with, in answer order.
-    pub addresses: Vec<std::net::IpAddr>,
+    pub(crate) addresses: Vec<std::net::IpAddr>,
 }
 
 /// Resolve every hostname the policy's egress rules name.
@@ -955,8 +955,10 @@ pub struct Pin {
 /// Runs on the host, before the namespace exists and the target starts. The
 /// addresses feed the netfilter sets and the generated `/etc/hosts`, so the
 /// destinations the namespace enforces and the ones a client dials are the
-/// same addresses. A name that does not resolve refuses the run: a rule
-/// naming it could otherwise only ever be a silent no-op.
+/// same addresses. A mapped answer such as `::ffff:1.2.3.4` is kept in its
+/// IPv4 form, because the kernel sends a dial to it as an IPv4 packet. A name
+/// that does not resolve refuses the run: a rule naming it could otherwise
+/// only ever be a silent no-op.
 fn pin_destinations(policy: &crate::policy::Policy) -> anyhow::Result<Vec<Pin>> {
     use crate::policy::{Destination, Egress};
     let mut names: Vec<String> = Vec::new();
@@ -976,20 +978,21 @@ fn pin_destinations(policy: &crate::policy::Policy) -> anyhow::Result<Vec<Pin>> 
         wanted(&rule.host);
     }
     let mut pins = Vec::with_capacity(names.len());
+    let mut unresolved = Vec::new();
     for name in names {
-        let addrs = (name.as_str(), 0u16)
-            .to_socket_addrs()
-            .map_err(|err| {
-                anyhow::anyhow!(
-                    "an egress rule names `{name}`, which does not resolve \n                     ({err}); the run is refused. Name an address or CIDR \n                     block instead, or fix the name"
-                )
-            })?
-            .map(|addr| addr.ip())
-            .collect::<Vec<_>>();
-        pins.push(Pin {
-            name,
-            addresses: addrs,
-        });
+        match (name.as_str(), 0u16).to_socket_addrs() {
+            Ok(addrs) => pins.push(Pin {
+                name,
+                addresses: addrs.map(|addr| addr.ip().to_canonical()).collect(),
+            }),
+            Err(err) => unresolved.push(format!("`{name}` ({err})")),
+        }
+    }
+    if !unresolved.is_empty() {
+        anyhow::bail!(
+            "network rules name {}, which do not resolve; the run is refused. Name an address or CIDR block instead, or fix the name",
+            unresolved.join(", ")
+        );
     }
     Ok(pins)
 }
@@ -3132,6 +3135,10 @@ fn cmd_audit(args: AuditArgs) -> anyhow::Result<i32> {
         cwd: None,
     };
 
+    // Resolved on the host before the target starts, so an unresolvable name
+    // refuses the run rather than auditing against a rule that cannot match.
+    let pins = pin_destinations(&resolved.policy)?;
+
     resolved.hooks.run_pre_launch()?;
     if args.isolate {
         anyhow::bail!(
@@ -3215,7 +3222,7 @@ fn cmd_audit(args: AuditArgs) -> anyhow::Result<i32> {
     }
 
     let effective = policy_with_own_storage(&resolved.policy, &target.program);
-    let findings = reconcile::reconcile(&trace.events, &effective, &target_dir);
+    let findings = reconcile::reconcile(&trace.events, &effective, &pins, &target_dir);
     print_findings(&findings, code);
     if trace.observer == Observer::Seccomp {
         eprintln!(
@@ -3436,7 +3443,8 @@ fn cmd_profile_generate(args: GenerateArgs) -> anyhow::Result<i32> {
     let target_dir = target_dir(&args.target);
 
     let effective = policy_with_own_storage(&resolved.policy, &args.target);
-    let findings = reconcile::reconcile(&trace.events, &effective, &target_dir);
+    let pins = pin_destinations(&effective)?;
+    let findings = reconcile::reconcile(&trace.events, &effective, &pins, &target_dir);
 
     // Counted apart from the high-risk ones. A finding whose path could not be
     // resolved is dropped whatever the flags say, so folding it into the
@@ -5609,6 +5617,115 @@ mod root_guard_tests {
         // A readable map that covers no uid 0 cannot happen with euid 0,
         // and the guard refuses it anyway.
         assert!(root_refusal(Some("      1000       1000          1\n")).is_some());
+    }
+
+    /// Pins are collected from names in both egress and deny rules. Each name
+    /// is asked once, in rule order, and its addresses keep the resolver's
+    /// answer order.
+    #[test]
+    fn pins_cover_egress_and_deny_names_once_in_answer_order() {
+        use crate::cli::pin_destinations;
+        use crate::policy::{DenyRule, Destination, Egress, EgressRule, Policy, Protocol};
+        fn named(host: &str) -> Destination {
+            Destination::Name(host.to_owned())
+        }
+        let mut policy = Policy::default();
+        policy.network.egress = Egress::Allow(vec![
+            EgressRule {
+                host: named("localhost"),
+                port: Some(443),
+                protocol: Protocol::Tcp,
+            },
+            EgressRule {
+                host: named("other.invalid"),
+                port: Some(443),
+                protocol: Protocol::Tcp,
+            },
+        ]);
+        policy.network.deny = vec![
+            DenyRule {
+                host: named("blocked.invalid"),
+                port: None,
+            },
+            DenyRule {
+                host: named("localhost"),
+                port: Some(80),
+            },
+        ];
+
+        let err = pin_destinations(&policy).unwrap_err().to_string();
+        assert!(
+            err.contains("other.invalid"),
+            "the egress name is resolved: {err}"
+        );
+        assert!(
+            err.contains("blocked.invalid"),
+            "the deny name is resolved: {err}"
+        );
+        assert!(
+            err.contains("refused"),
+            "an unresolvable name refuses the run: {err}"
+        );
+
+        policy.network.deny.clear();
+        policy.network.egress = Egress::Allow(vec![EgressRule {
+            host: named("localhost"),
+            port: Some(443),
+            protocol: Protocol::Tcp,
+        }]);
+        policy.network.deny.push(DenyRule {
+            host: named("localhost"),
+            port: Some(80),
+        });
+        let pins = pin_destinations(&policy).unwrap();
+        assert_eq!(pins.len(), 1, "localhost appears once: {pins:?}");
+        assert_eq!(pins[0].name, "localhost");
+        let expected: Vec<std::net::IpAddr> =
+            std::net::ToSocketAddrs::to_socket_addrs(&("localhost", 0u16))
+                .unwrap()
+                .map(|addr| addr.ip())
+                .collect();
+        assert_eq!(
+            pins[0].addresses, expected,
+            "the addresses keep the resolver's answer order"
+        );
+    }
+
+    /// A mapped answer is pinned in its IPv4 form, so the netfilter sets, the
+    /// generated `/etc/hosts`, and the audit all judge the packet the kernel
+    /// actually sends.
+    #[test]
+    fn a_mapped_answer_is_pinned_as_ipv4() {
+        use crate::cli::pin_destinations;
+        use crate::policy::{DenyRule, Destination, Policy};
+        let mut policy = Policy::default();
+        policy.network.deny.push(DenyRule {
+            host: Destination::Name("::ffff:203.0.113.7".to_owned()),
+            port: None,
+        });
+        let pins = pin_destinations(&policy).unwrap();
+        assert_eq!(
+            pins[0].addresses,
+            vec![std::net::IpAddr::from([203, 0, 113, 7])]
+        );
+    }
+
+    /// A name that does not resolve refuses the run before the target starts.
+    #[test]
+    fn an_unresolvable_name_refuses_the_run() {
+        use crate::cli::pin_destinations;
+        use crate::policy::{DenyRule, Destination, Policy};
+        let mut policy = Policy::default();
+        policy.network.deny.push(DenyRule {
+            host: Destination::Name("no-such-host.invalid".to_owned()),
+            port: None,
+        });
+        let err = pin_destinations(&policy).unwrap_err().to_string();
+        assert!(
+            err.contains("no-such-host.invalid"),
+            "the refusal names the bad rule: {err}"
+        );
+        assert!(err.contains("refused"), "the run is refused: {err}");
     }
 }
 
