@@ -383,10 +383,10 @@ fn an_unknown_trace_version_is_rejected() {
 /// where the two halves disagreeing would show up.
 #[test]
 fn a_recorded_run_produces_a_policy_that_run_accepts() {
-    let Some(helper) = helper() else {
+    if helper().is_none() {
         common::skip("no audit helper with capabilities on this host");
         return;
-    };
+    }
 
     let dir = tempfile::tempdir().unwrap();
     // The program and its data share a directory, so reading the data is a
@@ -410,7 +410,6 @@ fn a_recorded_run_produces_a_policy_that_run_accepts() {
 
     let trace = dir.path().join("trace.json");
     let audited = bailey_at(dir.path())
-        .env("BAILEY_BPF_HELPER", &helper)
         .args(["audit", "--save-trace"])
         .arg(&trace)
         .arg(&program)

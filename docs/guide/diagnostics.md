@@ -45,11 +45,15 @@ that is missing or not served by your uid, or the manager's own refusal.
 programs, rather than guessing from the file being present. The fallback
 observer is probed the same way: the real seccomp mechanism runs in a
 throwaway child, so the answer is what the kernel would do, not what a feature
-column says. With the helper missing but the fallback available, the cost is
-named rather than counted as a failure:
+column says. The helper is accepted only at
+two fixed paths, and each one that is not trusted is named with its reason.
+With no trusted helper but the fallback available, the cost is named rather
+than counted as a failure:
 
 ```
-  helper: not found
+  helper: refused /usr/local/bin/bailey-bpf-helper: does not exist
+  helper: refused /usr/bin/bailey-bpf-helper: does not exist
+  helper install: /usr/local/bin/bailey-bpf-helper
     audit will use the fallback observer; recording is less complete than eBPF
 ```
 
@@ -57,9 +61,19 @@ and with neither observer available, audit is the one thing that refuses
 instead of degrading:
 
 ```
-  helper: not found
+  helper: refused /usr/local/bin/bailey-bpf-helper: does not exist
+  helper: refused /usr/bin/bailey-bpf-helper: does not exist
+  helper install: /usr/local/bin/bailey-bpf-helper
     `bailey audit` will not run: neither observer is available (...);
     build the helper with -p bailey-bpf-helper
+```
+
+A trusted helper that cannot load, or that speaks another protocol, says so:
+
+```
+  helper: found but cannot load (/usr/local/bin/bailey-bpf-helper)
+    grant it capabilities: setcap cap_bpf,cap_perfmon+ep /usr/local/bin/bailey-bpf-helper
+  helper: wrong protocol (/usr/local/bin/bailey-bpf-helper): speaks 1, this build speaks 2
 ```
 
 ## After a run

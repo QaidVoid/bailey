@@ -192,14 +192,21 @@ Grant the directory, and the relative path resolves.
 bailey: audit helper did not start; it needs CAP_BPF and CAP_PERFMON
 ```
 
-Either the helper was not built, it is not where bailey looks for it, or it does
-not have its capabilities. Check each:
+Bailey found a trusted helper and started it, but it sent no greeting. That is
+almost always missing capabilities. Check them:
 
 ```sh
-ls -l target/release/bailey-bpf-helper
-getcap target/release/bailey-bpf-helper
-BAILEY_BPF_HELPER=$PWD/target/release/bailey-bpf-helper bailey audit ./program
+getcap /usr/local/bin/bailey-bpf-helper
+sudo setcap cap_bpf,cap_perfmon+ep /usr/local/bin/bailey-bpf-helper
 ```
+
+When no helper is trusted at all, the message is `no trusted
+bailey-bpf-helper` instead, followed by why each of the two accepted paths was
+refused. Bailey only accepts `/usr/local/bin/bailey-bpf-helper` or
+`/usr/bin/bailey-bpf-helper`, root-owned and not group or world writable, in
+directories that are root-owned and not writable by anyone else. A helper on
+`PATH` or beside the `bailey` executable is ignored. `bailey doctor` names each
+path and why it was refused.
 
 A missing helper does not stop an audit: bailey falls back to the unprivileged
 seccomp observer and says so. Follow that warning back to the helper if you

@@ -854,36 +854,44 @@ fn cmd_doctor() -> anyhow::Result<i32> {
             println!("    `bailey audit` needs it to load the eBPF programs");
         }
     }
-    match &caps.helper {
-        probe::HelperStatus::Ready(path) => {
-            println!("  helper: ready ({})", path.display());
+    let candidates = probe::helper_candidates();
+    let trusted = candidates
+        .iter()
+        .any(|candidate| candidate.check == probe::HelperCheck::Trusted);
+    for candidate in &candidates {
+        // A missing second path is noise once the first is trusted. Something
+        // that is there and refused is worth naming either way.
+        let shown = match candidate.check {
+            probe::HelperCheck::Trusted => false,
+            probe::HelperCheck::Absent => !trusted,
+            probe::HelperCheck::Refused(_) => true,
+        };
+        if let (true, Some(reason)) = (shown, candidate.check.reason()) {
+            println!("  helper: refused {}: {reason}", candidate.path.display());
         }
-        probe::HelperStatus::NotPermitted(path) => {
-            degraded = true;
-            println!("  helper: found but cannot load ({})", path.display());
-            println!(
-                "    grant it capabilities: setcap cap_bpf,cap_perfmon+ep {}",
-                path.display()
-            );
+    }
+    match probe::helper_line(&caps.helper) {
+        Some(line) => {
+            degraded |= !matches!(caps.helper, probe::HelperStatus::Ready(_));
+            println!("{line}");
         }
-        probe::HelperStatus::Missing => match fallback.reason() {
-            None => {
-                println!("  helper: not found");
-                println!(
+        None => {
+            println!("  helper install: {}", probe::HELPER_INSTALL_PATH);
+            match fallback.reason() {
+                None => println!(
                     "    audit will use the fallback observer; recording is less \
-                         complete than eBPF"
-                );
-            }
-            Some(reason) => {
-                degraded = true;
-                println!("  helper: not found");
-                println!(
-                    "    `bailey audit` will not run: neither observer is \
+                     complete than eBPF"
+                ),
+                Some(reason) => {
+                    degraded = true;
+                    println!(
+                        "    `bailey audit` will not run: neither observer is \
                          available ({reason}); build the helper with -p \
                          bailey-bpf-helper"
-                );
+                    );
+                }
             }
-        },
+        }
     }
 
     if !degraded {
@@ -2590,7 +2598,7 @@ fn refuse_root() -> anyhow::Result<()> {
 /// run a clear message; misjudging it would confine a target under the
 /// host's root.
 fn root_refusal(map: Option<&str>) -> Option<&'static str> {
-    match map.and_then(host_uid_of_root) {
+    match map.and_then(probe::host_uid_of_root) {
         None => Some(
             "bailey confines an unprivileged process, but /proc/self/uid_map \
              cannot be read to tell real root from a mapped one; the run is \
@@ -2604,23 +2612,6 @@ fn root_refusal(map: Option<&str>) -> Option<&'static str> {
         ),
         Some(_) => None,
     }
-}
-
-/// Who uid 0 stands for outside this user namespace, read from a `uid_map`.
-///
-/// A line is `<inside> <outside> <count>`. The entry whose range covers 0
-/// answers with the outside uid; `None` when nothing covers 0.
-fn host_uid_of_root(map: &str) -> Option<u32> {
-    for line in map.lines() {
-        let mut parts = line.split_whitespace();
-        let inside: u32 = parts.next()?.parse().ok()?;
-        let outside: u32 = parts.next()?.parse().ok()?;
-        let count: u32 = parts.next()?.parse().ok()?;
-        if inside == 0 && count >= 1 {
-            return Some(outside);
-        }
-    }
-    None
 }
 
 /// Establish shared network confinement before hooks or target execution.
@@ -3176,6 +3167,16 @@ fn cmd_audit(args: AuditArgs) -> anyhow::Result<i32> {
                  Landlock's TCP rules allow alone",
                 resolved.policy.network.mode_source
             );
+        }
+    }
+    if args.observer != ObserverChoice::Seccomp {
+        for candidate in probe::helper_candidates() {
+            if let probe::HelperCheck::Refused(reason) = &candidate.check {
+                eprintln!(
+                    "bailey: warning: refused audit helper {}: {reason}",
+                    candidate.path.display()
+                );
+            }
         }
     }
     let backend = AuditBackend {
@@ -5572,7 +5573,8 @@ fe80000000000000869e56fffe032b71 04 40 20 80    wlan0
 
 #[cfg(test)]
 mod root_guard_tests {
-    use super::{host_uid_of_root, root_refusal};
+    use super::root_refusal;
+    use crate::backend::probe::host_uid_of_root;
 
     #[test]
     fn a_mapped_root_is_not_real_root() {

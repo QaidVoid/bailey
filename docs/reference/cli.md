@@ -324,7 +324,6 @@ are named on stderr when a trace touches them.
 
 | Variable | Effect |
 | --- | --- |
-| `BAILEY_BPF_HELPER` | Path to the privileged audit helper |
 | `BAILEY_CGROUP_ROOT` | Cgroup to create runs in, when the search finds the wrong one |
 | `XDG_CONFIG_HOME` | Location of the global config, `$XDG_CONFIG_HOME/bailey/config.toml` |
 | `XDG_DATA_HOME` | Location of the trust store, `$XDG_DATA_HOME/bailey/trusted.toml`, and of private homes |

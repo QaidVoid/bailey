@@ -32,15 +32,29 @@ const ABI_SCOPE: u32 = 6;
 /// Name of the privileged helper binary.
 pub const HELPER_BIN: &str = "bailey-bpf-helper";
 
+/// Where the install instructions put the audit helper.
+pub const HELPER_INSTALL_PATH: &str = "/usr/local/bin/bailey-bpf-helper";
+
+/// The only paths the audit helper is accepted from, in lookup order.
+///
+/// The helper runs with `CAP_BPF` and `CAP_PERFMON`, and bailey starts it with
+/// the caller's authority. A lookup through `PATH`, the binary's directory, or
+/// an environment variable would let anything that can write the caller's files
+/// choose what runs, so none is consulted.
+pub const HELPER_PATHS: [&str; 2] = [HELPER_INSTALL_PATH, "/usr/bin/bailey-bpf-helper"];
+
 /// Whether the privileged audit helper is usable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HelperStatus {
-    /// The helper loaded its programs, so audit will work.
+    /// The helper answered with this build's protocol, so audit will work.
     Ready(PathBuf),
-    /// The helper was found but could not load, almost always missing
-    /// capabilities.
+    /// A trusted helper could not be started or sent no complete greeting,
+    /// almost always missing capabilities.
     NotPermitted(PathBuf),
-    /// No helper binary was found.
+    /// A trusted helper greeted with another protocol. The two bytes are the
+    /// greeting it sent.
+    Incompatible(PathBuf, [u8; 2]),
+    /// No fixed path holds a trusted helper.
     Missing,
 }
 
@@ -153,21 +167,25 @@ const CONTROLLERS: [&str; 3] = ["memory", "pids", "cpu"];
 
 /// Start the audit helper and see whether it can load its programs.
 fn helper_status() -> HelperStatus {
-    let Some(path) = locate_helper() else {
-        return HelperStatus::Missing;
-    };
+    match locate_helper() {
+        Some(path) => helper_status_at(&path),
+        None => HelperStatus::Missing,
+    }
+}
 
-    let Ok(mut child) = Command::new(&path)
+/// Start the helper at `path` and judge its greeting.
+pub(crate) fn helper_status_at(path: &Path) -> HelperStatus {
+    let Ok(mut child) = Command::new(path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
     else {
-        return HelperStatus::Missing;
+        return HelperStatus::NotPermitted(path.to_path_buf());
     };
 
     let mut hello = [0u8; 2];
-    let loaded = child
+    let greeted = child
         .stdout
         .as_mut()
         .is_some_and(|out| std::io::Read::read_exact(out, &mut hello).is_ok());
@@ -176,53 +194,195 @@ fn helper_status() -> HelperStatus {
     drop(child.stdin.take());
     let _ = child.wait();
 
-    if loaded && hello[0] == bailey_common::HELLO {
-        HelperStatus::Ready(path)
+    if !greeted {
+        HelperStatus::NotPermitted(path.to_path_buf())
+    } else if helper_speaks_our_protocol(hello) {
+        HelperStatus::Ready(path.to_path_buf())
     } else {
-        HelperStatus::NotPermitted(path)
+        HelperStatus::Incompatible(path.to_path_buf(), hello)
     }
 }
 
-/// Find the audit helper: the path named in the environment, then one beside
-/// this executable, then one on `PATH`.
+/// Whether a helper's greeting is this build's magic byte and version.
+pub(crate) fn helper_speaks_our_protocol(hello: [u8; 2]) -> bool {
+    hello == [bailey_common::HELLO, bailey_common::PROTOCOL_VERSION]
+}
+
+/// The `doctor` lines for a helper at a trusted path, or `None` when there is
+/// no such helper.
+pub(crate) fn helper_line(status: &HelperStatus) -> Option<String> {
+    Some(match status {
+        HelperStatus::Ready(path) => format!("  helper: ready ({})", path.display()),
+        HelperStatus::NotPermitted(path) => format!(
+            "  helper: found but cannot load ({path})\n    grant it capabilities: setcap cap_bpf,cap_perfmon+ep {path}",
+            path = path.display()
+        ),
+        HelperStatus::Incompatible(path, [magic, version]) if *magic == bailey_common::HELLO => {
+            format!(
+                "  helper: wrong protocol ({}): speaks {version}, this build speaks {}",
+                path.display(),
+                bailey_common::PROTOCOL_VERSION
+            )
+        }
+        HelperStatus::Incompatible(path, [magic, _]) => format!(
+            "  helper: unrecognised helper ({}): greeting 0x{magic:02x}",
+            path.display()
+        ),
+        HelperStatus::Missing => return None,
+    })
+}
+
+/// Find the audit helper: the first of [`HELPER_PATHS`] that is trusted.
 ///
-/// Both the probe and the audit backend resolve it through here. They used to
-/// look separately, and disagreed: the backend fell back to the bare name, which
-/// `Command` resolves on `PATH`, while the probe gave up before that and had
-/// `doctor` report a helper missing that a run would have found and used.
-///
-/// The helper is run by bailey with the caller's authority, so every candidate
-/// is held to the same standard [`runnable_as_caller`] states, wherever it was
-/// found. One that fails it is skipped like one that is not there.
+/// Both the probe and the audit backend resolve it through here, so `doctor`
+/// and a run cannot disagree about which helper is used.
 pub fn locate_helper() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("BAILEY_BPF_HELPER") {
-        let path = PathBuf::from(path);
-        if helper_is_trusted(&path) {
-            return Some(path);
-        }
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let candidate = dir.join(HELPER_BIN);
-        if helper_is_trusted(&candidate) {
-            return Some(candidate);
-        }
-    }
-    // An installed helper is the ordinary case for anyone who did not build
-    // from source, and `cargo install` puts it on `PATH` rather than beside
-    // bailey.
-    let paths = std::env::var_os("PATH")?;
-    std::env::split_paths(&paths)
-        .map(|dir| dir.join(HELPER_BIN))
-        .find(|candidate| helper_is_trusted(candidate))
+    helper_candidates()
+        .into_iter()
+        .find(|candidate| candidate.check == HelperCheck::Trusted)
+        .map(|candidate| candidate.path)
 }
 
-/// Whether a helper candidate is a file the caller may run with its authority.
-fn helper_is_trusted(candidate: &Path) -> bool {
-    std::fs::metadata(candidate)
-        .map(|meta| meta.is_file() && runnable_as_caller(&meta))
-        .unwrap_or(false)
+/// One fixed helper path and what [`check_helper`] made of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HelperCandidate {
+    /// The fixed path.
+    pub path: PathBuf,
+    /// Whether the file there may be run.
+    pub check: HelperCheck,
+}
+
+/// Each of [`HELPER_PATHS`], checked, in lookup order.
+pub(crate) fn helper_candidates() -> [HelperCandidate; 2] {
+    HELPER_PATHS.map(|path| HelperCandidate {
+        path: PathBuf::from(path),
+        check: check_helper(Path::new(path)),
+    })
+}
+
+/// The verdict on one helper path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HelperCheck {
+    /// The file may be run as the helper.
+    Trusted,
+    /// Nothing is at the path.
+    Absent,
+    /// Something is there and is not run. The reason names the failed check.
+    Refused(String),
+}
+
+impl HelperCheck {
+    /// The reason as `doctor` and the audit error print it.
+    pub(crate) fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Trusted => None,
+            Self::Absent => Some("does not exist"),
+            Self::Refused(reason) => Some(reason),
+        }
+    }
+}
+
+/// Why a helper file or directory with this owner and mode is refused, or
+/// `None` when one of `trusted` owns it and it is not group or world writable.
+fn ownership_refusal(uid: u32, mode: u32, trusted: &[u32]) -> Option<String> {
+    if !trusted.contains(&uid) {
+        Some(format!(
+            "is owned by uid {uid}, which does not stand for host root"
+        ))
+    } else if mode & 0o022 != 0 {
+        Some("is group or world writable".to_owned())
+    } else {
+        None
+    }
+}
+
+/// The owners that stand for host root in this user namespace. An
+/// unreadable `/proc/self/uid_map` trusts no one.
+fn trusted_owners() -> Vec<u32> {
+    match std::fs::read_to_string("/proc/self/uid_map") {
+        Ok(map) => trusted_owners_in(&map, overflow_uid()),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The owners that stand for host root under `map`.
+///
+/// Uid 0 counts only when it maps to host root. In a rootless container uid 0
+/// is the caller. The overflow uid counts only outside the initial namespace,
+/// where it stands for host ids nothing here could have written. In the
+/// initial namespace it is a real account, `nobody`.
+fn trusted_owners_in(map: &str, overflow: u32) -> Vec<u32> {
+    let mut owners = Vec::new();
+    if host_uid_of_root(map) == Some(0) {
+        owners.push(0);
+    }
+    if !map.split_whitespace().eq(["0", "0", "4294967295"]) {
+        owners.push(overflow);
+    }
+    owners
+}
+
+/// Who uid 0 stands for outside this user namespace, read from a `uid_map`.
+///
+/// A line is `<inside> <outside> <count>`. The entry whose range covers 0
+/// answers with the outside uid; `None` when nothing covers 0.
+pub(crate) fn host_uid_of_root(map: &str) -> Option<u32> {
+    for line in map.lines() {
+        let mut parts = line.split_whitespace();
+        let inside: u32 = parts.next()?.parse().ok()?;
+        let outside: u32 = parts.next()?.parse().ok()?;
+        let count: u32 = parts.next()?.parse().ok()?;
+        if inside == 0 && count >= 1 {
+            return Some(outside);
+        }
+    }
+    None
+}
+
+/// Apply the helper file rules to `candidate`.
+///
+/// The file must be a regular file, not a symlink. It and every directory
+/// above it must pass [`ownership_refusal`], and no directory may be a symlink,
+/// so no one but root can swap any component of the path.
+pub(crate) fn check_helper(candidate: &Path) -> HelperCheck {
+    use std::os::unix::fs::MetadataExt;
+
+    let file = match std::fs::symlink_metadata(candidate) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return HelperCheck::Absent,
+        Err(err) => return HelperCheck::Refused(format!("cannot be read ({err})")),
+    };
+    if file.file_type().is_symlink() {
+        return HelperCheck::Refused("is a symlink".to_owned());
+    }
+    if !file.is_file() {
+        return HelperCheck::Refused("is not a regular file".to_owned());
+    }
+    let trusted = trusted_owners();
+    if let Some(reason) = ownership_refusal(file.uid(), file.mode(), &trusted) {
+        return HelperCheck::Refused(reason);
+    }
+    let ancestors = candidate.ancestors().skip(1);
+    match ancestors
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .find_map(|dir| directory_refusal(dir, &trusted))
+    {
+        Some(reason) => HelperCheck::Refused(reason),
+        None => HelperCheck::Trusted,
+    }
+}
+
+/// Why a directory above a helper is refused: it is a symlink, or fails
+/// [`ownership_refusal`]. The reason names the directory.
+fn directory_refusal(dir: &Path, trusted: &[u32]) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let reason = match std::fs::symlink_metadata(dir) {
+        Err(err) => format!("cannot be read ({err})"),
+        Ok(meta) if meta.file_type().is_symlink() => "is a symlink".to_owned(),
+        Ok(meta) => ownership_refusal(meta.uid(), meta.mode(), trusted)?,
+    };
+    Some(format!("{} {reason}", dir.display()))
 }
 
 /// Whether the seccomp notification fallback observer can run on this host.
@@ -416,6 +576,250 @@ mod tests {
     #[test]
     fn probe_does_not_panic() {
         let _ = probe(false);
+    }
+
+    #[test]
+    fn only_a_trusted_owner_passes() {
+        assert_eq!(ownership_refusal(0, 0o755, &[0]), None);
+        assert_eq!(ownership_refusal(65534, 0o755, &[0, 65534]), None);
+        let reason = ownership_refusal(1000, 0o755, &[0, 65534]).unwrap();
+        assert!(reason.contains("uid 1000, which does not"), "{reason}");
+    }
+
+    #[test]
+    fn the_trusted_owners_follow_the_uid_map() {
+        let initial = "         0          0 4294967295\n";
+        assert_eq!(trusted_owners_in(initial, 65534), [0]);
+        let sandbox = "      1000       1000          1\n";
+        assert_eq!(trusted_owners_in(sandbox, 65534), [65534]);
+        let rootless = "         0       1000          1\n";
+        assert_eq!(trusted_owners_in(rootless, 65534), [65534]);
+        let partial = "         0          0       1000\n";
+        assert_eq!(trusted_owners_in(partial, 65534), [0, 65534]);
+    }
+
+    /// Where uid 0 is the caller, or the overflow id is `nobody`, neither
+    /// stands for host root.
+    #[test]
+    fn an_owner_outside_the_trusted_set_is_refused() {
+        assert!(ownership_refusal(0, 0o755, &[65534]).is_some());
+        assert!(ownership_refusal(65534, 0o755, &[0]).is_some());
+    }
+
+    #[test]
+    fn a_group_or_other_write_bit_is_refused() {
+        for mode in [0o775, 0o757, 0o1777] {
+            let reason = ownership_refusal(0, mode, &[0]).unwrap();
+            assert!(reason.contains("writable"), "{mode:o}: {reason}");
+        }
+    }
+
+    fn refusal(check: HelperCheck) -> String {
+        match check {
+            HelperCheck::Refused(reason) => reason,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn check_helper_names_why_a_path_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            check_helper(&dir.path().join("missing")),
+            HelperCheck::Absent
+        );
+
+        let reason = refusal(check_helper(dir.path()));
+        assert!(reason.contains("not a regular file"), "{reason}");
+
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink("/usr/bin/env", &link).unwrap();
+        let reason = refusal(check_helper(&link));
+        assert!(reason.contains("symlink"), "{reason}");
+
+        // Running as root would own the file, and the directory check below
+        // is what refuses it then.
+        let file = dir.path().join("bailey-bpf-helper");
+        std::fs::write(&file, "").unwrap();
+        let reason = refusal(check_helper(&file));
+        assert!(
+            reason.contains("does not stand for host root") || reason.contains("writable"),
+            "a file the caller wrote is refused: {reason}"
+        );
+    }
+
+    /// A directory anyone may write, or a symlink, above the helper would let
+    /// someone swap the path, so either one refuses it.
+    #[test]
+    fn a_swappable_directory_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let caller = unsafe { libc::geteuid() };
+        let dir = tempfile::tempdir().unwrap();
+
+        let open = dir.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let reason = directory_refusal(&open, &[caller]).unwrap();
+        assert!(
+            reason.ends_with("open is group or world writable"),
+            "{reason}"
+        );
+
+        let link = dir.path().join("bin");
+        std::os::unix::fs::symlink("/usr/bin", &link).unwrap();
+        let reason = directory_refusal(&link, &[caller]).unwrap();
+        assert!(reason.ends_with("bin is a symlink"), "{reason}");
+
+        assert_eq!(directory_refusal(dir.path(), &[caller]), None);
+    }
+
+    #[test]
+    fn the_candidates_are_the_fixed_paths_in_order() {
+        let candidates = helper_candidates();
+        let paths: Vec<&Path> = candidates.iter().map(|c| c.path.as_path()).collect();
+        assert_eq!(
+            paths,
+            [Path::new(HELPER_PATHS[0]), Path::new(HELPER_PATHS[1])]
+        );
+        assert_eq!(HELPER_PATHS[0], HELPER_INSTALL_PATH);
+        if let Some(found) = locate_helper() {
+            assert!(HELPER_PATHS.iter().any(|fixed| Path::new(fixed) == found));
+        }
+    }
+
+    #[test]
+    fn only_our_greeting_is_our_protocol() {
+        use bailey_common::{HELLO, PROTOCOL_VERSION};
+        assert!(helper_speaks_our_protocol([HELLO, PROTOCOL_VERSION]));
+        assert!(!helper_speaks_our_protocol([HELLO, PROTOCOL_VERSION + 1]));
+        assert!(!helper_speaks_our_protocol([
+            HELLO ^ 0xff,
+            PROTOCOL_VERSION
+        ]));
+    }
+
+    /// A script that sends `greeting` and then waits for stdin to close, the
+    /// way the helper waits for a target.
+    fn fake_helper(dir: &Path, name: &str, greeting: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\nprintf '{greeting}'\ncat >/dev/null\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// Probe a just-written script. A test forking in parallel can hold its
+    /// descriptor for a moment, which the kernel answers with ETXTBSY and the
+    /// probe reads as a helper that cannot start, so that one answer is retried.
+    fn status_of(path: &Path) -> HelperStatus {
+        for _ in 0..100 {
+            match helper_status_at(path) {
+                HelperStatus::NotPermitted(_) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                other => return other,
+            }
+        }
+        helper_status_at(path)
+    }
+
+    #[test]
+    fn the_status_follows_the_greeting() {
+        use bailey_common::{HELLO, PROTOCOL_VERSION};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let octal = |byte: u8| format!("\\{byte:03o}");
+
+        let ready = fake_helper(
+            dir.path(),
+            "ready",
+            &format!("{}{}", octal(HELLO), octal(PROTOCOL_VERSION)),
+        );
+        assert_eq!(status_of(&ready), HelperStatus::Ready(ready.clone()));
+
+        let other = PROTOCOL_VERSION + 1;
+        let old = fake_helper(
+            dir.path(),
+            "old",
+            &format!("{}{}", octal(HELLO), octal(other)),
+        );
+        assert_eq!(
+            status_of(&old),
+            HelperStatus::Incompatible(old.clone(), [HELLO, other])
+        );
+
+        let stranger = fake_helper(dir.path(), "stranger", "\\177\\177");
+        assert_eq!(
+            status_of(&stranger),
+            HelperStatus::Incompatible(stranger.clone(), [0x7f, 0x7f])
+        );
+
+        // The marker proves the script ran, so the answer is the missing
+        // greeting and not a spawn that failed.
+        let ran = dir.path().join("ran");
+        let silent = dir.path().join("silent");
+        std::fs::write(
+            &silent,
+            format!("#!/bin/sh\ntouch {}\nexit 1\n", ran.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&silent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut status = helper_status_at(&silent);
+        for _ in 0..100 {
+            if ran.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            status = helper_status_at(&silent);
+        }
+        assert!(ran.exists(), "the silent helper ran");
+        assert_eq!(status, HelperStatus::NotPermitted(silent.clone()));
+
+        let inert = dir.path().join("inert");
+        std::fs::write(&inert, "#!/bin/sh\n").unwrap();
+        assert_eq!(
+            helper_status_at(&inert),
+            HelperStatus::NotPermitted(inert.clone())
+        );
+    }
+
+    #[test]
+    fn each_status_has_its_doctor_line() {
+        use bailey_common::{HELLO, PROTOCOL_VERSION};
+        let path = PathBuf::from(HELPER_INSTALL_PATH);
+        let line = |status| helper_line(&status).expect("a found helper has a line");
+
+        assert_eq!(
+            line(HelperStatus::Ready(path.clone())),
+            "  helper: ready (/usr/local/bin/bailey-bpf-helper)"
+        );
+        let cannot = line(HelperStatus::NotPermitted(path.clone()));
+        assert!(
+            cannot.starts_with(
+                "  helper: found but cannot load (/usr/local/bin/bailey-bpf-helper)\n"
+            ),
+            "{cannot}"
+        );
+        assert!(cannot.contains("setcap cap_bpf,cap_perfmon+ep"), "{cannot}");
+        assert_eq!(
+            line(HelperStatus::Incompatible(
+                path.clone(),
+                [HELLO, PROTOCOL_VERSION + 1]
+            )),
+            format!(
+                "  helper: wrong protocol (/usr/local/bin/bailey-bpf-helper): speaks {}, this build speaks {PROTOCOL_VERSION}",
+                PROTOCOL_VERSION + 1
+            )
+        );
+        assert_eq!(
+            line(HelperStatus::Incompatible(path, [0x7f, 0x7f])),
+            "  helper: unrecognised helper (/usr/local/bin/bailey-bpf-helper): greeting 0x7f"
+        );
+        assert_eq!(helper_line(&HelperStatus::Missing), None);
     }
 
     #[test]

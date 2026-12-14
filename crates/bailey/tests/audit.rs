@@ -20,31 +20,70 @@ fn bailey() -> &'static str {
     env!("CARGO_BIN_EXE_bailey")
 }
 
-/// The helper, if one is configured and able to load its programs.
-/// `doctor` and a run must agree about where the helper is. They looked
-/// separately once, and disagreed: a helper installed on PATH was reported
-/// missing by `doctor` while `bailey audit` used it happily.
-#[test]
-fn the_helper_is_found_on_path() {
-    let dir = tempfile::tempdir().unwrap();
-    let installed = dir.path().join("bailey-bpf-helper");
-    fs::write(&installed, "#!/bin/sh\nexit 0\n").unwrap();
-    fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o755)).unwrap();
+/// A `bailey` command with `HOME`, `XDG_CONFIG_HOME` and `XDG_DATA_HOME`
+/// under `root`, so a config on the developer's machine cannot change a run.
+fn pinned(root: &Path) -> Command {
+    pinned_program(Path::new(bailey()), root)
+}
 
-    // Somewhere with no helper beside it, so only PATH can answer.
-    let elsewhere = dir.path().join("bin");
-    fs::create_dir(&elsewhere).unwrap();
-    let bailey_copy = elsewhere.join("bailey");
+/// [`pinned`], for a copy of the binary somewhere else.
+fn pinned_program(program: &Path, root: &Path) -> Command {
+    let mut command = Command::new(program);
+    for (key, dir) in [
+        ("HOME", "home"),
+        ("XDG_CONFIG_HOME", "config"),
+        ("XDG_DATA_HOME", "data"),
+    ] {
+        let path = root.join(dir);
+        fs::create_dir_all(&path).unwrap();
+        command.env(key, path);
+    }
+    command
+}
+
+/// The two places a helper is accepted from.
+const FIXED_PATHS: [&str; 2] = [
+    "/usr/local/bin/bailey-bpf-helper",
+    "/usr/bin/bailey-bpf-helper",
+];
+
+/// Whether a helper at one of the fixed paths is trusted on this host.
+fn fixed_helper_trusted() -> bool {
+    bailey::backend::probe::locate_helper().is_some()
+}
+
+/// A helper the caller could write is never run, wherever it is put: on
+/// `PATH`, beside the binary, or named by the variable that used to choose
+/// it. A target that can write its own files must not be able to plant one.
+#[test]
+fn a_helper_outside_the_fixed_paths_is_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("planted-helper-ran");
+    let script = format!("#!/bin/sh\ntouch {}\nexit 0\n", marker.display());
+
+    let on_path = dir.path().join("path");
+    let beside = dir.path().join("bin");
+    fs::create_dir(&on_path).unwrap();
+    fs::create_dir(&beside).unwrap();
+    for planted in [
+        on_path.join("bailey-bpf-helper"),
+        beside.join("bailey-bpf-helper"),
+    ] {
+        fs::write(&planted, &script).unwrap();
+        fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let bailey_copy = beside.join("bailey");
     fs::copy(bailey(), &bailey_copy).unwrap();
 
     // The copy was just written, and a test forking in parallel can hold its
     // descriptor for a moment, which the kernel answers with ETXTBSY.
     let output = (0..100)
         .find_map(|_| {
-            match Command::new(&bailey_copy)
+            match pinned_program(&bailey_copy, env.path())
                 .arg("doctor")
-                .env("PATH", dir.path())
-                .env_remove("BAILEY_BPF_HELPER")
+                .env("PATH", &on_path)
+                .env("BAILEY_BPF_HELPER", on_path.join("bailey-bpf-helper"))
                 .output()
             {
                 Err(error) if error.raw_os_error() == Some(libc::ETXTBSY) => {
@@ -59,36 +98,31 @@ fn the_helper_is_found_on_path() {
     let report = String::from_utf8_lossy(&output.stdout);
 
     assert!(
-        !report.contains("helper: not found"),
-        "a helper on PATH is one a run would use, so `doctor` must see it: {report}"
+        !marker.exists(),
+        "a planted helper must never run: {report}"
     );
+    let planted = dir.path().display().to_string();
     assert!(
-        report.contains(&installed.display().to_string()),
-        "and must name the one it found: {report}"
+        report
+            .lines()
+            .filter(|line| line.contains("helper"))
+            .all(|line| !line.contains(&planted)),
+        "no planted path is named as a helper: {report}"
     );
 }
 
+/// The helper, when one at a fixed path is trusted and loads its programs.
+/// A trusted helper that cannot load makes the eBPF variants skip.
 fn helper() -> Option<PathBuf> {
-    let path = PathBuf::from(std::env::var_os("BAILEY_BPF_HELPER")?);
-    path.is_file().then_some(path)
+    match bailey::backend::probe::probe(true).helper {
+        bailey::backend::probe::HelperStatus::Ready(path) => Some(path),
+        _ => None,
+    }
 }
 
 /// Whether the fallback observer can record on this host.
 fn fallback_available() -> bool {
     bailey::backend::probe::fallback_status().is_available()
-}
-
-/// Whether a helper is discoverable with `BAILEY_BPF_HELPER` cleared and
-/// `PATH` pointing at `dir`, by asking `doctor` the same question a run
-/// would ask.
-fn helper_discoverable_with_path(dir: &Path) -> bool {
-    let output = Command::new(bailey())
-        .arg("doctor")
-        .env_remove("BAILEY_BPF_HELPER")
-        .env("PATH", dir)
-        .output()
-        .unwrap();
-    !String::from_utf8_lossy(&output.stdout).contains("helper: not found")
 }
 
 /// The observers this host can record with, in preference order.
@@ -115,11 +149,11 @@ fn observers() -> Vec<&'static str> {
 }
 
 /// Run an audit that saves a trace, and return the parsed trace.
-fn trace_of(helper: Option<&Path>, dir: &Path, args: &[&str]) -> Value {
+fn trace_of(dir: &Path, args: &[&str]) -> Value {
     let path = dir.join("trace.json");
     let mut full = vec!["audit", "--save-trace", path.to_str().unwrap()];
     full.extend_from_slice(args);
-    let output = audit_in(helper, Some(dir), &full);
+    let output = audit_in(Some(dir), &full);
     assert!(
         path.exists(),
         "audit did not produce a trace: {}",
@@ -130,34 +164,28 @@ fn trace_of(helper: Option<&Path>, dir: &Path, args: &[&str]) -> Value {
 
 /// Run an audit that saves a trace, and return the process output and the
 /// parsed trace together, for the scenarios that assert on both.
-fn audit_and_trace(
-    helper: Option<&Path>,
-    dir: &Path,
-    args: &[&str],
-) -> (std::process::Output, Value) {
+fn audit_and_trace(dir: &Path, args: &[&str]) -> (std::process::Output, Value) {
     let path = dir.join("trace.json");
     let mut full = vec!["audit", "--save-trace", path.to_str().unwrap()];
     full.extend_from_slice(args);
-    let output = audit_in(helper, Some(dir), &full);
+    let output = audit_in(Some(dir), &full);
     let trace: Value =
         serde_json::from_str(&fs::read_to_string(&path).unwrap()).expect("the audit wrote a trace");
     (output, trace)
 }
 
-fn audit(helper: Option<&Path>, args: &[&str]) -> std::process::Output {
-    audit_in(helper, None, args)
+fn audit(args: &[&str]) -> std::process::Output {
+    audit_in(None, args)
 }
 
 /// Run an audit rooted at `dir`, so config discovery cannot pick up a
 /// `bailey.toml` belonging to whatever directory the suite runs from.
-fn audit_in(helper: Option<&Path>, dir: Option<&Path>, args: &[&str]) -> std::process::Output {
-    let mut command = Command::new(bailey());
+fn audit_in(dir: Option<&Path>, args: &[&str]) -> std::process::Output {
+    let home = tempfile::tempdir().unwrap();
+    let mut command = pinned(home.path());
     command.args(args);
     if let Some(dir) = dir {
         command.current_dir(dir);
-    }
-    if let Some(helper) = helper {
-        command.env("BAILEY_BPF_HELPER", helper);
     }
     command.output().unwrap()
 }
@@ -212,10 +240,9 @@ print("done")
     )
 }
 
-fn startup_access(observer: &str, helper: Option<&Path>) {
+fn startup_access(observer: &str) {
     let dir = tempfile::tempdir().unwrap();
     let trace = trace_of(
-        helper,
         dir.path(),
         &["--observer", observer, "/bin/sh", "-c", "true"],
     );
@@ -245,28 +272,24 @@ fn startup_access(observer: &str, helper: Option<&Path>) {
 
 #[test]
 fn startup_access_is_recorded() {
-    let helper = helper();
     for observer in observers() {
-        startup_access(observer, helper.as_deref());
+        startup_access(observer);
     }
 }
 
-fn confined_during_audit(observer: &str, helper: Option<&Path>) {
+fn confined_during_audit(observer: &str) {
     let dir = tempfile::tempdir().unwrap();
     let secret = dir.path().join("secret.txt");
     fs::write(&secret, "top-secret").unwrap();
 
-    let output = audit(
-        helper,
-        &[
-            "audit",
-            "--observer",
-            observer,
-            "/bin/sh",
-            "-c",
-            &format!("cat {}", secret.display()),
-        ],
-    );
+    let output = audit(&[
+        "audit",
+        "--observer",
+        observer,
+        "/bin/sh",
+        "-c",
+        &format!("cat {}", secret.display()),
+    ]);
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
@@ -284,29 +307,25 @@ fn the_target_is_confined_during_an_audit() {
         }
         return;
     }
-    let helper = helper();
     for observer in observers() {
-        confined_during_audit(observer, helper.as_deref());
+        confined_during_audit(observer);
     }
 }
 
-fn refused_egress(observer: &str, helper: Option<&Path>, python: &str) {
-    let output = audit(
-        helper,
-        &[
-            "audit",
-            "--observer",
-            observer,
-            python,
-            "-c",
-            "import socket\n\
+fn refused_egress(observer: &str, python: &str) {
+    let output = audit(&[
+        "audit",
+        "--observer",
+        observer,
+        python,
+        "-c",
+        "import socket\n\
              try:\n\
              \x20   socket.socket().connect(('1.1.1.1', 443))\n\
              \x20   print('connected')\n\
              except OSError:\n\
              \x20   print('refused')\n",
-        ],
-    );
+    ]);
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
@@ -321,33 +340,29 @@ fn an_ungranted_egress_attempt_is_refused_during_an_audit() {
         common::skip("needs python3");
         return;
     };
-    let helper = helper();
     for observer in observers() {
-        refused_egress(observer, helper.as_deref(), python);
+        refused_egress(observer, python);
     }
 }
 
 /// Audit runs in the host namespace by design, so a policy whose mode asks
 /// for more than Landlock's TCP rules names the gap instead of quietly
 /// skipping it. The note is the audit's own, not an observer's.
-fn network_gap_named(observer: &str, helper: Option<&Path>) {
+fn network_gap_named(observer: &str) {
     let dir = tempfile::tempdir().unwrap();
 
     let private = dir.path().join("private.toml");
     fs::write(&private, "[network]\nmode = \"private\"\n").unwrap();
-    let output = audit(
-        helper,
-        &[
-            "audit",
-            "--observer",
-            observer,
-            "-c",
-            private.to_str().unwrap(),
-            "/bin/sh",
-            "-c",
-            "true",
-        ],
-    );
+    let output = audit(&[
+        "audit",
+        "--observer",
+        observer,
+        "-c",
+        private.to_str().unwrap(),
+        "/bin/sh",
+        "-c",
+        "true",
+    ]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("audit runs in the host namespace"),
@@ -360,19 +375,16 @@ fn network_gap_named(observer: &str, helper: Option<&Path>) {
 
     let brokered = dir.path().join("brokered.toml");
     fs::write(&brokered, "[network]\nbroker = \"10.0.0.1:9999\"\n").unwrap();
-    let output = audit(
-        helper,
-        &[
-            "audit",
-            "--observer",
-            observer,
-            "-c",
-            brokered.to_str().unwrap(),
-            "/bin/sh",
-            "-c",
-            "true",
-        ],
-    );
+    let output = audit(&[
+        "audit",
+        "--observer",
+        observer,
+        "-c",
+        brokered.to_str().unwrap(),
+        "/bin/sh",
+        "-c",
+        "true",
+    ]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("the broker at 10.0.0.1:9999"),
@@ -386,31 +398,27 @@ fn network_gap_named(observer: &str, helper: Option<&Path>) {
 
 #[test]
 fn an_audit_of_a_network_mode_it_cannot_honour_names_the_gap() {
-    let helper = helper();
     for observer in observers() {
-        network_gap_named(observer, helper.as_deref());
+        network_gap_named(observer);
     }
 }
 
 /// `--unconfined` lifts the filter that the fallback observes through, so
 /// the fallback has nothing to record with and refuses the combination.
-fn unconfined_opt_in(helper: &Path) {
+fn unconfined_opt_in() {
     let dir = tempfile::tempdir().unwrap();
     let secret = dir.path().join("secret.txt");
     fs::write(&secret, "top-secret").unwrap();
 
-    let output = audit(
-        Some(helper),
-        &[
-            "audit",
-            "--observer",
-            "ebpf",
-            "--unconfined",
-            "/bin/sh",
-            "-c",
-            &format!("cat {}", secret.display()),
-        ],
-    );
+    let output = audit(&[
+        "audit",
+        "--observer",
+        "ebpf",
+        "--unconfined",
+        "/bin/sh",
+        "-c",
+        &format!("cat {}", secret.display()),
+    ]);
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -427,18 +435,17 @@ fn unconfined_opt_in(helper: &Path) {
 #[test]
 fn unconfined_is_an_explicit_opt_in() {
     match helper() {
-        Some(helper) => unconfined_opt_in(&helper),
+        Some(_) => unconfined_opt_in(),
         None => common::skip_variant("ebpf", "no audit helper configured"),
     }
     common::skip_variant("seccomp", "--unconfined needs the eBPF observer");
 }
 
-fn child_execution_recorded(observer: &str, helper: Option<&Path>) {
+fn child_execution_recorded(observer: &str) {
     let dir = tempfile::tempdir().unwrap();
     // `exec` replaces the shell, so the executed program is the target process
     // itself rather than a short-lived child.
     let trace = trace_of(
-        helper,
         dir.path(),
         &["--observer", observer, "/bin/sh", "-c", "exec /bin/true"],
     );
@@ -459,20 +466,18 @@ fn child_execution_recorded(observer: &str, helper: Option<&Path>) {
 
 #[test]
 fn execution_of_a_child_program_is_recorded() {
-    let helper = helper();
     for observer in observers() {
-        child_execution_recorded(observer, helper.as_deref());
+        child_execution_recorded(observer);
     }
 }
 
-fn short_lived_child_recorded(observer: &str, helper: Option<&Path>) {
+fn short_lived_child_recorded(observer: &str) {
     let dir = tempfile::tempdir().unwrap();
     // `cat` lives a couple of milliseconds. Under process-tree scoping its
     // exec falls inside the polling window and is missed; under cgroup
     // scoping it is in scope from its first instruction. The fallback sees
     // every notified syscall directly, so it has no polling window at all.
     let trace = trace_of(
-        helper,
         dir.path(),
         &[
             "--observer",
@@ -514,16 +519,14 @@ fn a_short_lived_child_is_recorded_when_scoping_by_cgroup() {
         common::skip_variant("seccomp", "no cgroup to scope observation to");
         return;
     }
-    let helper = helper();
     for observer in observers() {
-        short_lived_child_recorded(observer, helper.as_deref());
+        short_lived_child_recorded(observer);
     }
 }
 
-fn peaks_recorded(observer: &str, helper: Option<&Path>) {
+fn peaks_recorded(observer: &str) {
     let dir = tempfile::tempdir().unwrap();
     let trace = trace_of(
-        helper,
         dir.path(),
         &[
             "--observer",
@@ -573,13 +576,12 @@ fn peaks_are_recorded_when_the_cgroup_carries_them() {
         );
         return;
     }
-    let helper = helper();
     for observer in observers() {
-        peaks_recorded(observer, helper.as_deref());
+        peaks_recorded(observer);
     }
 }
 
-fn unmeasured_peak_explained(observer: &str, helper: Option<&Path>) {
+fn unmeasured_peak_explained(observer: &str) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("trace.json");
     let override_path = "/nonexistent";
@@ -596,9 +598,6 @@ fn unmeasured_peak_explained(observer: &str, helper: Option<&Path>) {
             "true",
         ])
         .env("BAILEY_CGROUP_ROOT", override_path);
-    if let Some(helper) = helper {
-        command.env("BAILEY_BPF_HELPER", helper);
-    }
     let output = command.output().unwrap();
     assert!(
         path.exists(),
@@ -637,9 +636,8 @@ fn unmeasured_peak_explained(observer: &str, helper: Option<&Path>) {
 /// reason says what was lost rather than leaving the fields absent.
 #[test]
 fn an_unmeasured_peak_says_why() {
-    let helper = helper();
     for observer in observers() {
-        unmeasured_peak_explained(observer, helper.as_deref());
+        unmeasured_peak_explained(observer);
     }
 }
 
@@ -661,7 +659,6 @@ fn a_fallback_trace_carries_measured_usage() {
     }
     let dir = tempfile::tempdir().unwrap();
     let trace = trace_of(
-        None,
         dir.path(),
         &["--observer", "seccomp", "/bin/sh", "-c", "true"],
     );
@@ -691,15 +688,14 @@ fn auto_falls_back_without_a_helper() {
         common::skip("the fallback observer is unavailable on this host");
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
-    if helper_discoverable_with_path(dir.path()) {
-        common::skip("a helper is discoverable without BAILEY_BPF_HELPER");
+    if fixed_helper_trusted() {
+        common::skip("a fixed-path helper is trusted");
         return;
     }
 
-    let missing = dir.path().join("no-such-helper");
+    let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("trace.json");
-    let output = Command::new(bailey())
+    let output = pinned(dir.path())
         .args([
             "audit",
             "--save-trace",
@@ -708,7 +704,6 @@ fn auto_falls_back_without_a_helper() {
             "-c",
             "true",
         ])
-        .env("BAILEY_BPF_HELPER", &missing)
         .env("PATH", dir.path())
         .output()
         .unwrap();
@@ -728,20 +723,25 @@ fn auto_falls_back_without_a_helper() {
         stderr.contains("seccomp fallback observer"),
         "auto must say that it fell back: {stderr}"
     );
+    for fixed in FIXED_PATHS {
+        assert!(
+            stderr.contains(fixed),
+            "the fallback names {fixed}: {stderr}"
+        );
+    }
 }
 
 /// Forcing eBPF without a helper fails the audit instead of falling back.
 #[test]
 fn forced_ebpf_fails_without_a_helper() {
-    let dir = tempfile::tempdir().unwrap();
-    if helper_discoverable_with_path(dir.path()) {
-        common::skip("a helper is discoverable without BAILEY_BPF_HELPER");
+    if fixed_helper_trusted() {
+        common::skip("a fixed-path helper is trusted");
         return;
     }
 
-    let missing = dir.path().join("no-such-helper");
+    let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("trace.json");
-    let output = Command::new(bailey())
+    let output = pinned(dir.path())
         .args([
             "audit",
             "--observer",
@@ -752,7 +752,6 @@ fn forced_ebpf_fails_without_a_helper() {
             "-c",
             "true",
         ])
-        .env("BAILEY_BPF_HELPER", &missing)
         .env("PATH", dir.path())
         .output()
         .unwrap();
@@ -762,10 +761,36 @@ fn forced_ebpf_fails_without_a_helper() {
     );
     assert!(!path.exists(), "no trace for a run that never recorded");
     let stderr = String::from_utf8_lossy(&output.stderr);
+    for fixed in FIXED_PATHS {
+        assert!(
+            stderr.contains(fixed),
+            "the failure names {fixed}: {stderr}"
+        );
+    }
+}
+
+/// Without a trusted helper, `doctor` says why each fixed path was refused
+/// and where to install one.
+#[test]
+fn doctor_prints_the_install_line_without_a_trusted_helper() {
+    if fixed_helper_trusted() {
+        common::skip("a fixed-path helper is trusted");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let output = pinned(dir.path()).arg("doctor").output().unwrap();
+    let report = String::from_utf8_lossy(&output.stdout);
+    for fixed in FIXED_PATHS {
+        assert!(
+            report.contains(&format!("  helper: refused {fixed}: ")),
+            "{fixed} is named with its reason: {report}"
+        );
+    }
     assert!(
-        stderr.contains("bailey-bpf-helper"),
-        "the failure must say what to build: {stderr}"
+        report.contains("  helper install: /usr/local/bin/bailey-bpf-helper\n"),
+        "{report}"
     );
+    assert!(!report.contains("helper: not found"), "{report}");
 }
 
 /// `--unconfined` lifts the very filter the fallback observes through, so
@@ -886,18 +911,15 @@ fn a_path_swapped_after_observation_is_still_confined() {
     let script = dir.path().join("race.py");
     fs::write(&script, python_race(&granted, &secret)).unwrap();
 
-    let output = audit(
-        None,
-        &[
-            "audit",
-            "--observer",
-            "seccomp",
-            "-c",
-            config.to_str().unwrap(),
-            python,
-            &script.display().to_string(),
-        ],
-    );
+    let output = audit(&[
+        "audit",
+        "--observer",
+        "seccomp",
+        "-c",
+        config.to_str().unwrap(),
+        python,
+        &script.display().to_string(),
+    ]);
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
@@ -933,7 +955,6 @@ fn a_nested_fallback_audit_is_refused() {
     .unwrap();
 
     let output = audit_in(
-        None,
         Some(dir.path()),
         &[
             "audit",
@@ -1069,7 +1090,6 @@ print(open("{}").read(), end="")
     .unwrap();
 
     let (output, trace) = audit_and_trace(
-        None,
         dir.path(),
         &[
             "--observer",

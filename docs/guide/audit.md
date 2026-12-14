@@ -168,12 +168,23 @@ Auto-falling back is loud, twice. When the helper is not found, the run prints
 the reason and the cost before the target starts:
 
 ```
-bailey: warning: required kernel feature unavailable: no `bailey-bpf-helper`
-found. Looked at $BAILEY_BPF_HELPER, beside this executable, and on PATH.
-Build it with `cargo build --release -p bailey-bpf-helper`, then grant it
-capabilities with `setcap cap_bpf,cap_perfmon+ep`.; recording with the seccomp
-fallback observer instead. It is less complete than eBPF, and each observed
-open, exec and connect waits for bailey.
+bailey: warning: required kernel feature unavailable: no trusted
+`bailey-bpf-helper`: /usr/local/bin/bailey-bpf-helper does not exist,
+/usr/bin/bailey-bpf-helper does not exist. Build it with `cargo build --release
+-p bailey-bpf-helper`, install it as root with `install -m 0755
+target/release/bailey-bpf-helper /usr/local/bin/bailey-bpf-helper`, then grant
+it capabilities with `setcap cap_bpf,cap_perfmon+ep
+/usr/local/bin/bailey-bpf-helper`; recording with the seccomp fallback observer
+instead. It is less complete than eBPF, and each observed open, exec and
+connect waits for bailey.
+```
+
+A file at either path that fails the [ownership
+rule](/guide/installation#how-the-helper-is-found) is not run, and the audit
+names it before the target starts:
+
+```
+bailey: warning: refused audit helper /usr/local/bin/bailey-bpf-helper: is group or world writable
 ```
 
 and after the findings, what the fallback does not see:

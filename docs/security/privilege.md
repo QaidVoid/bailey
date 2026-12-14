@@ -32,11 +32,20 @@ fallback observer needs no privilege at all, and records less; the helper is
 what makes a trace complete, not what makes an audit possible.
 
 ```sh
-sudo setcap cap_bpf,cap_perfmon+ep ./target/release/bailey-bpf-helper
+sudo install -o root -g root -m 0755 target/release/bailey-bpf-helper /usr/local/bin/bailey-bpf-helper
+sudo setcap cap_bpf,cap_perfmon+ep /usr/local/bin/bailey-bpf-helper
 ```
 
 The design constraints on that binary:
 
+- **It is accepted from two fixed paths only.** Bailey runs the helper with the
+  caller's authority, and the helper holds capabilities. It is accepted only at
+  `/usr/local/bin/bailey-bpf-helper` or `/usr/bin/bailey-bpf-helper`, as a
+  regular file owned by root, or by the overflow id inside a user namespace.
+  Every directory above it must have the same owners and not be a symlink, and
+  none of them may be group or world writable. `PATH`, the directory of the
+  `bailey` executable, and the environment are never consulted, so a program
+  that can write the caller's files cannot plant a helper.
 - **The main tool has no eBPF code and no capabilities.** It cannot load programs
   even if compromised.
 - **Neither observer spawns the target privileged.** The unprivileged main tool

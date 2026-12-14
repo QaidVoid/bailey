@@ -134,7 +134,9 @@ fn doctor_reports_the_fallback_observer() {
     let dir = tempfile::tempdir().unwrap();
     let output = Command::new(bailey())
         .arg("doctor")
-        .env("BAILEY_BPF_HELPER", dir.path().join("no-such-helper"))
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path().join("config"))
+        .env("XDG_DATA_HOME", dir.path().join("data"))
         .output()
         .unwrap();
     let report = String::from_utf8_lossy(&output.stdout);
@@ -817,10 +819,8 @@ fn a_profile_others_can_write_is_refused() {
 /// invocation only re-checks fingerprints and runs.
 #[test]
 fn a_skip_is_logged_where_ci_reads_it() {
-    if std::env::var_os("BAILEY_BPF_HELPER").is_some() {
-        common::skip(
-            "the audit helper is configured, so the sibling test would run instead of skipping",
-        );
+    if bailey::backend::probe::locate_helper().is_some() {
+        common::skip("a fixed-path helper is trusted");
         return;
     }
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
@@ -838,7 +838,6 @@ fn a_skip_is_logged_where_ci_reads_it() {
             "--nocapture",
         ])
         .env("BAILEY_TEST_SKIP_LOG", &log)
-        .env_remove("BAILEY_BPF_HELPER")
         .output()
         .unwrap();
     assert!(

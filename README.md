@@ -70,14 +70,18 @@ cargo install bpf-linker
 cargo build --release -p bailey-bpf-helper
 ```
 
-It is the only component that needs privilege. Grant it capabilities once:
+It is the only component that needs privilege. Install it as root and grant it
+capabilities once:
 
 ```sh
-sudo setcap cap_bpf,cap_perfmon+ep ./target/release/bailey-bpf-helper
+sudo install -o root -g root -m 0755 target/release/bailey-bpf-helper /usr/local/bin/bailey-bpf-helper
+sudo setcap cap_bpf,cap_perfmon+ep /usr/local/bin/bailey-bpf-helper
 ```
 
-The main tool finds the helper through `BAILEY_BPF_HELPER`, then next to its own
-executable, then on `PATH`. Without it, `bailey audit` still runs on Linux 5.5+:
+The main tool accepts the helper only at `/usr/local/bin/bailey-bpf-helper` or
+`/usr/bin/bailey-bpf-helper`, root-owned and not group or world writable. It
+never looks on `PATH`, beside itself, or in the environment. Without it,
+`bailey audit` still runs on Linux 5.5+:
 it says so and records with the unprivileged seccomp fallback, which sees less
 than eBPF.
 

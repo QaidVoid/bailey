@@ -10,8 +10,10 @@
 //! target released before then would do its most interesting work, loading its
 //! libraries, unobserved.
 //!
-//! The helper binary is located via the `BAILEY_BPF_HELPER` environment
-//! variable, then next to the running executable, then on `PATH`.
+//! The helper is accepted only from the fixed paths in
+//! [`crate::backend::probe::HELPER_PATHS`], root-owned and not group or world
+//! writable. `PATH`, the binary's directory, and the environment are never
+//! consulted.
 
 use std::io::{Read, Write};
 use std::mem::size_of;
@@ -26,6 +28,7 @@ use bailey_common::{
 };
 
 use crate::backend::enforce::Confined;
+use crate::backend::probe::{HELPER_INSTALL_PATH, HelperCandidate};
 use crate::backend::{BackendError, Target};
 use crate::event::{AccessEvent, AccessKind, Resolution, Resource, Trace, Usage};
 
@@ -243,13 +246,26 @@ fn read_frames(stream: &mut impl Read) -> Trace {
 
 fn locate_helper() -> Result<PathBuf, BackendError> {
     crate::backend::probe::locate_helper().ok_or_else(|| {
-        BackendError::Unsupported(format!(
-            "no `{HELPER_BIN}` found. Looked at $BAILEY_BPF_HELPER, beside this \
-             executable, and on PATH. Build it with `cargo build --release -p \
-             bailey-bpf-helper`, then grant it capabilities with `setcap \
-             cap_bpf,cap_perfmon+ep`."
-        ))
+        BackendError::Unsupported(no_helper_error(&crate::backend::probe::helper_candidates()))
     })
+}
+
+/// Why no helper was accepted, naming each fixed path and its refusal.
+pub(crate) fn no_helper_error(candidates: &[HelperCandidate]) -> String {
+    let refusals = candidates
+        .iter()
+        .filter_map(|candidate| {
+            let reason = candidate.check.reason()?;
+            Some(format!("{} {reason}", candidate.path.display()))
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "no trusted `{HELPER_BIN}`: {refusals}. Build it with `cargo build --release \
+         -p bailey-bpf-helper`, install it as root with `install -m 0755 \
+         target/release/bailey-bpf-helper {HELPER_INSTALL_PATH}`, then grant it \
+         capabilities with `setcap cap_bpf,cap_perfmon+ep {HELPER_INSTALL_PATH}`"
+    )
 }
 
 fn to_event(record: &AccessRecord) -> AccessEvent {
@@ -365,4 +381,33 @@ pub fn run_unconfined(target: &Target) -> Result<(i32, Trace), BackendError> {
         ],
     });
     Ok((status.code().unwrap_or(-1), trace))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::probe::{HELPER_PATHS, HelperCheck};
+
+    #[test]
+    fn the_no_helper_error_names_both_paths_and_why() {
+        let candidates = [
+            HelperCandidate {
+                path: PathBuf::from(HELPER_PATHS[0]),
+                check: HelperCheck::Absent,
+            },
+            HelperCandidate {
+                path: PathBuf::from(HELPER_PATHS[1]),
+                check: HelperCheck::Refused("is group or world writable".into()),
+            },
+        ];
+        let message = no_helper_error(&candidates);
+        assert!(
+            message.contains("/usr/local/bin/bailey-bpf-helper does not exist"),
+            "{message}"
+        );
+        assert!(
+            message.contains("/usr/bin/bailey-bpf-helper is group or world writable"),
+            "{message}"
+        );
+    }
 }

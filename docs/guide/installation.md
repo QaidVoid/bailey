@@ -60,10 +60,11 @@ cargo install bpf-linker
 cargo build --release -p bailey-bpf-helper
 ```
 
-Then grant the helper its capabilities, once:
+Then install it as root and grant it its capabilities, once:
 
 ```sh
-sudo setcap cap_bpf,cap_perfmon+ep ./target/release/bailey-bpf-helper
+sudo install -o root -g root -m 0755 target/release/bailey-bpf-helper /usr/local/bin/bailey-bpf-helper
+sudo setcap cap_bpf,cap_perfmon+ep /usr/local/bin/bailey-bpf-helper
 ```
 
 With that in place, `bailey audit` runs unprivileged and drives the helper. If you
@@ -82,11 +83,18 @@ privilege.
 
 ### How the helper is found
 
-In order:
+Bailey accepts the helper from exactly two paths, in this order:
 
-1. The path in the `BAILEY_BPF_HELPER` environment variable.
-2. A `bailey-bpf-helper` next to the `bailey` executable.
-3. `bailey-bpf-helper` on `PATH`.
+1. `/usr/local/bin/bailey-bpf-helper`
+2. `/usr/bin/bailey-bpf-helper`
+
+The file must be a regular file, not a symlink. It and every directory above
+it must be owned by root, or by the overflow id inside a user namespace, and
+none may be group or world writable or a symlink. `PATH`, the directory of the
+`bailey` executable, and environment variables are never consulted. The helper
+holds capabilities and bailey starts it with your authority, so a lookup
+anything you run could write to would let that program choose what runs.
+`bailey doctor` names each path and why it was refused.
 
 ## Checking your kernel
 
