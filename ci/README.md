@@ -13,7 +13,7 @@ Every entry is one line in `ci/kernels.json` plus two expectation files,
 | --- | --- | --- | --- |
 | `5.15` | v5.15.225 | ABI 1 | Oldest supported kernel. Filesystem rules only. |
 | `6.1` | v6.1.192 | ABI 2 | Adds `refer`. Still no network rules. |
-| `6.12` | v6.12.118 | ABI 6 | Network rules and scoping, plus a delegated cgroup. |
+| `6.12` | v6.12.118 | ABI 6 | Network rules and scoping, plus a delegated cgroup. The one entry that records audits through the eBPF helper. |
 | `6.12-nolandlock` | v6.12.118 | none | The `lsm=` line omits `landlock`: every degradation bailey reports when Landlock is absent. |
 | `6.12-nocgroup` | v6.12.118 | ABI 6 | `"cgroup": false`: no delegated cgroup, so the rlimit fallback paths run and the cgroup tests skip. |
 | `6.12-cgroup-nojoin` | v6.12.118 | ABI 6 | Delegated cgroup, but the caller stays outside the subtree: the skip-with-warning behaviour for a caller that cannot join. |
@@ -35,6 +35,28 @@ vng --network user --cpus 8 -m 8192 -r v6.12.118 \
 `<id>` selects the entry, and the `KEY=VALUE` pairs are exported into the
 dropped user's environment. Point the two homes at wherever this machine keeps
 its toolchain; the guest shares the repository tree but not those directories.
+
+## The audit helper on 6.12
+
+Only the `6.12` entry runs the eBPF audit tests for real. Before booting it,
+the job builds the helper on the host, which needs the nightly toolchain with
+`rust-src` and `bpf-linker` at the version `BPF_LINKER_VERSION` pins in
+`.github/workflows/ci.yml`, currently 0.10.4:
+
+```sh
+rustup toolchain install nightly --profile minimal --component rust-src
+cargo install bpf-linker --locked --version 0.10.4
+cargo build --release -p bailey-bpf-helper
+```
+
+`ci/guest.sh` then installs `target/release/bailey-bpf-helper` as root at
+`/usr/local/bin/bailey-bpf-helper`, asserts it and its directory are
+root-owned and closed to group and world writes, and grants `cap_bpf` and
+`cap_perfmon` with `setcap`. Bailey trusts only that path and
+`/usr/bin/bailey-bpf-helper`, so a helper copied anywhere else would leave the
+eBPF tests skipping and the entry failing its expectations. The guest needs no
+network and no toolchain for this. A local `6.12` boot needs the release
+helper built first, or the guest stops with a named error.
 
 Things a local boot needs that CI's runner already has:
 
@@ -68,8 +90,10 @@ job log instead, between these markers:
 
 ```
 === bailey doctor (6.12) ===
+=== end doctor (6.12) ===
 === cargo test status (6.12): 0
 === skip log (6.12) ===
+=== end skip log (6.12) ===
 ```
 
 ## Regenerating an expectation
@@ -79,11 +103,18 @@ skips somewhere, run the entry, then replace the expectation with what the
 guest actually printed:
 
 ```sh
-sed -n '/^=== bailey doctor (6.12) ===$/,/^=== cargo test status/p' \
-    6.12.log | sed '1d;$d' > ci/kernels/6.12.doctor
-sed -n '/^=== skip log (6.12) ===$/,$p' \
-    6.12.log | sed '1d' > ci/kernels/6.12.skips
+sed -n '/^=== bailey doctor (6.12) ===$/,/^=== end doctor (6.12) ===$/p' \
+    6.12.log | sed '1d;$d' |
+    grep -v -e 'built-in broker:' -e 'broker = "builtin"' > ci/kernels/6.12.doctor
+sed -n '/^=== skip log (6.12) ===$/,/^=== end skip log (6.12) ===$/p' \
+    6.12.log | sed '1d;$d' | sed 's/\t/ # /' > ci/kernels/6.12.skips
 ```
+
+The doctor file drops the `built-in broker:` line, which carries the runner's
+checkout path, and the line under it. The skip log separates key and reason
+with a tab, which becomes ` # `. The log has no `?` prefixes, so carry them
+over from the previous file for the lines that depend on the moment rather
+than the kernel.
 
 Read the diff before committing it: the checker treats every line as a claim,
 and a regenerated file that silently drops a required line weakens the job.

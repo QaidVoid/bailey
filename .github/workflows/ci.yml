@@ -91,6 +91,11 @@ jobs:
   kernels:
     needs: read-matrix
     runs-on: ubuntu-24.04
+    env:
+      # The audit helper's linker, pinned. It loads the LLVM the nightly
+      # ships, and the nightly is not pinned, so a nightly this version
+      # cannot link with fails the helper build step, never the suite.
+      BPF_LINKER_VERSION: 0.10.4
     strategy:
       fail-fast: false
       matrix:
@@ -134,6 +139,26 @@ jobs:
         run: |
           cargo test --no-run
           cargo build -p bailey
+
+      # Only the 6.12 entry records through the eBPF helper. The guest
+      # installs it the way a user does, root-owned at the path bailey
+      # trusts, so these steps only produce the binary. Each is its own step
+      # so a failure names its cause.
+      - name: Install the nightly toolchain for the helper
+        if: matrix.kernel.id == '6.12'
+        run: rustup toolchain install nightly --profile minimal --component rust-src
+
+      - name: Install bpf-linker ${{ env.BPF_LINKER_VERSION }}
+        if: matrix.kernel.id == '6.12'
+        run: cargo install bpf-linker --locked --version "$BPF_LINKER_VERSION"
+
+      - name: Build the audit helper
+        if: matrix.kernel.id == '6.12'
+        run: |
+          cargo clean --release -p bailey-bpf-helper
+          cargo build --release -p bailey-bpf-helper
+          bpf-linker --version
+          stat -c '%n %y' target/release/bailey-bpf-helper
 
       # The sleep holds the job until the console is up: writes in the first
       # seconds of a boot never reach the host, and the job log is the only
@@ -229,8 +254,8 @@ jobs:
   #
   # So what is verified here is that the programs still compile for their target
   # and that the `bpf` feature gate still matches what the helper's build script
-  # enables. Producing the object, and building the helper around it, needs
-  # bpf-linker and happens on a developer's machine.
+  # enables. Linking them into the helper happens in the kernels job's 6.12
+  # entry, which takes on that risk because it runs the helper for real.
   ebpf:
     runs-on: ubuntu-24.04
     steps:

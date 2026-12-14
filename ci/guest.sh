@@ -67,6 +67,39 @@ print(str(entry.get("session", False)).lower())
 cgroup=$(printf '%s\n' "$cgroup_and_session" | sed -n 1p)
 session=$(printf '%s\n' "$cgroup_and_session" | sed -n 2p)
 
+# The 6.12 entry records through the eBPF helper, installed the way a user
+# installs it: root-owned at the fixed path bailey trusts, with its
+# capabilities. Every other entry runs without one.
+if [ "$id" = 6.12 ]; then
+    helper_build=$repo/target/release/bailey-bpf-helper
+    helper=/usr/local/bin/bailey-bpf-helper
+    if [ ! -f "$helper_build" ]; then
+        echo "FAIL: $helper_build is missing. Build it with cargo build --release -p bailey-bpf-helper." >&2
+        exit 2
+    fi
+    install -d -o root -g root -m 0755 /usr/local/bin
+    install -o root -g root -m 0755 "$helper_build" "$helper"
+    for path in /usr/local/bin "$helper"; do
+        owner=$(stat -c '%u:%g' "$path")
+        mode=$(stat -c '%a' "$path")
+        if [ "$owner" != 0:0 ] || [ $((0$mode & 022)) -ne 0 ]; then
+            echo "FAIL: $path is $owner mode $mode, not root-owned and closed to writers" >&2
+            exit 2
+        fi
+    done
+    setcap cap_bpf,cap_perfmon+ep "$helper"
+    caps=$(getcap "$helper")
+    case $caps in
+        *" cap_perfmon,cap_bpf=ep" | *" cap_bpf,cap_perfmon=ep" | *" = cap_bpf,cap_perfmon+ep") ;;
+        *) echo "FAIL: $helper lacks effective cap_bpf and cap_perfmon: $caps" >&2; exit 2 ;;
+    esac
+    if ! setpriv --reuid "$uid" --regid "$gid" --init-groups \
+        sh -c "test -r '$helper' && test -x '$helper'"; then
+        echo "FAIL: uid $uid cannot run $helper" >&2
+        exit 2
+    fi
+fi
+
 home=/tmp/bailey-home-$id
 mkdir -p "$home/.local/share"
 chown -R "$uid:$gid" "$home"
@@ -109,14 +142,13 @@ path=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 # What the dropped user runs. The doctor output is captured for the
 # expectation check and printed; the suite's own output streams as it
-# goes. The doctor runs without the build directory on its PATH, so its
-# helper line describes what a plain install would see rather than the
-# checkout's own helper; the suite runs with it, so the audit tests find
-# the helper they exercise. The wait line holds the dropped user until its
-# process sits in the session leaf, since doctor answers the join question
-# from the caller's own cgroup. The suite's thread count is pinned below
-# the vcpu count: deadline and mount tests need a scheduler that is not
-# drowning, and libtest otherwise spawns one thread per host cpu.
+# goes. The doctor runs without the build directory on its PATH, so it
+# describes what a plain install would see. The wait line holds the
+# dropped user until its process sits in the session leaf, since doctor
+# answers the join question from the caller's own cgroup. The suite's
+# thread count is pinned below the vcpu count: deadline and mount tests
+# need a scheduler that is not drowning, and libtest otherwise spawns one
+# thread per host cpu.
 if [ "$session" = true ]; then
     session_wait="/tmp/bailey-session-ready-$id"
     rm -f "$session_wait"
@@ -129,6 +161,7 @@ cat > "$inner" <<INNER
 set -u
 $wait_line
 PATH="$path" $repo/target/debug/bailey doctor 2>&1 | tee "$doctor_out"
+echo "=== end doctor ($id) ==="
 cd $repo
 PATH="$path:$repo/target/debug" RUST_TEST_THREADS=4 cargo test --offline --no-fail-fast
 status=\$?
@@ -169,6 +202,7 @@ set -e
 echo "=== cargo test status ($id): $(cat "$test_status_file")"
 echo "=== skip log ($id) ==="
 cat "$skip_log"
+echo "=== end skip log ($id) ==="
 
 # CI reads everything above from the job log, and so does expectation
 # generation: the guest's filesystem is an overlay whose writes never
