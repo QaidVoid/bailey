@@ -103,7 +103,7 @@ fn generate_profile_under_home(findings: &[Finding], home: Option<&Path>) -> (St
     let mut read = BTreeSet::new();
     let mut write = BTreeSet::new();
     let mut execute = BTreeSet::new();
-    let mut connect_ports = BTreeSet::new();
+    let mut connects = BTreeSet::new();
     let mut bind_ports = BTreeSet::new();
     let mut withheld = Vec::new();
 
@@ -143,8 +143,14 @@ fn generate_profile_under_home(findings: &[Finding], home: Option<&Path>) -> (St
             (AccessKind::Execute, Resource::Path(path)) => {
                 execute.insert(display(path));
             }
-            (AccessKind::Connect, Resource::Net { port, .. }) => {
-                connect_ports.insert(*port);
+            // DNS belongs to the resolver, and the config refuses an egress
+            // rule for port 53.
+            (AccessKind::Connect, Resource::Net { port: 53, .. }) => {}
+            // A mapped address leaves as an IPv4 packet, so the rule names
+            // its IPv4 form.
+            (AccessKind::Connect, Resource::Net { host, port }) => {
+                let addr = host.as_deref().and_then(|host| host.parse::<IpAddr>().ok());
+                connects.insert((addr.map(|addr| addr.to_canonical()), *port));
             }
             (AccessKind::Bind, Resource::Net { port, .. }) => {
                 bind_ports.insert(*port);
@@ -187,11 +193,14 @@ fn generate_profile_under_home(findings: &[Finding], home: Option<&Path>) -> (St
     out.push_str(&toml_string_array("write", &write));
     out.push_str(&toml_string_array("execute", &execute));
 
-    if !connect_ports.is_empty() || !bind_ports.is_empty() {
+    if !connects.is_empty() || !bind_ports.is_empty() {
         out.push_str("\n[network]\n");
-        if !connect_ports.is_empty() {
+        if !connects.is_empty() {
             out.push_str("egress = \"allow\"\n");
-            out.push_str(&toml_egress_allow(&connect_ports));
+            out.push_str("# A name or wildcard rule matches by port alone. A trace records the\n");
+            out.push_str("# dialled address, not the name it came from. An address rule needs\n");
+            out.push_str("# the private network namespace, so a run without one is refused.\n");
+            out.push_str(&toml_egress_allow(&connects));
         }
         if !bind_ports.is_empty() {
             out.push_str(&toml_port_array("bind_ports", &bind_ports));
@@ -585,10 +594,20 @@ fn toml_port_array(key: &str, values: &BTreeSet<u16>) -> String {
     format!("{key} = [{items}]\n")
 }
 
-fn toml_egress_allow(ports: &BTreeSet<u16>) -> String {
-    let items = ports
+/// The `egress_allow` line for recorded connects, keyed by address and port.
+///
+/// A connect with no address, or with a host that is not an IP literal, is a
+/// wildcard on its port, so a recorded string never reaches the profile.
+fn toml_egress_allow(connects: &BTreeSet<(Option<IpAddr>, u16)>) -> String {
+    let items = connects
         .iter()
-        .map(|port| format!("{{ host = \"*\", port = {port} }}"))
+        .map(|(host, port)| {
+            let host = match host {
+                Some(addr) => crate::strings::quoted(&addr.to_string()),
+                None => "\"*\"".to_owned(),
+            };
+            format!("{{ host = {host}, port = {port} }}")
+        })
         .collect::<Vec<_>>()
         .join(", ");
     format!("egress_allow = [{items}]\n")
@@ -1390,5 +1409,171 @@ mod tests {
             "the deny wins over the allowance"
         );
         assert!(is_granted(&connect(Some("1.2.3.4"), 443), &policy, &[]));
+    }
+
+    fn connect_finding(host: Option<&str>, port: u16) -> Finding {
+        Finding {
+            kind: AccessKind::Connect,
+            resource: Resource::Net {
+                host: host.map(str::to_owned),
+                port,
+            },
+            risk: Risk::High("egress".to_owned()),
+            unresolved: false,
+        }
+    }
+
+    fn egress_line(profile: &str) -> Option<&str> {
+        profile
+            .lines()
+            .find(|line| line.starts_with("egress_allow = "))
+    }
+
+    const FALLBACK: &str = "# A name or wildcard rule matches by port alone. A trace records the\n\
+                            # dialled address, not the name it came from. An address rule needs\n\
+                            # the private network namespace, so a run without one is refused.\n";
+
+    /// Each connect names the host the trace saw, one entry per host and
+    /// port, sorted by host and then port.
+    #[test]
+    fn a_generated_egress_entry_names_the_recorded_host() {
+        let findings = [
+            connect_finding(Some("5.6.7.8"), 443),
+            connect_finding(Some("1.2.3.4"), 8443),
+            connect_finding(Some("1.2.3.4"), 443),
+            connect_finding(Some("5.6.7.8"), 443),
+        ];
+        let (profile, _) = generate_profile_under_home(&findings, None);
+        assert_eq!(
+            egress_line(&profile),
+            Some(
+                "egress_allow = [{ host = \"1.2.3.4\", port = 443 }, \
+                 { host = \"1.2.3.4\", port = 8443 }, { host = \"5.6.7.8\", port = 443 }]"
+            ),
+            "{profile}"
+        );
+    }
+
+    /// Hosts sort numerically, the wildcard first, then IPv4, then IPv6.
+    #[test]
+    fn egress_entries_sort_by_address_not_text() {
+        let findings = [
+            connect_finding(Some("2001:db8::1"), 443),
+            connect_finding(Some("::1"), 443),
+            connect_finding(Some("10.0.0.1"), 443),
+            connect_finding(Some("9.9.9.9"), 443),
+            connect_finding(None, 443),
+        ];
+        let (profile, _) = generate_profile_under_home(&findings, None);
+        assert_eq!(
+            egress_line(&profile),
+            Some(
+                "egress_allow = [{ host = \"*\", port = 443 }, { host = \"9.9.9.9\", port = 443 }, \
+                 { host = \"10.0.0.1\", port = 443 }, { host = \"::1\", port = 443 }, \
+                 { host = \"2001:db8::1\", port = 443 }]"
+            ),
+            "{profile}"
+        );
+    }
+
+    /// Two hosts on one port are two entries, not one wildcard.
+    #[test]
+    fn two_hosts_on_one_port_are_two_entries() {
+        let findings = [
+            connect_finding(Some("1.2.3.4"), 443),
+            connect_finding(Some("2001:0db8::1"), 443),
+        ];
+        let (profile, _) = generate_profile_under_home(&findings, None);
+        assert_eq!(
+            egress_line(&profile),
+            Some(
+                "egress_allow = [{ host = \"1.2.3.4\", port = 443 }, \
+                 { host = \"2001:db8::1\", port = 443 }]"
+            ),
+            "the address is written in its display form: {profile}"
+        );
+    }
+
+    /// A mapped dial is sent as IPv4, so the generated rule names the IPv4
+    /// address the netfilter rules will actually see.
+    #[test]
+    fn a_mapped_host_is_written_as_ipv4() {
+        let findings = [connect_finding(Some("::ffff:1.2.3.4"), 443)];
+        let (profile, _) = generate_profile_under_home(&findings, None);
+        assert_eq!(
+            egress_line(&profile),
+            Some("egress_allow = [{ host = \"1.2.3.4\", port = 443 }]"),
+            "{profile}"
+        );
+    }
+
+    /// A connect with no address, or with a host that is not an IP literal,
+    /// falls back to a wildcard on its port.
+    #[test]
+    fn a_missing_or_non_ip_host_is_a_wildcard() {
+        let findings = [
+            connect_finding(None, 443),
+            connect_finding(Some("example.com"), 8443),
+        ];
+        let (profile, _) = generate_profile_under_home(&findings, None);
+        assert_eq!(
+            egress_line(&profile),
+            Some("egress_allow = [{ host = \"*\", port = 443 }, { host = \"*\", port = 8443 }]"),
+            "{profile}"
+        );
+    }
+
+    /// A hostile host is never written as a host value. The profile still
+    /// parses, and its only egress entry is the wildcard on that port.
+    #[test]
+    fn a_hostile_host_is_not_emitted() {
+        let hostile = "1.2.3.4\", port = 1 }]\n[hooks]\npre_launch = [\"id\"]\n#";
+        let findings = [connect_finding(Some(hostile), 443)];
+        let (profile, _) = generate_profile_under_home(&findings, None);
+        let parsed: toml::Table =
+            toml::from_str(&profile).expect("a generated profile always parses as TOML");
+        assert!(parsed.get("hooks").is_none(), "{profile}");
+        let entries = parsed["network"]["egress_allow"].as_array().unwrap();
+        assert_eq!(entries.len(), 1, "{profile}");
+        assert_eq!(entries[0]["host"].as_str(), Some("*"));
+        assert_eq!(entries[0]["port"].as_integer(), Some(443));
+    }
+
+    /// The fallback comment sits between `egress = "allow"` and the entries.
+    #[test]
+    fn the_fallback_comment_precedes_egress_allow() {
+        let findings = [connect_finding(Some("1.2.3.4"), 443)];
+        let (profile, _) = generate_profile_under_home(&findings, None);
+        let expected = format!("egress = \"allow\"\n{FALLBACK}egress_allow = [");
+        assert!(profile.contains(&expected), "{profile}");
+    }
+
+    /// A port-53 connect is DNS, which the resolver owns and the config check
+    /// refuses as an egress rule. It produces no network section at all.
+    #[test]
+    fn a_dns_connect_generates_no_network_section() {
+        let findings = [connect_finding(Some("9.9.9.9"), 53)];
+        let (profile, _) = generate_profile_under_home(&findings, None);
+        assert!(!profile.contains("[network]"), "{profile}");
+        assert!(!profile.contains("egress"), "{profile}");
+        assert!(!profile.contains(FALLBACK), "{profile}");
+    }
+
+    /// Without a connect there is no comment, even when a bind opens the
+    /// network section.
+    #[test]
+    fn no_connect_means_no_fallback_comment() {
+        let findings = [Finding {
+            kind: AccessKind::Bind,
+            resource: Resource::Net {
+                host: None,
+                port: 8080,
+            },
+            risk: Risk::Low,
+            unresolved: false,
+        }];
+        let (profile, _) = generate_profile_under_home(&findings, None);
+        assert!(profile.contains("bind_ports = [8080]"), "{profile}");
+        assert!(!profile.contains(FALLBACK), "{profile}");
     }
 }

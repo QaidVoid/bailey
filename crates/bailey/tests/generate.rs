@@ -8,6 +8,23 @@ fn bailey() -> &'static str {
     env!("CARGO_BIN_EXE_bailey")
 }
 
+/// A `bailey` command whose `HOME`, `XDG_CONFIG_HOME` and `XDG_DATA_HOME` are
+/// fresh directories under `root`, so a config on the developer's machine
+/// cannot widen the base policy a test resolves.
+fn bailey_at(root: &std::path::Path) -> Command {
+    let mut command = Command::new(bailey());
+    for (key, dir) in [
+        ("HOME", "home"),
+        ("XDG_CONFIG_HOME", "config"),
+        ("XDG_DATA_HOME", "data"),
+    ] {
+        let path = root.join(dir);
+        fs::create_dir_all(&path).unwrap();
+        command.env(key, path);
+    }
+    command
+}
+
 /// Write a trace of one routine read, naming `observer` as its recorder.
 fn write_trace(dir: &std::path::Path, name: &str, observer: &str) -> std::path::PathBuf {
     let trace = dir.join(name);
@@ -28,7 +45,7 @@ fn write_trace(dir: &std::path::Path, name: &str, observer: &str) -> std::path::
 fn generate(dir: &std::path::Path, trace: &std::path::Path) -> std::process::Output {
     let target = dir.join("game");
     fs::write(&target, "").unwrap();
-    Command::new(bailey())
+    bailey_at(dir)
         .args(["profile", "generate", "--trace"])
         .arg(trace)
         .arg("--target")
@@ -72,7 +89,7 @@ fn generate_excludes_high_risk_by_default() {
     let target = dir.path().join("game");
     fs::write(&target, "").unwrap();
 
-    let output = Command::new(bailey())
+    let output = bailey_at(dir.path())
         .args(["profile", "generate", "--trace"])
         .arg(&trace)
         .arg("--target")
@@ -93,33 +110,196 @@ fn generate_excludes_high_risk_by_default() {
     assert!(!profile.contains("egress"), "egress must be excluded");
 }
 
+/// The fallback comment every generated `egress_allow` carries.
+const FALLBACK: &str = "# A name or wildcard rule matches by port alone. A trace records the\n\
+                        # dialled address, not the name it came from. An address rule needs\n\
+                        # the private network namespace, so a run without one is refused.\n";
+
+/// Write a trace of connects, one per `(host, port)`, with `None` for a
+/// connect that recorded no address.
+fn write_connects(dir: &std::path::Path, connects: &[(Option<&str>, u16)]) -> std::path::PathBuf {
+    let trace = dir.join("trace.json");
+    let events: Vec<String> = connects
+        .iter()
+        .map(|(host, port)| {
+            let host = host.map_or("null".to_owned(), |host| format!("\"{host}\""));
+            format!(
+                r#"{{"kind":"connect","resource":{{"net":{{"host":{host},"port":{port}}}}},"pid":10,"timestamp_ns":0,"resolution":"not_applicable"}}"#
+            )
+        })
+        .collect();
+    fs::write(
+        &trace,
+        format!(
+            r#"{{"version":1,"dropped":0,"events":[{}]}}"#,
+            events.join(",")
+        ),
+    )
+    .unwrap();
+    trace
+}
+
+/// Generate from `trace` with extra arguments, against an empty target.
+fn generate_with(
+    dir: &std::path::Path,
+    trace: &std::path::Path,
+    extra: &[&std::ffi::OsStr],
+) -> std::process::Output {
+    let target = dir.join("game");
+    fs::write(&target, "").unwrap();
+    bailey_at(dir)
+        .args(["profile", "generate", "--trace"])
+        .arg(trace)
+        .arg("--target")
+        .arg(&target)
+        .args(extra)
+        .output()
+        .unwrap()
+}
+
+/// What `bailey show` reports for a saved profile.
+fn show(dir: &std::path::Path, profile: &[u8]) -> String {
+    let saved = dir.join("saved.toml");
+    fs::write(&saved, profile).unwrap();
+    let output = bailey_at(dir)
+        .args(["show", "-c"])
+        .arg(&saved)
+        .arg(dir.join("game"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "the generated profile is accepted: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
 #[test]
 fn generate_includes_high_risk_when_requested() {
     let dir = tempfile::tempdir().unwrap();
-    let trace = dir.path().join("trace.json");
-    fs::write(
-        &trace,
-        r#"{"version":1,"dropped":0,"events":[{"kind":"connect","resource":{"net":{"host":"1.2.3.4","port":443}},"pid":10,"timestamp_ns":0,"resolution":"not_applicable"}]}"#,
-    )
-    .unwrap();
-    let target = dir.path().join("game");
-    fs::write(&target, "").unwrap();
+    let trace = write_connects(dir.path(), &[(Some("5.6.7.8"), 443)]);
 
-    let output = Command::new(bailey())
-        .args(["profile", "generate", "--include-high-risk", "--trace"])
-        .arg(&trace)
-        .arg("--target")
-        .arg(&target)
-        .output()
-        .unwrap();
-
+    let output = generate_with(dir.path(), &trace, &["--include-high-risk".as_ref()]);
     assert!(output.status.success());
     let profile = String::from_utf8_lossy(&output.stdout);
     assert!(
-        profile.contains("egress"),
-        "egress should be included when requested"
+        profile.contains("egress_allow = [{ host = \"5.6.7.8\", port = 443 }]"),
+        "the entry names the recorded host: {profile}"
     );
-    assert!(profile.contains("443"));
+    assert!(!profile.contains("host = \"*\""), "{profile}");
+    assert!(
+        profile.contains(FALLBACK),
+        "the port fallback is stated: {profile}"
+    );
+
+    let report = show(dir.path(), &output.stdout);
+    assert!(report.contains("tcp 5.6.7.8:443"), "{report}");
+}
+
+/// A connect whose host is not an IP literal is a wildcard on its port, and
+/// the saved profile shows it as one.
+#[test]
+fn a_named_host_generates_a_wildcard() {
+    let dir = tempfile::tempdir().unwrap();
+    let trace = write_connects(dir.path(), &[(Some("example.com"), 8443)]);
+
+    let output = generate_with(dir.path(), &trace, &["--include-high-risk".as_ref()]);
+    assert!(output.status.success());
+    let profile = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        profile.contains("egress_allow = [{ host = \"*\", port = 8443 }]"),
+        "{profile}"
+    );
+
+    let report = show(dir.path(), &output.stdout);
+    assert!(report.contains("tcp *:8443"), "{report}");
+}
+
+/// Without the flag a connect is held back, and stderr counts it.
+#[test]
+fn a_connect_is_excluded_without_the_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let trace = write_connects(dir.path(), &[(Some("5.6.7.8"), 443)]);
+
+    let output = generate_with(dir.path(), &trace, &[]);
+    assert!(output.status.success());
+    let profile = String::from_utf8_lossy(&output.stdout);
+    assert!(!profile.contains("egress_allow"), "{profile}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("excluded 1 high-risk access(es)"),
+        "{stderr}"
+    );
+}
+
+/// A config allowing one address does not grant a connect to another on the
+/// same port. The port-only matcher counted it as granted and generated
+/// nothing for it.
+#[test]
+fn an_address_rule_does_not_cover_another_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let trace = write_connects(dir.path(), &[(Some("5.6.7.8"), 443)]);
+    let config = dir.path().join("given.toml");
+    fs::write(
+        &config,
+        "[network]\negress = \"allow\"\negress_allow = [{ host = \"1.2.3.4\", port = 443 }]\n",
+    )
+    .unwrap();
+
+    let included = generate_with(
+        dir.path(),
+        &trace,
+        &[
+            "-c".as_ref(),
+            config.as_os_str(),
+            "--include-high-risk".as_ref(),
+        ],
+    );
+    assert!(included.status.success());
+    let profile = String::from_utf8_lossy(&included.stdout);
+    assert!(
+        profile.contains("{ host = \"5.6.7.8\", port = 443 }"),
+        "{profile}"
+    );
+
+    let excluded = generate_with(dir.path(), &trace, &["-c".as_ref(), config.as_os_str()]);
+    assert!(excluded.status.success());
+    let stderr = String::from_utf8_lossy(&excluded.stderr);
+    assert!(
+        stderr.contains("excluded 1 high-risk access(es)"),
+        "{stderr}"
+    );
+}
+
+/// A complete trace generates the same filesystem, bind, environment and
+/// resource lines as before generated egress named its host. Only the egress
+/// lines may differ, and two runs agree byte for byte.
+#[test]
+fn a_complete_trace_keeps_its_other_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let trace = fixtures.join("complete-trace.json");
+    let expected = fs::read_to_string(fixtures.join("complete-trace.profile")).unwrap();
+
+    let first = generate_with(dir.path(), &trace, &["--include-high-risk".as_ref()]);
+    let second = generate_with(dir.path(), &trace, &["--include-high-risk".as_ref()]);
+    assert!(first.status.success());
+    assert_eq!(first.stdout, second.stdout, "generation is deterministic");
+
+    let profile = String::from_utf8_lossy(&first.stdout);
+    assert!(
+        profile.contains("egress_allow = [{ host = \"1.2.3.4\", port = 443 }]"),
+        "{profile}"
+    );
+    let without_egress = |text: &str| {
+        text.replace(FALLBACK, "")
+            .lines()
+            .filter(|line| !line.starts_with("egress_allow = "))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(without_egress(&profile), without_egress(&expected));
 }
 
 #[test]
@@ -139,7 +319,7 @@ fn a_truncated_trace_is_refused_unless_accepted() {
     let target = dir.path().join("game");
     fs::write(&target, "").unwrap();
 
-    let refused = Command::new(bailey())
+    let refused = bailey_at(dir.path())
         .args(["profile", "generate", "--trace"])
         .arg(&trace)
         .arg("--target")
@@ -156,7 +336,7 @@ fn a_truncated_trace_is_refused_unless_accepted() {
         "the loss count must be reported: {stderr}"
     );
 
-    let accepted = Command::new(bailey())
+    let accepted = bailey_at(dir.path())
         .args(["profile", "generate", "--accept-truncated", "--trace"])
         .arg(&trace)
         .arg("--target")
@@ -179,7 +359,7 @@ fn an_unknown_trace_version_is_rejected() {
     let target = dir.path().join("game");
     fs::write(&target, "").unwrap();
 
-    let output = Command::new(bailey())
+    let output = bailey_at(dir.path())
         .args(["profile", "generate", "--trace"])
         .arg(&trace)
         .arg("--target")
@@ -217,7 +397,7 @@ fn a_recorded_run_produces_a_policy_that_run_accepts() {
     fs::write(&data, "recorded\n").unwrap();
 
     // Without a policy for it, the data is not granted and the read fails.
-    let before = Command::new(bailey())
+    let before = bailey_at(dir.path())
         .arg("run")
         .arg(&program)
         .arg(&data)
@@ -229,7 +409,7 @@ fn a_recorded_run_produces_a_policy_that_run_accepts() {
     );
 
     let trace = dir.path().join("trace.json");
-    let audited = Command::new(bailey())
+    let audited = bailey_at(dir.path())
         .env("BAILEY_BPF_HELPER", &helper)
         .args(["audit", "--save-trace"])
         .arg(&trace)
@@ -243,7 +423,7 @@ fn a_recorded_run_produces_a_policy_that_run_accepts() {
         String::from_utf8_lossy(&audited.stderr)
     );
 
-    let generated = Command::new(bailey())
+    let generated = bailey_at(dir.path())
         .args(["profile", "generate", "--trace"])
         .arg(&trace)
         .arg("--target")
@@ -259,7 +439,7 @@ fn a_recorded_run_produces_a_policy_that_run_accepts() {
         String::from_utf8_lossy(&generated.stdout)
     );
 
-    let after = Command::new(bailey())
+    let after = bailey_at(dir.path())
         .args(["run", "-c"])
         .arg(&config)
         .arg(&program)
@@ -307,7 +487,7 @@ fn many_files_in_one_directory_become_the_directory() {
     let target = dir.path().join("app");
     fs::write(&target, "").unwrap();
 
-    let output = Command::new(bailey())
+    let output = bailey_at(dir.path())
         .args(["profile", "generate", "--trace"])
         .arg(&trace)
         .arg("--target")
@@ -357,7 +537,7 @@ fn credentials_and_home_are_never_generated() {
     let target = dir.path().join("game");
     fs::write(&target, "").unwrap();
 
-    let output = Command::new(bailey())
+    let output = bailey_at(dir.path())
         .args(["profile", "generate", "--include-high-risk", "--trace"])
         .arg(&trace)
         .arg("--target")
@@ -418,7 +598,7 @@ fn direct_directory_findings_are_never_generated() {
     let target = dir.path().join("game");
     fs::write(&target, "").unwrap();
 
-    let output = Command::new(bailey())
+    let output = bailey_at(dir.path())
         .args(["profile", "generate", "--include-high-risk", "--trace"])
         .arg(&trace)
         .arg("--target")
@@ -465,7 +645,7 @@ fn a_home_directory_target_does_not_grant_home() {
     let target = home.path().join("game");
     fs::write(&target, "").unwrap();
 
-    let output = Command::new(bailey())
+    let output = bailey_at(home.path())
         .args(["profile", "generate", "--trace"])
         .arg(&trace)
         .arg("--target")
@@ -524,7 +704,7 @@ fn a_suggestion_parses_and_applies_nothing() {
     let target = dir.path().join("game");
     fs::write(&target, "").unwrap();
 
-    let output = Command::new(bailey())
+    let output = bailey_at(dir.path())
         .args(["profile", "generate", "--trace"])
         .arg(&trace)
         .arg("--target")
@@ -541,7 +721,7 @@ fn a_suggestion_parses_and_applies_nothing() {
 
     let saved = dir.path().join("bailey.toml");
     fs::write(&saved, profile.as_bytes()).unwrap();
-    let shown = Command::new(bailey())
+    let shown = bailey_at(dir.path())
         .args(["show", "-c"])
         .arg(&saved)
         .arg(&target)
@@ -575,7 +755,7 @@ fn a_suggestion_parses_and_applies_nothing() {
         .join("\n");
     let uncommented = dir.path().join("applied.toml");
     fs::write(&uncommented, applied).unwrap();
-    let shown = Command::new(bailey())
+    let shown = bailey_at(dir.path())
         .args(["show", "-c"])
         .arg(&uncommented)
         .arg(&target)

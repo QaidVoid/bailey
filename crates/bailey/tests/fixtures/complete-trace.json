@@ -1,0 +1,10 @@
+{"version":1,"dropped":0,"events":[
+{"kind":"read","resource":{"path":"/opt/app/share/a.dat"},"pid":10,"timestamp_ns":0,"resolution":"absolute"},
+{"kind":"read","resource":{"path":"/opt/app/share/b.dat"},"pid":10,"timestamp_ns":0,"resolution":"absolute"},
+{"kind":"read","resource":{"path":"/opt/app/share/c.dat"},"pid":10,"timestamp_ns":0,"resolution":"absolute"},
+{"kind":"read","resource":{"path":"/srv/app/config.toml"},"pid":10,"timestamp_ns":0,"resolution":"absolute"},
+{"kind":"write","resource":{"path":"/var/tmp/app/out.log"},"pid":10,"timestamp_ns":0,"resolution":"absolute"},
+{"kind":"execute","resource":{"path":"/opt/tool/bin/run"},"pid":10,"timestamp_ns":0,"resolution":"absolute"},
+{"kind":"bind","resource":{"net":{"host":null,"port":8080}},"pid":10,"timestamp_ns":0,"resolution":"not_applicable"},
+{"kind":"connect","resource":{"net":{"host":"1.2.3.4","port":443}},"pid":10,"timestamp_ns":0,"resolution":"not_applicable"}
+],"usage":{"memory_peak_bytes":314572800,"tasks_peak":40,"unmeasured":[]}}
