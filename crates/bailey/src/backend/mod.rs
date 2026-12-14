@@ -75,3 +75,6 @@ pub trait Backend {
     /// Run `target` confined by `policy`, returning the target's exit code.
     fn run(&self, policy: &Policy, target: &Target) -> Result<i32, BackendError>;
 }
+
+#[cfg(test)]
+mod fixture_ownership;

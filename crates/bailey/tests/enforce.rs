@@ -8,6 +8,8 @@ use std::path::Path;
 use std::process::Command;
 
 mod common;
+#[path = "enforce/ownership.rs"]
+mod ownership;
 
 fn bailey() -> &'static str {
     env!("CARGO_BIN_EXE_bailey")
@@ -641,18 +643,21 @@ fn a_fuse_mount_is_performed_and_placed() {
     }
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("bailey.toml");
+    let record = dir.path().join("mountpoint");
     fs::write(
         &config,
         "[filesystem]\n\
          read = [\"/usr\", \"/bin\", \"/lib\", \"/lib64\", \"/etc\"]\n\
          execute = [\"/usr\", \"/bin\", \"/lib\", \"/lib64\"]\n\
          [[fuse]]\n\
-         mount = \"mkdir -p \\\"$BAILEY_MOUNTPOINT\\\" && echo from-mount > \\\"$BAILEY_MOUNTPOINT/inside\\\"\"\n\
+         mount = 'printf %s \"$BAILEY_MOUNTPOINT\" > \"$MOUNT_RECORD\" && echo from-mount > \"$BAILEY_MOUNTPOINT/inside\"'\n\
          at = \"/mnt/data\"\n"
     )
     .unwrap();
 
     let output = Command::new(bailey())
+        .current_dir(dir.path())
+        .env("MOUNT_RECORD", &record)
         .args(["run", "-c"])
         .arg(&config)
         .args(["/bin/sh", "-c", "cat /mnt/data/inside"])
@@ -660,6 +665,8 @@ fn a_fuse_mount_is_performed_and_placed() {
         .env("XDG_DATA_HOME", dir.path().join("no-store"))
         .output()
         .unwrap();
+    let mountpoint = fs::read_to_string(record).unwrap();
+    cleanup_stub(Path::new(&mountpoint)).unwrap();
 
     assert!(
         output.status.success(),
@@ -682,20 +689,12 @@ fn a_fuse_mount_is_performed_and_placed() {
         stderr.contains("did not unmount"),
         "a mount that will not go must be named: {stderr}"
     );
+}
 
-    // The stub's own leftover is the test's to remove: this tree provably
-    // holds nothing but the files the stub wrote.
-    for entry in fs::read_dir("/tmp").unwrap().flatten() {
-        let is_ours = entry.path().join("0/inside").is_file()
-            && entry
-                .file_name()
-                .to_str()
-                .unwrap()
-                .starts_with(".bailey-fuse.");
-        if is_ours {
-            fs::remove_dir_all(entry.path()).unwrap();
-        }
-    }
+fn cleanup_stub(mountpoint: &Path) -> std::io::Result<()> {
+    fs::remove_file(mountpoint.join("inside"))?;
+    fs::remove_dir(mountpoint)?;
+    fs::remove_dir(mountpoint.parent().unwrap())
 }
 
 /// A `[[fuse]]` entry without namespace isolation cannot be placed, so the

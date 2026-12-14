@@ -1,6 +1,8 @@
 //! Integration tests for the world a target is placed in: its environment,
 //! temporary storage, home, and working directory.
 mod common;
+#[path = "world/ownership.rs"]
+mod ownership;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -219,55 +221,95 @@ fn working_directory_is_kept_under_isolation_when_granted() {
     );
 }
 
+fn check_staging(parent: &Path) -> std::io::Result<()> {
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(b".bailey-root.")
+        {
+            return Err(std::io::Error::other(format!(
+                "isolation left staging at {:?}",
+                entry.path()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn isolated_staging_run(output: &std::process::Output) -> bool {
+    assert!(
+        output.status.success(),
+        "staging run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("run must emit a JSON summary");
+    report["applied"]
+        .as_array()
+        .expect("applied is an array")
+        .iter()
+        .any(|layer| layer == "namespace isolation")
+}
+
+#[test]
+fn fixture_ownership_staging_requires_fresh_isolation() {
+    let mut output = std::process::Output {
+        status: std::process::ExitStatus::default(),
+        stdout: br#"{"applied":["namespace isolation"],"exit_code":0}"#.to_vec(),
+        stderr: vec![],
+    };
+    assert!(isolated_staging_run(&output));
+    output.stdout =
+        br#"{"applied":["seccomp"],"skipped":[{"layer":"namespace isolation"}],"exit_code":0}"#
+            .to_vec();
+    assert!(!isolated_staging_run(&output));
+    output.stdout = br#"{"applied":["namespace isolation (inherited)"],"exit_code":0}"#.to_vec();
+    assert!(!isolated_staging_run(&output));
+}
+
 #[test]
 fn no_staging_directory_is_left_behind() {
-    if !isolation_active() {
-        common::skip("isolation unavailable on this host");
-        return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let output = run_in(dir.path(), &["run", "--isolate", "/bin/true"]);
-    assert!(output.status.success());
+    use std::os::unix::fs::DirBuilderExt;
 
-    // A staging directory exists for the lifetime of the run that owns it, and
-    // other tests run concurrently, so only directories whose owning process is
-    // gone count as leaked. The name is `<pid>.<suffix>`, and a name that
-    // carries no pid is not a staging directory this version made. A
-    // concurrent run can also exit between the listing and the pid check, its
-    // own guard removing the directory before the process is reaped, so a
-    // freshly dead name may already be gone: a leftover is real only when it
-    // survives a re-check, and one more after a short wait, which a real leak
-    // does.
-    let candidates: Vec<PathBuf> = fs::read_dir("/tmp")
-        .unwrap()
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let rest = name.strip_prefix(".bailey-root.")?;
-            let (pid, _) = rest.split_once('.')?;
-            if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            let owner_alive = Path::new(&format!("/proc/{pid}")).exists();
-            if owner_alive {
-                None
+    for use_runtime in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let tmp = base.join("tmp");
+        let runtime = base.join("runtime");
+        let data = base.join("data");
+        for path in [&runtime, &tmp, &data] {
+            fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+        }
+        let mut run = Command::new(bailey());
+        if use_runtime {
+            run.env("XDG_RUNTIME_DIR", &runtime);
+        } else {
+            run.env_remove("XDG_RUNTIME_DIR");
+        }
+        let output = run
+            .current_dir(&base)
+            .env("TMPDIR", &tmp)
+            .env("XDG_DATA_HOME", data)
+            .env("XDG_CONFIG_HOME", base.join("config"))
+            .args(["run", "--isolate", "--json", "/bin/true"])
+            .output()
+            .unwrap();
+        let isolated = isolated_staging_run(&output);
+        check_staging(&tmp).unwrap();
+        if use_runtime {
+            check_staging(&runtime).unwrap();
+        }
+        if !isolated {
+            let variant = if use_runtime {
+                "XDG_RUNTIME_DIR"
             } else {
-                Some(entry.path())
-            }
-        })
-        .collect();
-    let mut leftovers: Vec<PathBuf> = candidates
-        .into_iter()
-        .filter(|path| path.exists())
-        .collect();
-    if !leftovers.is_empty() {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        leftovers.retain(|path| path.exists());
+                "TMPDIR"
+            };
+            common::skip_variant(variant, "Bailey did not apply fresh namespace isolation");
+        }
     }
-    assert!(
-        leftovers.is_empty(),
-        "isolation must not leave staging directories on the host: {leftovers:?}"
-    );
 }
 
 #[test]
