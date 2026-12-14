@@ -24,16 +24,20 @@ Missing files are skipped. `bailey show <target>` lists the ones that were
 actually found, in order, says which walk found each, and marks any that did not
 apply.
 
-::: warning A discovered config is inert until you accept it
-A `bailey.toml` can arrive with the code you are confining, so bailey applies one
-found by an upward walk only after `bailey trust <file>`. A run that meets an
-untrusted file proceeds with the narrower policy and reports the file rather than
-failing or prompting.
+::: warning Skipping a file can widen access
+Bailey reports and skips an untrusted or changed discovered `bailey.toml`
+without prompting. A project-only grant disappears, but so does a project
+restriction. For example, if the project denied a path the global config
+granted for reading, the global read remains in force.
 
-This is a change in behaviour: a per-directory config that worked before stops
-applying until it is trusted once. The global config, your own profiles, and a
-file passed with `--config` are unaffected. See
-[trusting a config](/guide/trusting-a-config).
+Before relaunching, run `bailey show ./program` from the launch directory with
+the intended profile, config and other policy flags. Check which layers say
+`not applied` and whether the remaining policy still has the restrictions you
+need. Review the entire file, including hooks, before you
+[trust it](/guide/trusting-a-config).
+
+The global config, your own profiles and a file passed with `--config` do not
+need a trust record.
 :::
 
 ::: tip Both walks matter

@@ -77,28 +77,46 @@ write = ["./data"]
 Paths are relative to the config file's own directory, so `.` here means the
 directory the program lives in.
 
-A config found by walking a directory could have arrived with the program, so it
-applies only once you accept it:
+A config found by walking a directory could have arrived with the program.
+Review the whole file, including any hooks, before you accept it:
 
 ```sh
 bailey trust ./bailey.toml
 ```
 
-Do that again whenever you edit the file. Until you do, the run reports the file
-it skipped rather than applying it. See
+After an edit, Bailey reports and skips the file until you approve the new
+contents. Check `bailey show ./program` before running again. See
 [trusting a config](/guide/trusting-a-config).
 
-When you cannot guess, stop guessing and record a session:
+If you still need to find out what the program uses, record a session with
+a fresh trace name:
 
 ```sh
 bailey audit --save-trace trace.json ./program
 ```
 
-The output lists every access the current policy does not grant, with the
-high-risk ones separated out. Turn the reviewed trace into a profile:
+Review the reported accesses. From the same directory, with the same policy
+and any `-p` and `-c` options you used for the audit, generate a supplement:
 
 ```sh
-bailey profile generate --trace trace.json --target ./program > bailey.toml
+review=$(mktemp -d) &&
+  bailey profile generate --trace trace.json --target ./program > "$review/grants.toml" &&
+  printf 'Review %s\n' "$review/grants.toml"
+```
+
+On success, open the printed path and review the proposed grants. If generation
+fails or you reject the supplement, stop. Leave the policy and trust unchanged.
+
+Merge only the grants you want into the original `bailey.toml`. For example,
+add a chosen write path to the existing `write` list alongside `"./data"`.
+Do not replace the file with the supplement.
+
+Read the entire edited file, including hooks. If you approve it, renew trust
+and check the result:
+
+```sh
+bailey trust ./bailey.toml &&
+  bailey show ./program
 ```
 
 See [auditing a program](/guide/audit) for the whole loop.

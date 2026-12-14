@@ -5,8 +5,8 @@ directory is a file that decides how much of the sandbox to open. It can also be
 a file that arrived with the code you are trying to confine: cloned with a
 repository, unpacked from an archive, written by the program you ran yesterday.
 
-So a discovered config contributes nothing until you have said, once, that you
-accept it.
+A discovered config contributes nothing until you accept it. Read the whole
+file, including any hooks, before you do:
 
 ```sh
 bailey trust ./bailey.toml
@@ -14,26 +14,28 @@ bailey trust ./bailey.toml
 
 ## What a run does when it meets one
 
-It runs. The policy is the one that would have applied had the file not existed,
-and the file is reported:
+Bailey reports and skips an untrusted or changed discovered file without
+prompting. The run proceeds with the other layers:
 
 ```
 bailey: not applying `/home/you/src/thing/bailey.toml`: you have not trusted it
 bailey:   bailey trust /home/you/src/thing/bailey.toml
 ```
 
-Nothing waits for an answer, so runs work from scripts, from CI, and from a shell
-with nobody watching. Skipping is safe by construction: every layer only adds to
-a deny-by-default floor, so dropping one can never grant something.
+Skipping drops both grants and restrictions. If only the project granted
+writes to `./out`, those writes lose their grant. If the global config granted
+a read of `/srv/data` and the project denied that same path, the global read
+now applies.
 
-The cost is that your program fails for want of access rather than for want of
-trust. The report is what connects the two, which is why it names the file and
-the command rather than only complaining.
+Before relaunching, check the policy from the launch directory. Include the
+same profile, config and other policy options you intend to use:
 
-::: tip Existing configs
-A `bailey.toml` that worked before this behaviour existed stops applying until
-you trust it once. Run the program, read the line it prints, accept the file.
-:::
+```sh
+bailey show ./program
+```
+
+Look for `not applied` beside the file, then check the remaining grants,
+denials and limits. If a restriction you need is missing, do not launch.
 
 ## What trust is recorded against
 
@@ -49,8 +51,9 @@ harmless config, gets accepted, and changes it in the next commit. Restoring the
 contents you accepted restores trust with no further action, because the record
 is a hash rather than a timestamp.
 
-Editing your own project config therefore asks again. That is the price of the
-property, and it is one command.
+To approve an edit, review the complete new file, including hooks, before
+running `bailey trust ./bailey.toml` again. Check `bailey show ./program`
+with your launch options to confirm the file now applies.
 
 ## Listing and revoking
 
@@ -101,6 +104,5 @@ your shell happens to be.
 ## What this does not do
 
 Bailey can tell you who owns a config and whether it changed since you looked. It
-cannot tell you whether what it says is wise. `bailey show <target>` prints the
-policy a config resolves to, which is the thing worth reading before accepting
-one.
+cannot tell you whether what it says is wise. `bailey show <target>` shows
+the policy that applies now, not what a skipped file would add or remove.

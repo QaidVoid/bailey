@@ -3,8 +3,12 @@
 Writing a policy by guessing what a program needs is miserable and produces
 policies that are too wide. Audit mode replaces the guessing with a recording.
 
+Start in the directory containing `program` and your trusted `bailey.toml`.
+This example also uses an explicit config you have reviewed, `./audit.toml`,
+and the `untrusted` profile. Choose a fresh trace name.
+
 ```sh
-bailey audit --save-trace trace.json ./program
+bailey audit -p untrusted -c ./audit.toml --save-trace trace.json "$PWD/program"
 ```
 
 ## What it does
@@ -37,8 +41,8 @@ routine (safe to grant):
   [Write] /home/you/.local/share/mygame/save.dat
 ```
 
-The split is the point. Routine access is a list of grants to add. High-risk
-access is a decision, and it is deliberately not presented as a routine addition.
+Review both lists. Even a routine access may be unnecessary. High-risk
+accesses stay out of the supplement by default.
 
 ## Risk classification
 
@@ -55,45 +59,56 @@ Everything else is routine.
 
 ## Audit by absolute path
 
-```sh
-bailey audit --save-trace trace.json /home/you/app/program     # not ./program
-```
-
-A path the program opens relatively is recorded as the kernel saw it, and
-resolving one needs the accessing process's working directory, which is gone by
-the time the recorder looks. Such findings are reported separately:
+The example uses `"$PWD/program"` to name the executable by absolute path.
+For relative paths opened by the program, Bailey needs the accessing process's
+working directory. If that directory is gone by the time the recorder looks,
+Bailey reports the accesses separately:
 
 ```
 unresolved (relative paths whose directory could not be read):
   [Read] ./data/settings.conf
 ```
 
-**A profile generated from them grants nothing**, because a path that names
-nothing in particular cannot be granted. The same program audited by its
-absolute path resolves the same reads and generates the grant. Launching it as
-`./program` is what makes the difference, not anything about the program.
+Generation skips those paths. A relative name without its directory does not
+identify what to grant.
 
 ## Generating a profile
 
-**Give it the same `-c` and `-p` the audit used.** A trace is only meaningful
-against a policy: generating against a different one reconciles the same events
-against different grants and reports a completely different set of findings. One
-real trace gave 11 findings against the policy it was recorded under, and 1736
-against the bare floor. The audit prints the matching command after writing a
-trace, so copying that line is the safe move.
+Generation compares the saved events with the policy it resolves **now**.
+Stay in the audit directory with the same target, profile, config files and
+trust decisions. Repeat any `-p` and `-c` options. One trace gave 11 findings
+against the original policy and 1736 against the bare floor.
+
+Save the supplement in a fresh directory. Never redirect to `bailey.toml` or
+`audit.toml`: the shell would empty that input before Bailey read it.
 
 ```sh
-bailey profile generate -c ./audit.toml --trace trace.json --target ./program > bailey.toml
+review=$(mktemp -d) &&
+  bailey profile generate -p untrusted -c ./audit.toml --trace trace.json --target "$PWD/program" > "$review/grants.toml" &&
+  printf 'Review %s\n' "$review/grants.toml"
 ```
 
-What comes out grants the difference between the trace and that policy, so it is
-a supplement rather than a replacement; the header comment in the generated file
-says so. `[env]` settings are never generated, because an environment variable is
-not an access and nothing in a trace can imply one. If your policy sets `PATH`,
-carry it across yourself.
+Only success prints the path to review. Check each proposal, especially a
+directory grant that covers more than the individual files observed. If
+generation fails or you reject the supplement, stop without editing the
+policy or changing trust.
 
-The generated profile is deny-by-default and grants exactly the routine findings.
-High-risk findings are excluded, and the count of what was excluded is reported:
+Merge only the grants you choose into the original `bailey.toml`. Keep
+`audit.toml` in place. The supplement cannot replace either file. It omits
+existing grants and cannot reconstruct your environment. Keep your `[env]`
+settings and review any proposed `PATH` change separately.
+
+Read the whole edited file, including hooks. If you approve it, renew trust
+and inspect the resulting policy:
+
+```sh
+bailey trust ./bailey.toml &&
+  bailey show -p untrusted -c ./audit.toml "$PWD/program"
+```
+
+### What to look for during review
+
+By default, generation excludes high-risk findings and reports the count:
 
 ```
 bailey: excluded 2 high-risk access(es); pass --include-high-risk to add them
@@ -129,9 +144,8 @@ home directory.
 
 **Not vetting unknown code.** Two reasons. First, a trace shows one run: code that
 only misbehaves on a certain date, or that detects it is being observed, shows you
-a clean trace. Second, generating a profile from a hostile program's trace grants
-exactly what that program did, including its exfiltration. That is why high-risk
-findings are separated and never included silently.
+a clean trace. Second, a hostile program can ask for access it should never
+have. A recorded attempt is not a reason to grant it.
 
 ::: tip Audit runs confined
 The resolved policy applies during an audit, widened only by read access to the

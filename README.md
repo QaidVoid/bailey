@@ -157,19 +157,23 @@ post_exit = ["./cleanup.sh"]        # receives BAILEY_EXIT_CODE
 `bailey show <target>` prints the merged result and every file that contributed
 to it. When something is unexpectedly denied, start there.
 
-A `bailey.toml` found by walking a directory can have arrived with the code you
-are confining, so it contributes nothing until you accept it once:
+A discovered `bailey.toml` can arrive with the code you are confining. Review
+the whole file, including any hooks, before accepting its current contents:
 
 ```sh
-bailey trust ./bailey.toml     # accept it as it currently reads
-bailey trust --list            # what has been accepted, and whether it still applies
-bailey untrust ./bailey.toml   # withdraw
+bailey trust ./bailey.toml
 ```
 
-Acceptance is recorded against the file's contents, so an edit revokes it. A run
-that meets an untrusted file proceeds with the narrower policy and reports the
-file rather than prompting. Your global config, your own profiles, and a file you
-pass with `--config` need no record.
+Use `bailey trust --list` to check approvals and `bailey untrust ./bailey.toml`
+to withdraw one. Your global config, your own profiles and a file you pass with
+`--config` need no trust record.
+
+Bailey reports and skips an untrusted or changed discovered file without
+prompting. Both grants and restrictions disappear. A project-only grant is
+lost, but if the project denied a global read on the same path, that read
+remains. Before relaunching, run `bailey show ./program` from the launch
+directory with the intended profile, config and other policy flags. Check the
+layers marked `not applied` and the access that remains.
 
 ## Audit workflow
 
@@ -178,19 +182,39 @@ its process tree, then compares that trace against the current policy and flags
 everything ungranted, calling out high-risk access separately: network egress,
 credential and dotfile reads, and anything outside the program's own directory.
 
-```sh
-# Record a session and review what it touched.
-bailey audit --save-trace trace.json ./program
+Start beside `program` and your trusted `bailey.toml`. Use a fresh trace name:
 
-# Turn the reviewed trace into a deny-by-default profile.
-# High-risk access is excluded unless you pass --include-high-risk.
-bailey profile generate --trace trace.json --target ./program > bailey.toml
+```sh
+bailey audit --save-trace trace.json ./program
 ```
 
-Audit is for tightening software you have some reason to trust. Auditing
-genuinely hostile code and accepting the result would grant exactly what that
-code did, including its call home and its look through your keys. That is why
-high-risk findings are separated and never included without an explicit opt-in.
+Review the trace. Stay in the same directory and keep the policy unchanged.
+If you used `-p` or `-c`, repeat those options here. The output is a supplement,
+not a replacement. Redirecting to `bailey.toml` would empty it before Bailey
+could read it.
+
+```sh
+review=$(mktemp -d) &&
+  bailey profile generate --trace trace.json --target ./program > "$review/grants.toml" &&
+  printf 'Review %s\n' "$review/grants.toml"
+```
+
+Only a successful run prints a path to review. Check each proposed grant.
+If generation fails or you reject the supplement, stop without editing the
+policy or changing trust. Otherwise merge only the grants you choose into the
+original `bailey.toml`.
+
+Read the entire edited file, including hooks. Only if you approve it, renew
+trust and check the result:
+
+```sh
+bailey trust ./bailey.toml &&
+  bailey show ./program
+```
+
+Audit is for tightening software you have some reason to trust. A hostile
+program can ask for access it should never have. Generation excludes high-risk
+findings by default. Review even routine requests before granting them.
 
 ## Requirements
 
