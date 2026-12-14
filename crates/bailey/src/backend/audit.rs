@@ -292,6 +292,22 @@ mod tests {
         }
     }
 
+    /// The floor the CLI always layers under a target, from the `untrusted`
+    /// profile: the system paths a dynamically linked binary resolves and
+    /// loads through. Without them the exec itself is the first denial, not
+    /// the run the audit observes.
+    fn system_floor() -> Policy {
+        let mut policy = Policy::default();
+        for dir in ["/usr", "/lib", "/lib64", "/bin", "/sbin"] {
+            policy.filesystem.push(FsRule {
+                path: PathBuf::from(dir),
+                access: Access::READ | Access::EXECUTE,
+                at: None,
+            });
+        }
+        policy
+    }
+
     /// Install one allow-everything seccomp filter on this process, the way
     /// a service manager's `SystemCallFilter` entries and Flatpak leave
     /// several on a service. None of them is a listener.
@@ -344,18 +360,7 @@ mod tests {
         if pid == 0 {
             install_plain_filter();
             install_plain_filter();
-            // The floor the CLI always layers under a target, from the
-            // `untrusted` profile: the system paths a dynamically linked
-            // binary resolves and loads through. Without them the exec
-            // itself is the first denial, not the run the audit observes.
-            let mut policy = Policy::default();
-            for dir in ["/usr", "/lib", "/lib64", "/bin", "/sbin"] {
-                policy.filesystem.push(FsRule {
-                    path: PathBuf::from(dir),
-                    access: Access::READ | Access::EXECUTE,
-                    at: None,
-                });
-            }
+            let policy = system_floor();
             let outcome = AuditBackend {
                 unconfined: false,
                 isolate: false,
@@ -405,7 +410,7 @@ mod tests {
             return;
         }
 
-        let policy = Policy::default();
+        let policy = system_floor();
         let (unconfined, trace) = AuditBackend {
             unconfined: true,
             isolate: false,
