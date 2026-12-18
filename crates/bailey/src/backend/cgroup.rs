@@ -16,9 +16,10 @@
 //! when bailey itself lives under it.
 
 use std::fs;
+use std::fs::File;
 use std::io;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -571,6 +572,28 @@ fn enter_supervisor_leaf() -> io::Result<()> {
     let leaf = scope.join("supervisor");
     fs::create_dir(&leaf)?;
     fs::write(leaf.join("cgroup.procs"), "0")
+}
+
+/// Open a cgroup's directory, following no link in its place.
+///
+/// A trailing `/` or `/.` would have the kernel follow one, so the path is
+/// taken without it.
+pub(crate) fn open(path: &Path) -> io::Result<OwnedFd> {
+    let dir = File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path.components().collect::<PathBuf>())?;
+    let mut stats: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatfs(dir.as_raw_fd(), &mut stats) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if stats.f_type as i64 != libc::CGROUP2_SUPER_MAGIC {
+        return Err(io::Error::other(format!(
+            "`{}` is not on a cgroup2 filesystem",
+            path.display()
+        )));
+    }
+    Ok(dir.into())
 }
 
 #[cfg(test)]

@@ -12,6 +12,7 @@ use std::ffi::{CStr, OsStr};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use crate::backend::report::RunReport;
 use crate::policy::Policy;
 
 /// The `PATH` handed to a target, rather than the caller's, which commonly
@@ -49,7 +50,7 @@ const X11_VARS: &[&str] = &["DISPLAY", "XAUTHORITY"];
 
 /// Set in every confined environment, so a bailey run from inside a sandbox can
 /// tell that one is already in force.
-const SANDBOX_MARKER: &str = "BAILEY_SANDBOX";
+pub(crate) const SANDBOX_MARKER: &str = "BAILEY_SANDBOX";
 
 /// Where the target's home, temporary storage, and working directory are.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,7 +161,7 @@ impl World {
     /// `nested` says this run is itself inside a sandbox, in which case the path
     /// is one inside that sandbox rather than one on the host, and saying so
     /// keeps it from reading as though the real home was touched.
-    pub fn prepare(&self, nested: bool) -> std::io::Result<()> {
+    pub(crate) fn prepare(&self, nested: bool, report: &mut RunReport) -> std::io::Result<()> {
         let Some(home) = &self.home_host else {
             return Ok(());
         };
@@ -174,7 +175,10 @@ impl World {
             } else {
                 ""
             };
-            eprintln!("bailey: created private home at {}{where_}", home.display());
+            report.note(format!(
+                "created private home at {}{where_}",
+                home.display()
+            ));
         }
         Ok(())
     }

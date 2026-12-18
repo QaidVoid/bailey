@@ -187,11 +187,23 @@ pub(crate) fn set_user_namespace_limit(limit: u32) -> io::Result<()> {
 /// from [`HOST_IDENTITY`], so a target built beneath a proxy namespace reads
 /// its caller's uid rather than the 0 the proxy mapped the caller to.
 pub(crate) fn write_identity_map(uid: u32, gid: u32) -> io::Result<()> {
-    let (host_uid, host_gid) =
+    let presented =
         *HOST_IDENTITY.get_or_init(|| (unsafe { libc::getuid() }, unsafe { libc::getgid() }));
+    write_map(presented, (uid, gid))
+}
+
+/// Map `outside`, the uid and gid of this process in the parent namespace, to
+/// `inside` in the one it has just created.
+pub(crate) fn write_map(inside: (u32, u32), outside: (u32, u32)) -> io::Result<()> {
     fs::write("/proc/self/setgroups", "deny")?;
-    fs::write("/proc/self/gid_map", format!("{host_gid} {gid} 1"))?;
-    fs::write("/proc/self/uid_map", format!("{host_uid} {uid} 1"))
+    fs::write(
+        "/proc/self/gid_map",
+        format!("{} {} 1", inside.1, outside.1),
+    )?;
+    fs::write(
+        "/proc/self/uid_map",
+        format!("{} {} 1", inside.0, outside.0),
+    )
 }
 
 /// The numerical identity the caller had on the host, captured before any
@@ -1112,9 +1124,6 @@ fn make_beneath(root: &Path, relative: &Path, is_dir: bool) -> io::Result<(PathB
                 return Err(error);
             }
         }
-        // A link where a directory was expected is the planted-link case rather
-        // than a policy that names something odd, and only an errno crosses
-        // back to the parent, so it is named here.
         dir = owned(unsafe {
             libc::openat(
                 dir.as_raw_fd(),
@@ -1122,12 +1131,14 @@ fn make_beneath(root: &Path, relative: &Path, is_dir: bool) -> io::Result<(PathB
                 libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             )
         })
-        .inspect_err(|error| {
-            eprintln!(
-                "bailey: refusing to build {} through {:?}: {error}",
-                relative.display(),
-                name
-            );
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "refusing to build {} through {name:?}: {error}",
+                    relative.display()
+                ),
+            )
         })?;
     }
 

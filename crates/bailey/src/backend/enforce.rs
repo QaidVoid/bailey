@@ -33,7 +33,7 @@ use std::time::{Duration, Instant, SystemTime};
 use enumflags2::BitFlags;
 use landlock::{
     ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, NetPort, PathBeneath, Ruleset,
-    RulesetAttr, RulesetCreatedAttr, RulesetStatus, Scope,
+    RulesetAttr, RulesetCreated, RulesetCreatedAttr, RulesetStatus, Scope,
 };
 
 use crate::backend::audit_notify;
@@ -44,7 +44,9 @@ use crate::backend::fuse;
 use crate::backend::isolation::{self, BindMount, Conceal, IsolationPlan, ReadOnly};
 use crate::backend::network::{self, NetworkMode};
 use crate::backend::pidfd::PidFd;
+use crate::backend::privileges::{Capability, hold_only, trim_bounding_set};
 use crate::backend::relay;
+pub use crate::backend::report::RunReport;
 use crate::backend::world::{self, World};
 use crate::backend::{Backend, BackendError, Target, random_suffix};
 
@@ -52,10 +54,10 @@ use crate::backend::{Backend, BackendError, Target, random_suffix};
 /// bailey can tell an inherited listener from plain filters and refuse to
 /// stack a second one.
 const AUDIT_LISTENER_MARKER: &str = "BAILEY_AUDIT_LISTENER";
+use crate::embed::SyscallGroup;
 use crate::event::Usage;
 use crate::policy::{self, Egress, FsRule, Policy, PortForward, ResourceLimits};
 use crate::registry::{self, Claim, Process, Running};
-use crate::strings::quoted as json_string;
 
 /// Landlock ABI the backend targets. Best-effort compatibility degrades this
 /// gracefully on older kernels.
@@ -135,7 +137,7 @@ impl Exit {
     /// ordinary exit and cannot tell that from a target that chose the same
     /// code. Saying which of the two it has keeps the summary from claiming
     /// more than it knows.
-    fn said(&self) -> Option<String> {
+    pub(super) fn said(&self) -> Option<String> {
         if let Some(timeout) = self.timed_out {
             return Some(format!(
                 "bailey: the run timed out after {}",
@@ -171,75 +173,6 @@ fn signal_name(signal: i32) -> String {
     match nix::sys::signal::Signal::try_from(signal) {
         Ok(named) => format!("{} ({signal})", named.as_str()),
         Err(_) => format!("signal {signal}"),
-    }
-}
-
-/// What a run actually enforced.
-///
-/// Every layer can be absent or partial on a given host, and each one degrades
-/// quietly by design so a program still runs. The summary is what keeps that
-/// from being indistinguishable from a run that enforced nothing.
-#[derive(Debug, Default, Clone)]
-pub struct RunReport {
-    /// Layers that were applied.
-    pub applied: Vec<String>,
-    /// Layers the host could not provide, with the reason.
-    ///
-    /// A layer the user chose not to use is not a gap and is not listed here:
-    /// the summary exists to surface what was taken away, not to restate the
-    /// command line.
-    pub skipped: Vec<(String, String)>,
-}
-
-impl RunReport {
-    fn applied(&mut self, layer: &str) {
-        self.applied.push(layer.to_owned());
-    }
-
-    fn skipped(&mut self, layer: &str, reason: &str) {
-        self.skipped.push((layer.to_owned(), reason.to_owned()));
-    }
-
-    /// Print what the run enforced, without an exit status.
-    fn print_established(&self) {
-        eprintln!("bailey: enforced: {}", self.applied.join(", "));
-        for (layer, reason) in &self.skipped {
-            eprintln!("bailey: not enforced, {layer}: {reason}");
-        }
-    }
-
-    /// Print the summary for a person.
-    pub fn print(&self, exit: Exit) {
-        self.print_established();
-        if let Some(line) = exit.said() {
-            eprintln!("{line}");
-        }
-    }
-
-    /// Render the summary as JSON, for a caller that is not a person.
-    pub fn to_json(&self, exit: Exit) -> String {
-        let applied: Vec<String> = self.applied.iter().map(|l| json_string(l)).collect();
-        let skipped: Vec<String> = self
-            .skipped
-            .iter()
-            .map(|(layer, reason)| {
-                format!(
-                    "{{\"layer\":{},\"reason\":{}}}",
-                    json_string(layer),
-                    json_string(reason)
-                )
-            })
-            .collect();
-        let signal = exit
-            .signal
-            .map_or_else(|| "null".to_owned(), |signal| signal.to_string());
-        format!(
-            "{{\"applied\":[{}],\"skipped\":[{}],\"exit_code\":{},\"signal\":{signal},\"timed_out\":{}}}",
-            applied.join(","),
-            skipped.join(","),
-            exit.code,
-            exit.timed_out.is_some()
-        )
     }
 }
 
@@ -422,7 +355,8 @@ impl EnforceBackend {
                     .into(),
             ));
         }
-        report_degradation(policy);
+        let mut report = RunReport::announcing();
+        note_runtime_dir_grant(policy, &mut report);
         // Publication is arranged by the proxy network setup above this
         // backend. A policy that still asks for it here was never set up, and
         // running it would silently drop the promise.
@@ -434,7 +368,7 @@ impl EnforceBackend {
             ));
         }
 
-        let seccomp = build_seccomp_filter(policy.self_fuse)
+        let seccomp = build_seccomp_filter(policy.self_fuse, &[])
             .map_err(|err| BackendError::Unsupported(format!("seccomp: {err}")))?;
         let keep_mount = policy.self_fuse;
 
@@ -459,15 +393,14 @@ impl EnforceBackend {
             .network
             .as_ref()
             .map_or_else(|| network::select(policy, userns), |decision| decision.mode);
-        network::report(mode, policy, inherited);
+        network::report(mode, policy, inherited, &mut report);
         if network::bind_is_loopback_only(policy, mode) {
-            eprintln!(
-                "bailey: note: the bound ports are reachable only from inside the sandbox; \
-                 this policy denies egress, which keeps it in a network namespace of its own"
+            report.note(
+                "note: the bound ports are reachable only from inside the sandbox; \
+                 this policy denies egress, which keeps it in a network namespace of its own",
             );
         }
 
-        let mut report = RunReport::default();
         // Asked of the kernel rather than assumed, and then asked of the run:
         // on a host without Landlock the ruleset still applies without error
         // and enforces nothing, so claiming it here would report a boundary
@@ -571,7 +504,9 @@ impl EnforceBackend {
 
         let isolated = self.isolate && userns;
         let world = World::derive(&target.program, policy, isolated);
-        world.prepare(nested).map_err(BackendError::Io)?;
+        world
+            .prepare(nested, &mut report)
+            .map_err(BackendError::Io)?;
         if isolated && !world.kept_invocation_dir {
             // Naming the host path matters: inside the sandbox the private home
             // sits at the real home's path, so printing that would read as
@@ -582,11 +517,11 @@ impl EnforceBackend {
                 .as_deref()
                 .unwrap_or(world.cwd.as_path())
                 .display();
-            eprintln!(
-                "bailey: warning: the working directory is not granted, so it is \
+            report.note(format!(
+                "warning: the working directory is not granted, so it is \
                  absent under isolation; starting in the private home instead \
                  ({landed}). Grant the directory to keep it."
-            );
+            ));
         }
 
         // Self-serve FUSE is the target holding mount power inside the run's
@@ -770,6 +705,9 @@ impl EnforceBackend {
             mode == NetworkMode::Isolated,
         );
         plan.add_world_grants(&world);
+        if !keep_mount {
+            plan.report_gaps(&mut report);
+        }
 
         let isolation = if self.isolate {
             if userns {
@@ -799,9 +737,9 @@ impl EnforceBackend {
                     "namespace isolation",
                     "unprivileged user namespaces unavailable",
                 );
-                eprintln!(
-                    "bailey: warning: unprivileged user namespaces unavailable; \
-                     running without namespace isolation"
+                report.note(
+                    "warning: unprivileged user namespaces unavailable; \
+                     running without namespace isolation",
                 );
                 None
             }
@@ -810,8 +748,8 @@ impl EnforceBackend {
         };
 
         if isolation.is_none() {
-            report_unenforceable_denials(policy, nested);
-            report_widened_grants(policy, &self.implicit_write, nested);
+            report_unenforceable_denials(policy, nested, &mut report);
+            report_widened_grants(policy, &self.implicit_write, nested, &mut report);
         }
 
         // The trust bundle an intercepted run sees: under isolation the
@@ -1167,11 +1105,11 @@ impl EnforceBackend {
                 _ => None,
             };
             if let Err(error) = record_processes(claim, &started, cgroup, self.timeout) {
-                eprintln!(
-                    "bailey: warning: `{}` cannot be ended by name: its processes could \
+                report.note(format!(
+                    "warning: `{}` cannot be ended by name: its processes could \
                      not be recorded: {error}",
                     claim.name()
-                );
+                ));
             }
         }
         Ok(RunHandle {
@@ -1299,7 +1237,7 @@ fn start_plain(
 }
 
 /// Wait for a child that has exited or is about to.
-pub(super) fn reap(pid: u32) -> io::Result<std::process::ExitStatus> {
+pub(crate) fn reap(pid: u32) -> io::Result<std::process::ExitStatus> {
     let mut status = 0;
     while unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) } < 0 {
         let error = io::Error::last_os_error();
@@ -1504,6 +1442,7 @@ fn generated_destination(path: &Path) -> PathBuf {
 /// A signal still does not unwind, so it leaves a directory behind. The sweep
 /// at the start of the next run is what heals that, which is why the staging
 /// name carries the pid.
+#[derive(Default)]
 struct StagingGuard {
     dirs: Vec<PathBuf>,
     /// Staging that holds generated files. These are plain directories whose
@@ -1575,6 +1514,45 @@ pub struct RunHandle {
 }
 
 impl RunHandle {
+    /// A handle to a target that was started for an embedding caller, in the
+    /// caller's `cgroup` if it gave one.
+    pub(crate) fn embedded(
+        target: PidFd,
+        child: PidFd,
+        pid: u32,
+        cgroup: Option<CgroupGuard>,
+        report: RunReport,
+    ) -> Self {
+        let cgroup = cgroup.unwrap_or_else(CgroupGuard::none);
+        Self {
+            started: Started {
+                target,
+                pid,
+                child,
+                child_pid: pid,
+                init: None,
+            },
+            cgroup_kill: cgroup.kill_file(),
+            setup: Some(Setup {
+                cgroup,
+                _staging: StagingGuard::default(),
+                _fuse: fuse::FuseGuard::default(),
+                _relay: None,
+                _forward: None,
+            }),
+            report,
+            summary: Summary::Quiet,
+            timeout: None,
+            deadline: None,
+            outcome: None,
+        }
+    }
+
+    /// What was enforced, and what could not be.
+    pub fn report(&self) -> &RunReport {
+        &self.report
+    }
+
     /// The target's process id, in the calling process's PID namespace.
     pub fn pid(&self) -> u32 {
         self.started.pid
@@ -1714,7 +1692,7 @@ fn open_grant(path: &Path) -> io::Result<OwnedFd> {
 
 /// The Landlock rules derived from a policy, owned so it can move into the
 /// `pre_exec` closure.
-struct LandlockPlan {
+pub(crate) struct LandlockPlan {
     filesystem: Vec<(PathBuf, BitFlags<AccessFs>)>,
     handle_connect: bool,
     /// Whether any rule grants the socket-connect right, which decides
@@ -1734,7 +1712,7 @@ impl LandlockPlan {
     /// never granted, while the path it did grant goes unnamed.
     /// `isolates_network` says whether the run gets a network namespace of its
     /// own, which decides whether a bound port can be connected to.
-    fn build(policy: &Policy, relocates: bool, isolates_network: bool) -> Self {
+    pub(crate) fn build(policy: &Policy, relocates: bool, isolates_network: bool) -> Self {
         let mut filesystem = Vec::new();
         let mut socket_connect = false;
         for rule in &policy.filesystem {
@@ -1884,10 +1862,10 @@ impl LandlockPlan {
                 // and carrying on would report a grant that is not there.
                 Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
                 Err(source) => {
-                    // Only an errno crosses back to the parent from here, so
-                    // what went wrong is said on the way out.
-                    eprintln!("bailey: could not grant {}: {source}", path.display());
-                    return Err(source);
+                    return Err(io::Error::new(
+                        source.kind(),
+                        format!("could not grant {}: {source}", path.display()),
+                    ));
                 }
             }
         }
@@ -1902,39 +1880,125 @@ impl LandlockPlan {
                 .map_err(landlock_err)?;
         }
 
-        let status = created.restrict_self().map_err(landlock_err)?;
-        if status.ruleset == RulesetStatus::NotEnforced {
-            eprintln!("bailey: warning: Landlock is not enforced by this kernel");
+        created.restrict_self().map_err(landlock_err)?;
+        Ok(())
+    }
+
+    /// Whether the policy limits which TCP ports the target reaches.
+    pub(crate) fn limits_network(&self) -> bool {
+        self.handle_connect || self.handle_bind
+    }
+
+    /// The part of the ruleset that a kernel speaking Landlock `abi` enforces in
+    /// full, or `None` where it has no Landlock.
+    ///
+    /// Made for [`restrict_fully`], so nothing is left to best effort, and a
+    /// right that means nothing for a file is not asked for on one.
+    pub(crate) fn ruleset(
+        &self,
+        abi: u32,
+        report: &mut RunReport,
+    ) -> io::Result<Option<RulesetCreated>> {
+        if abi == 0 {
+            return Ok(None);
         }
+        let level = landlock_abi_of(abi);
+        let mut handled = AccessFs::from_all(level);
+        if abi >= ABI_SOCKET_CONNECT {
+            handled |= AccessFs::ResolveUnix;
+        }
+        let mut ruleset = Ruleset::default()
+            .set_compatibility(CompatLevel::HardRequirement)
+            .handle_access(handled)
+            .map_err(landlock_err)?;
+        let mut net = BitFlags::<AccessNet>::empty();
+        if self.handle_connect {
+            net |= AccessNet::ConnectTcp;
+        }
+        if self.handle_bind {
+            net |= AccessNet::BindTcp;
+        }
+        net &= AccessNet::from_all(level);
+        if !net.is_empty() {
+            ruleset = ruleset.handle_access(net).map_err(landlock_err)?;
+        }
+        let scope = Scope::from_all(level);
+        if !scope.is_empty() {
+            ruleset = ruleset.scope(scope).map_err(landlock_err)?;
+        }
+
+        let mut created = ruleset.create().map_err(landlock_err)?;
+        for (path, access) in &self.filesystem {
+            let cannot = |error: io::Error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("could not grant {}: {error}", path.display()),
+                )
+            };
+            let file = match open_grant(path) {
+                Ok(fd) => std::fs::File::from(fd),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    report.note(format!(
+                        "`{}` is granted and does not exist, so nothing beneath it is reachable",
+                        path.display()
+                    ));
+                    continue;
+                }
+                Err(error) => return Err(cannot(error)),
+            };
+            let mut access = *access & handled;
+            if !file.metadata().map_err(cannot)?.is_dir() {
+                access &= AccessFs::from_file(ABI::V9);
+            }
+            if !access.is_empty() {
+                created = created
+                    .add_rule(PathBeneath::new(file, access))
+                    .map_err(landlock_err)?;
+            }
+        }
+        for (ports, right) in [
+            (&self.connect_ports, AccessNet::ConnectTcp),
+            (&self.bind_ports, AccessNet::BindTcp),
+        ] {
+            for port in ports.iter().filter(|_| net.contains(right)) {
+                created = created
+                    .add_rule(NetPort::new(*port, right))
+                    .map_err(landlock_err)?;
+            }
+        }
+        Ok(Some(created))
+    }
+
+    /// Note what this kernel leaves out of the ruleset.
+    fn report_gaps(&self, report: &mut RunReport) {
+        let Some(current) = crate::backend::probe::landlock_abi() else {
+            report.note("warning: Landlock is not enforced by this kernel");
+            return;
+        };
         // `PartiallyEnforced` is not the signal it reads as: best effort trims
         // the rights of any rule that cannot carry them, such as directory
         // rights on a file, so an ordinary run reports it on a kernel that
         // supports everything asked of it. What does mean part of the policy
         // is unexpressible is a kernel older than the ABI the rules are
         // written against, which is worth saying once.
-        if let Some(current) = crate::backend::probe::landlock_abi()
-            && current < TARGET_ABI as u32
-        {
-            eprintln!(
-                "bailey: warning: this kernel speaks Landlock ABI {current}, and the policy is \
+        if current < TARGET_ABI as u32 {
+            report.note(format!(
+                "warning: this kernel speaks Landlock ABI {current}, and the policy is \
                  written for {}, so the rights added after it are not enforced",
                 TARGET_ABI as u32
-            );
+            ));
         }
         // Socket connect is newer than everything else the policy asks for, so
         // a kernel between ABI 6 and 8 enforces the rest of the policy exactly
         // while every connect listed is allowed. Saying so is the difference
         // between a degraded run and a silently open one.
-        if self.socket_connect
-            && crate::backend::probe::landlock_abi().is_some_and(|abi| abi < ABI_SOCKET_CONNECT)
-        {
-            eprintln!(
-                "bailey: warning: connecting to UNIX sockets is not restricted on this \
+        if self.socket_connect && current < ABI_SOCKET_CONNECT {
+            report.note(
+                "warning: connecting to UNIX sockets is not restricted on this \
                  kernel: the socket connect right needs Landlock ABI 9, so every entry \
-                 in the connect list is allowed"
+                 in the connect list is allowed",
             );
         }
-        Ok(())
     }
 }
 
@@ -2637,6 +2701,20 @@ fn fs_access_bits(access: policy::Access) -> Option<BitFlags<AccessFs>> {
     if bits.is_empty() { None } else { Some(bits) }
 }
 
+/// Confine the calling thread, failing unless the kernel enforces all of
+/// `ruleset`.
+pub(crate) fn restrict_fully(ruleset: RulesetCreated) -> io::Result<()> {
+    let status = ruleset.restrict_self().map_err(|error| {
+        std::iter::successors(Some(&error as &dyn std::error::Error), |e| e.source())
+            .find_map(|e| e.downcast_ref::<io::Error>()?.raw_os_error())
+            .map_or_else(|| landlock_err(&error), io::Error::from_raw_os_error)
+    })?;
+    if status.ruleset != RulesetStatus::FullyEnforced {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    Ok(())
+}
+
 fn landlock_err(err: impl std::fmt::Display) -> io::Error {
     io::Error::other(format!("landlock: {err}"))
 }
@@ -2654,7 +2732,12 @@ fn landlock_err(err: impl std::fmt::Display) -> io::Error {
 /// however narrowly it was written. The isolation layer takes the right back by
 /// remounting the narrower path read-only; without a mount namespace there is
 /// no way to subtract it, so the only honest thing is to say so.
-fn report_widened_grants(policy: &Policy, implicit_write: &[PathBuf], nested: bool) {
+fn report_widened_grants(
+    policy: &Policy,
+    implicit_write: &[PathBuf],
+    nested: bool,
+    report: &mut RunReport,
+) {
     let remedy = if nested {
         "this run is inside another sandbox, which cannot build a second world"
     } else {
@@ -2670,16 +2753,16 @@ fn report_widened_grants(policy: &Policy, implicit_write: &[PathBuf], nested: bo
         else {
             continue;
         };
-        eprintln!(
-            "bailey: warning: `{}` is granted read-only but sits inside `{}`, which this \
+        report.note(format!(
+            "warning: `{}` is granted read-only but sits inside `{}`, which this \
              run grants for writing, so it is writable. {remedy}.",
             rule.path.display(),
             root.display()
-        );
+        ));
     }
 }
 
-fn report_unenforceable_denials(policy: &Policy, nested: bool) {
+fn report_unenforceable_denials(policy: &Policy, nested: bool, report: &mut RunReport) {
     // Inside a sandbox there is no `--no-isolate` to drop: the mount namespace
     // cannot be rebuilt at all, so pointing at the flag would send someone after
     // a fix that does not exist. What the outer sandbox itself denied is still
@@ -2691,24 +2774,20 @@ fn report_unenforceable_denials(policy: &Policy, nested: bool) {
         "drop `--no-isolate` to enforce it"
     };
     for path in policy.nested_read_only() {
-        eprintln!(
-            "bailey: warning: `{}` is marked read-only inside a writable grant, \
+        report.note(format!(
+            "warning: `{}` is marked read-only inside a writable grant, \
              which a mount namespace enforces; this run has none, so it stays \
              writable. {remedy}.",
             path.display()
-        );
+        ));
     }
     for path in policy.nested_denials() {
-        eprintln!(
-            "bailey: warning: `{}` is denied but nested under a granted path, \
+        report.note(format!(
+            "warning: `{}` is denied but nested under a granted path, \
              and is not enforced without namespace isolation. {remedy}.",
             path.display()
-        );
+        ));
     }
-}
-
-fn report_degradation(policy: &Policy) {
-    note_runtime_dir_grant(policy);
 }
 
 /// The note for a policy that grants the session runtime directory without
@@ -2719,7 +2798,7 @@ fn report_degradation(policy: &Policy) {
 /// with Landlock ABI 9 that grant no longer connects, so a policy written the
 /// old way silently loses the display. One line says what changed and what to
 /// write instead, on a kernel where it applies.
-fn note_runtime_dir_grant(policy: &Policy) {
+fn note_runtime_dir_grant(policy: &Policy, report: &mut RunReport) {
     let Some(abi) = crate::backend::probe::landlock_abi() else {
         return;
     };
@@ -2742,16 +2821,16 @@ fn note_runtime_dir_grant(policy: &Policy) {
         rule.access.contains(policy::Access::CONNECT) && rule.path.starts_with(&runtime)
     });
     if covered && !listed {
-        eprintln!(
-            "bailey: note: the runtime directory {} is granted, and on this kernel \
+        report.note(format!(
+            "note: the runtime directory {} is granted, and on this kernel \
              its service sockets need a `connect` entry to be connectable; none \
              beneath it is listed",
             runtime.display()
-        );
+        ));
     }
 }
 
-fn set_no_new_privs() -> io::Result<()> {
+pub(crate) fn set_no_new_privs() -> io::Result<()> {
     // Required before applying seccomp or Landlock without CAP_SYS_ADMIN.
     let result = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
     if result != 0 {
@@ -2770,90 +2849,25 @@ fn set_no_new_privs() -> io::Result<()> {
 /// for a process that handles or ignores the signal.
 /// Drop every capability, so the target cannot act on the namespace it is in.
 ///
-/// The bounding set goes first, because a capability dropped from it cannot be
-/// regained by any later exec. The securebits then stop the kernel handing
-/// capabilities back across a `setuid` or an `execve`.
+/// With `keep_mount`, `CAP_SYS_ADMIN` survives instead. This is what
+/// `self_fuse` promises: the power to mount inside the run's own namespace, and
+/// nothing beyond it.
 ///
-/// With `keep_mount`, `CAP_SYS_ADMIN` survives instead: it stays in the
-/// bounding set and the permitted and inheritable sets, and is raised ambient
-/// before the securebits land, so it crosses the exec of an ordinary binary.
-/// This is what `self_fuse` promises: the power to mount inside the run's own
-/// namespace, and nothing beyond it.
+/// A run without a user namespace of its own cannot trim its bounding set. It
+/// has no capability to begin with, and `no_new_privs` keeps it from gaining
+/// one.
 fn drop_capabilities(keep_mount: bool) -> io::Result<()> {
-    // SECBIT_NOROOT, SECBIT_NO_SETUID_FIXUP, SECBIT_NO_CAP_AMBIENT_RAISE and
-    // the lock bit of each, so none of it can be undone.
-    const SECUREBITS: libc::c_ulong = 0b1100_1111;
-    const CAP_LAST: libc::c_ulong = 40;
-    const PR_CAP_AMBIENT_RAISE: libc::c_ulong = 2;
-    const CAP_SYS_ADMIN: libc::c_ulong = 21;
-    const PR_CAP_AMBIENT_CLEAR_ALL: libc::c_ulong = 4;
-    const CAPABILITY_VERSION_3: u32 = 0x2008_0522;
-
-    unsafe {
-        libc::prctl(libc::PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
-        // Beyond the last capability this kernel knows, the call simply fails,
-        // which is the signal to stop rather than an error to report.
-        for cap in 0..=CAP_LAST {
-            if keep_mount && cap == CAP_SYS_ADMIN {
-                continue;
-            }
-            if libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0) != 0 {
-                break;
-            }
-        }
-    }
-
-    #[repr(C)]
-    struct CapHeader {
-        version: u32,
-        pid: i32,
-    }
-    #[repr(C)]
-    #[derive(Default, Clone, Copy)]
-    struct CapData {
-        effective: u32,
-        permitted: u32,
-        inheritable: u32,
-    }
-
-    let header = CapHeader {
-        version: CAPABILITY_VERSION_3,
-        pid: 0,
+    let kept: &[Capability] = if keep_mount {
+        &[Capability::SysAdmin]
+    } else {
+        &[]
     };
-    let mut data = [CapData::default(); 2];
-    if keep_mount {
-        // CAP_SYS_ADMIN is 21, so bit 21 of the low word.
-        data[0].effective |= 1 << 21;
-        data[0].permitted |= 1 << 21;
-        data[0].inheritable |= 1 << 21;
-    }
-    if unsafe { libc::syscall(libc::SYS_capset, &header, data.as_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-
-    unsafe {
-        // Ambient before the securebits: SECBIT_NO_CAP_AMBIENT_RAISE is
-        // among them and would refuse the raise. It must be ambient to
-        // survive the exec of an ordinary binary, which is every binary a
-        // policy grants.
-        if keep_mount
-            && libc::prctl(
-                libc::PR_CAP_AMBIENT,
-                PR_CAP_AMBIENT_RAISE,
-                21, /* CAP_SYS_ADMIN */
-                0,
-                0,
-            ) != 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        libc::prctl(libc::PR_SET_SECUREBITS, SECUREBITS, 0, 0, 0);
-    }
-    Ok(())
+    let trimmed = trim_bounding_set(kept)?;
+    hold_only(kept, trimmed)
 }
 
 /// Pin `RLIMIT_CORE` to zero, hard as well as soft.
-fn set_no_core_dumps() -> io::Result<()> {
+pub(crate) fn set_no_core_dumps() -> io::Result<()> {
     let limit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -2887,7 +2901,7 @@ fn set_process_limit(max: u64) -> io::Result<()> {
     Ok(())
 }
 
-fn set_file_size_limit(bytes: u64) -> io::Result<()> {
+pub(crate) fn set_file_size_limit(bytes: u64) -> io::Result<()> {
     let limit = libc::rlimit {
         rlim_cur: bytes as libc::rlim_t,
         rlim_max: bytes as libc::rlim_t,
@@ -2933,14 +2947,14 @@ macro_rules! lower_rlimit {
 /// `RLIMIT_NOFILE`: the largest descriptor number a process may newly open.
 /// Inherited descriptors above it stay open, which is how the kernel defines
 /// the limit, not something bailey chooses.
-fn set_open_files_limit(count: u64) -> io::Result<()> {
+pub(crate) fn set_open_files_limit(count: u64) -> io::Result<()> {
     lower_rlimit!(libc::RLIMIT_NOFILE, count)
 }
 
 /// `RLIMIT_AS`: what a process may map, which is not what it may keep
 /// resident. Applied only as the opt-in stand-in for a memory limit no cgroup
 /// could carry, and reported as exactly that.
-fn set_address_space_limit(bytes: u64) -> io::Result<()> {
+pub(crate) fn set_address_space_limit(bytes: u64) -> io::Result<()> {
     lower_rlimit!(libc::RLIMIT_AS, bytes)
 }
 
@@ -2949,7 +2963,7 @@ fn set_address_space_limit(bytes: u64) -> io::Result<()> {
 /// the run got no cgroup. A cgroup's `memory.max` is the sound answer where
 /// one exists, and layering an address-space bound on top would only add the
 /// large-reservation breakage.
-fn address_space_fallback(resources: &ResourceLimits, cgroup: bool) -> Option<u64> {
+pub(crate) fn address_space_fallback(resources: &ResourceLimits, cgroup: bool) -> Option<u64> {
     resources
         .address_space_bytes
         .filter(|_| resources.memory_bytes.is_some() && !cgroup)
@@ -3081,7 +3095,10 @@ const NAMESPACE_CLONE_FLAGS: [(&str, u64); 7] = [
     ("CLONE_NEWNET", libc::CLONE_NEWNET as u64),
 ];
 
-fn build_seccomp_filter(self_fuse: bool) -> anyhow::Result<seccompiler::BpfProgram> {
+pub(crate) fn build_seccomp_filter(
+    self_fuse: bool,
+    allowed: &[SyscallGroup],
+) -> anyhow::Result<seccompiler::BpfProgram> {
     use seccompiler::{
         SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter, SeccompRule,
     };
@@ -3090,6 +3107,9 @@ fn build_seccomp_filter(self_fuse: bool) -> anyhow::Result<seccompiler::BpfProgr
     for &(_, nr) in denied_syscalls() {
         // An empty rule vector matches the syscall unconditionally.
         rules.insert(nr, Vec::new());
+    }
+    for nr in allowed.iter().flat_map(|group| group.syscalls()) {
+        rules.remove(nr);
     }
     if !self_fuse {
         for &(_, nr) in MOUNT_SYSCALLS {
@@ -3375,7 +3395,7 @@ fn broker_socket_family_guards() -> Vec<seccompiler::sock_filter> {
 /// which refuses rather than continuing without it.
 pub(crate) fn broker_seccomp_program() -> anyhow::Result<seccompiler::BpfProgram> {
     let mut program = broker_socket_family_guards();
-    program.extend(prepend_seccomp_guards(build_seccomp_filter(false)?));
+    program.extend(prepend_seccomp_guards(build_seccomp_filter(false, &[])?));
     Ok(program)
 }
 
@@ -3576,7 +3596,10 @@ pub fn confine_broker(http: &crate::policy::HttpPolicy) -> io::Result<crate::bro
 ///
 /// The cgroup is created before the target is spawned; the target joins it
 /// itself from `pre_exec`, so membership is inherited by everything it forks.
-struct CgroupGuard {
+pub(crate) struct CgroupGuard {
+    /// The directory of a cgroup that belongs to the caller, which is left in
+    /// place. `dir` then names it through this descriptor.
+    lent: Option<OwnedFd>,
     dir: Option<PathBuf>,
     failure: Option<String>,
     /// The user-manager scope the run's cgroup came from, when one was asked
@@ -3589,6 +3612,33 @@ struct CgroupGuard {
 }
 
 impl CgroupGuard {
+    /// Use the cgroup `held` is the directory of, without owning it.
+    pub(crate) fn lent(held: OwnedFd) -> Self {
+        let dir = PathBuf::from(format!("/proc/self/fd/{}", held.as_raw_fd()));
+        Self {
+            lent: Some(held),
+            dir: Some(dir),
+            failure: None,
+            scope: None,
+            scope_failure: None,
+        }
+    }
+
+    fn none() -> Self {
+        Self {
+            lent: None,
+            dir: None,
+            failure: None,
+            scope: None,
+            scope_failure: None,
+        }
+    }
+
+    /// The directory of the cgroup, which a [`Self::lent`] one always has.
+    pub(crate) fn path(&self) -> &Path {
+        self.dir.as_deref().unwrap_or(Path::new(""))
+    }
+
     fn create(limits: &ResourceLimits, even_without_limits: bool) -> Self {
         if !even_without_limits
             && limits.memory_bytes.is_none()
@@ -3596,6 +3646,7 @@ impl CgroupGuard {
             && limits.cpu_percent.is_none()
         {
             return Self {
+                lent: None,
                 dir: None,
                 failure: None,
                 scope: None,
@@ -3645,12 +3696,14 @@ impl CgroupGuard {
             .and_then(|base| create_run_cgroup(base, limits))
         {
             Ok(dir) => Self {
+                lent: None,
                 dir: Some(dir),
                 failure: None,
                 scope,
                 scope_failure: None,
             },
             Err(err) => Self {
+                lent: None,
                 dir: None,
                 failure: Some(err.to_string()),
                 scope: None,
@@ -3728,7 +3781,7 @@ impl CgroupGuard {
 
 impl Drop for CgroupGuard {
     fn drop(&mut self) {
-        if let Some(dir) = &self.dir {
+        if let (Some(dir), None) = (&self.dir, &self.lent) {
             let _ = std::fs::remove_dir(dir);
         }
     }
@@ -3749,7 +3802,7 @@ fn create_run_cgroup(base: PathBuf, limits: &ResourceLimits) -> io::Result<PathB
     Ok(dir)
 }
 
-fn write_limits(dir: &Path, limits: &ResourceLimits) -> io::Result<()> {
+pub(crate) fn write_limits(dir: &Path, limits: &ResourceLimits) -> io::Result<()> {
     if let Some(memory) = limits.memory_bytes {
         std::fs::write(dir.join("memory.max"), memory.to_string())?;
     }
@@ -4156,8 +4209,8 @@ mod tests {
     /// here rather than as every run failing to start.
     #[test]
     fn the_seccomp_filter_builds_with_the_clone_rules() {
-        assert!(build_seccomp_filter(false).is_ok());
-        assert!(build_seccomp_filter(true).is_ok());
+        assert!(build_seccomp_filter(false, &[]).is_ok());
+        assert!(build_seccomp_filter(true, &[]).is_ok());
     }
 
     /// Mirrors `seccomp_data` so a probe can be written field by field and
@@ -4322,7 +4375,7 @@ mod tests {
     /// back on and the fallback itself really runs.
     #[test]
     fn clone3_is_refused_while_threads_still_start() {
-        let program = build_seccomp_filter(false).expect("the filter builds");
+        let program = build_seccomp_filter(false, &[]).expect("the filter builds");
 
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0, "fork failed: {}", std::io::Error::last_os_error());
@@ -4425,7 +4478,7 @@ mod tests {
     /// to userspace.
     #[test]
     fn the_filter_refuses_mptcp_and_smc_sockets_in_a_child() {
-        let program = build_seccomp_filter(false).expect("the filter builds");
+        let program = build_seccomp_filter(false, &[]).expect("the filter builds");
 
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0, "fork failed: {}", std::io::Error::last_os_error());
@@ -5426,8 +5479,8 @@ mod tests {
 
     #[test]
     fn seccomp_filter_builds() {
-        assert!(build_seccomp_filter(false).is_ok());
-        assert!(build_seccomp_filter(true).is_ok());
+        assert!(build_seccomp_filter(false, &[]).is_ok());
+        assert!(build_seccomp_filter(true, &[]).is_ok());
     }
 
     /// Constructs an ioctl request number the way the kernel macros do, so the
@@ -5445,7 +5498,7 @@ mod tests {
     /// lifted.
     #[test]
     fn the_filter_denies_subvolume_ioctls_and_spares_the_rest() {
-        let filter: seccompiler::BpfProgram = build_seccomp_filter(false).unwrap();
+        let filter: seccompiler::BpfProgram = build_seccomp_filter(false, &[]).unwrap();
 
         // btrfs SNAP_CREATE and SUBVOL_CREATE_V2, the pair the report used, and
         // bcachefs SUBVOLUME_CREATE, the same class on the other filesystem.
@@ -5646,7 +5699,7 @@ mod arch_guard_tests {
     /// Runs a probe in a child under the real filter and returns its exit code.
     /// A code in 0..256 is the probe's own; 256 + signal means it was killed.
     fn under_filter(probe: fn()) -> i32 {
-        let filter: seccompiler::BpfProgram = build_seccomp_filter(false).unwrap();
+        let filter: seccompiler::BpfProgram = build_seccomp_filter(false, &[]).unwrap();
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0);
         if pid == 0 {

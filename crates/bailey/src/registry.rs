@@ -12,11 +12,9 @@
 //! therefore act on what the kernel says about the lock and the processes. A
 //! record only tells them where to look.
 
-use std::ffi::CString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -646,7 +644,7 @@ impl Live {
                 return Err(unverified("the target's cgroup holds bailey itself"));
             }
         }
-        let dir = open_cgroup(&cgroup)?;
+        let dir = cgroup::open(&cgroup)?;
         if fs::metadata(format!("/proc/self/fd/{}", dir.as_raw_fd()))?.ino() != id {
             return Err(unverified(
                 "the target is not in the cgroup made for the run",
@@ -665,27 +663,6 @@ impl Live {
         unsafe { File::from_raw_fd(file) }.write_all(b"1")?;
         Ok(())
     }
-}
-
-fn open_cgroup(path: &Path) -> io::Result<OwnedFd> {
-    let name = CString::new(path.as_os_str().as_bytes())?;
-    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    let fd = unsafe { libc::open(name.as_ptr(), flags) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let dir = unsafe { OwnedFd::from_raw_fd(fd) };
-    let mut stats: libc::statfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstatfs(dir.as_raw_fd(), &mut stats) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if stats.f_type as i64 != libc::CGROUP2_SUPER_MAGIC {
-        return Err(io::Error::other(format!(
-            "`{}` is not on a cgroup2 filesystem",
-            path.display()
-        )));
-    }
-    Ok(dir)
 }
 
 fn gone_or(error: io::Error) -> Refusal {
@@ -743,6 +720,8 @@ fn parse_stat(text: &str) -> Option<Stat> {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
     use std::process::{Child, Command, Stdio};
     use std::sync::Barrier;
@@ -1045,6 +1024,9 @@ mod tests {
             .stdin(claimed.lock.try_clone().unwrap())
             .spawn()
             .unwrap();
+        while runs_this_program(holder.id()) {
+            std::thread::yield_now();
+        }
         let mut record = claimed.record.clone();
         record.owner = identify(holder.id());
         claimed.write(&record).unwrap();

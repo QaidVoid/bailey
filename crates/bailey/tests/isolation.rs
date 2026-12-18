@@ -1161,3 +1161,30 @@ fn a_refusal_while_building_the_sandbox_names_its_reason() {
     assert!(stderr.contains("leaves the sandbox"), "{stderr}");
     assert!(!stderr.contains("Invalid argument"), "{stderr}");
 }
+
+#[test]
+fn an_isolated_target_cannot_regain_capabilities() {
+    if !isolation_active() {
+        common::skip("isolation unavailable on this host");
+        return;
+    }
+    let output = Command::new(bailey())
+        .args([
+            "run",
+            "--isolate",
+            "/usr/bin/python3",
+            "-c",
+            "import ctypes; print(ctypes.CDLL(None).prctl(27, 0, 0, 0, 0)); \
+             print(open('/proc/self/status').read())",
+        ])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(said.starts_with(&format!("{}\n", 0xef)), "{said}");
+    for set in ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"] {
+        assert!(
+            said.contains(&format!("{set}:\t0000000000000000")),
+            "{said}"
+        );
+    }
+}

@@ -11,8 +11,9 @@
 # shares. Exits nonzero when the suite or the expectation check fails, so
 # vng's exit status is the job's verdict.
 #
-# The guest boots as root, and bailey refuses root, so everything here runs
-# as the uid that owns the checkout. Two properties of a virtme guest need
+# The guest boots as root, and bailey refuses root, so doctor and the suite run
+# as the uid that owns the checkout. Only the embedding tests at the end, which
+# need a root caller, run as root. Two properties of a virtme guest need
 # preparing first, and both were learned by booting one:
 #
 #   The shared tree is writable, but a fresh /tmp entry lands in an upper
@@ -211,9 +212,26 @@ echo "=== end skip log ($id) ==="
 check_status=0
 "$repo/ci/check-expectations.sh" "$id" "$doctor_out" "$skip_log" || check_status=$?
 
-# The worse of the two: a suite failure and a failed expectation check are
-# both reasons to fail the job, and either one alone is enough.
+# The embedding surface is also for callers that run as root, and only root
+# can test that. The host's target directory is behind an overlay, so the
+# root-owned files this leaves are gone with the guest.
+echo "=== tests as root ($id) ==="
+if ! mountpoint -q /sys/fs/cgroup; then
+    mount -t cgroup2 none /sys/fs/cgroup
+fi
+root_status=0
+(
+    cd "$repo"
+    env HOME=/root PATH="$path" "$@" RUST_TEST_THREADS=4 \
+        cargo test --offline -p bailey --test embed_root -- --ignored
+) || root_status=$?
+
+# The worst of the three: a suite failure, a failure as root and a failed
+# expectation check are all reasons to fail the job, and any one is enough.
 if [ "$inner_status" -ne 0 ]; then
     exit "$inner_status"
+fi
+if [ "$root_status" -ne 0 ]; then
+    exit "$root_status"
 fi
 exit "$check_status"

@@ -60,6 +60,7 @@ export default defineConfig({
             { text: 'Auditing a program', link: '/guide/audit' },
             { text: 'Lifecycle hooks', link: '/guide/hooks' },
             { text: 'Knowing what was enforced', link: '/guide/diagnostics' },
+            { text: 'Embedding bailey', link: '/guide/embedding' },
             { text: 'Troubleshooting', link: '/guide/troubleshooting' },
           ],
         },

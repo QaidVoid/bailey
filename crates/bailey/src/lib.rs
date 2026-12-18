@@ -7,12 +7,16 @@
 //! backends over that shared policy, because Landlock has no permissive mode:
 //! observing what a program needs and denying what it may not do are different
 //! mechanisms.
+//!
+//! A program that confines others itself, such as a service supervisor, builds
+//! on [`embed`].
 
 pub mod backend;
 /// The wire protocol between bailey and the `bailey-broker` helper.
 pub mod broker;
 pub mod cli;
 pub mod config;
+pub mod embed;
 pub mod event;
 pub mod hook;
 pub mod hooks;

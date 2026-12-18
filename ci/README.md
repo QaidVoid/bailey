@@ -4,6 +4,10 @@ The `kernels` CI job runs the test suite inside a virtual machine, one job per
 pinned kernel, and asserts exactly which tests skip on each. A green run is a
 claim about what ran, not only about what passed.
 
+The suite runs as an ordinary user, because bailey refuses root. The library's
+[embedding surface](../docs/guide/embedding.md) does not, so the guest then runs
+the tests of `embed_root.rs` as root. They are ignored everywhere else.
+
 ## What the matrix covers
 
 Every entry is one line in `ci/kernels.json` plus two expectation files,

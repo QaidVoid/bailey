@@ -453,6 +453,38 @@ An unconfined process of yours that writes a record of its own can make
 `bailey kill` end a cgroup it moved a process into. It could already end that
 cgroup itself.
 
+## Embedding
+
+These apply to a program that uses bailey [as a library](/guide/embedding).
+
+### A root caller is trusted with everything it names
+
+A caller running as root chooses the target's account, capabilities, cgroup and
+descriptors, and bailey uses them as given. It refuses the capabilities that
+undo the confinement and a root caller that names no account. It does not judge
+whether the account or a remaining capability is wise for the program.
+
+### A target that runs as root still owns root's files
+
+A target runs as uid 0 only when its caller names that, and the report says so.
+It has no capability it was not given. It does own every root-owned file, so
+within the paths the policy grants it can do what the owner of those files can.
+Landlock does not cover changes to mode, group and times, so it can make those
+to root-owned files outside the granted paths too. On a kernel without Landlock,
+nothing limits what it reads and writes to those paths.
+
+### A passed descriptor keeps the access it was opened with
+
+Landlock checks a file when it is opened. A descriptor the caller opened and
+passed on works in the target whatever the policy says about its path.
+
+### Isolation is not available
+
+A target started through the library sees the host's mounts and processes, and a
+policy that asks for isolation is refused. A path denied beneath a granted one
+cannot be enforced there, so it fails the spawn unless the caller allows that
+gap.
+
 ## Audit
 
 ### A short-lived child can be missed without a cgroup

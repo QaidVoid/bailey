@@ -17,8 +17,10 @@ pub mod fuse;
 pub mod isolation;
 pub mod network;
 pub(crate) mod pidfd;
+pub mod privileges;
 pub mod probe;
 pub mod relay;
+pub mod report;
 pub mod world;
 
 use std::path::PathBuf;

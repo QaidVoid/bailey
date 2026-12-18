@@ -25,6 +25,7 @@ use std::io;
 use nix::sched::{CloneFlags, unshare};
 
 use crate::backend::isolation::{create_guard_namespace, set_user_namespace_limit};
+use crate::backend::report::RunReport;
 use crate::policy::{Egress, Policy, PortForward};
 
 /// How a run's network access is confined.
@@ -476,16 +477,21 @@ impl Inherited {
 /// Private mode stays in scope on purpose: its namespace carries allowed egress,
 /// but the run's own rules still gate TCP ports only, so a partial allowance
 /// leaves every other protocol free to leave through pasta.
-pub fn report(mode: NetworkMode, policy: &Policy, inherited: Inherited) {
+pub(crate) fn report(
+    mode: NetworkMode,
+    policy: &Policy,
+    inherited: Inherited,
+    report: &mut RunReport,
+) {
     if matches!(mode, NetworkMode::Isolated | NetworkMode::Brokered) {
         return;
     }
     if inherited == Inherited::Brokered {
         if !matches!(policy.network.egress, Egress::DenyAll) {
-            eprintln!(
-                "bailey: note: the sandbox this run is inside holds egress to a \
+            report.note(
+                "note: the sandbox this run is inside holds egress to a \
                  single broker, so only connections through it will succeed; \
-                 UDP, DNS, and ICMP are dropped"
+                 UDP, DNS, and ICMP are dropped",
             );
         }
         return;
@@ -495,10 +501,10 @@ pub fn report(mode: NetworkMode, policy: &Policy, inherited: Inherited) {
         // than it reads. It can be stronger than it reads, which is worth
         // saying: an outbound connection that the policy allows will still fail.
         if !matches!(policy.network.egress, Egress::DenyAll) {
-            eprintln!(
-                "bailey: note: this policy allows outbound access, but the \
+            report.note(
+                "note: this policy allows outbound access, but the \
                  sandbox this run is inside has no route off the host, so \
-                 nothing will connect"
+                 nothing will connect",
             );
         }
         return;
@@ -508,28 +514,28 @@ pub fn report(mode: NetworkMode, policy: &Policy, inherited: Inherited) {
         // loopback are out of reach, and what leaves travels the same path the
         // outer run's traffic does. This run's own rules still only cover TCP.
         match &policy.network.egress {
-            Egress::DenyAll => eprintln!(
-                "bailey: warning: egress is denied, but only TCP is blocked by \
+            Egress::DenyAll => report.note(
+                "warning: egress is denied, but only TCP is blocked by \
                  this run's rules, so UDP, QUIC, and DNS still leave through \
-                 the sandbox it is inside"
+                 the sandbox it is inside",
             ),
-            Egress::Allow(_) | Egress::AllowAll => eprintln!(
-                "bailey: note: this run inherits the private network of the \
+            Egress::Allow(_) | Egress::AllowAll => report.note(
+                "note: this run inherits the private network of the \
                  sandbox it is inside, so the host's address and loopback \
                  services are not visible, and its own rules restrict TCP \
-                 ports only"
+                 ports only",
             ),
         }
         return;
     }
     match &policy.network.egress {
-        Egress::DenyAll => eprintln!(
-            "bailey: warning: egress is denied but no network namespace could be \
-             created, so only TCP is blocked; UDP, QUIC, and DNS are not"
+        Egress::DenyAll => report.note(
+            "warning: egress is denied but no network namespace could be \
+             created, so only TCP is blocked; UDP, QUIC, and DNS are not",
         ),
-        Egress::Allow(_) => eprintln!(
-            "bailey: warning: outbound access is restricted by TCP port only; \
-             non-TCP protocols such as UDP, QUIC, SCTP, and DNS are not restricted"
+        Egress::Allow(_) => report.note(
+            "warning: outbound access is restricted by TCP port only; \
+             non-TCP protocols such as UDP, QUIC, SCTP, and DNS are not restricted",
         ),
         Egress::AllowAll => {}
     }
