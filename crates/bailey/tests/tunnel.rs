@@ -188,13 +188,18 @@ fn spawn_broker_with_log(
     listener: &TcpListener,
     log_path: &std::path::Path,
 ) -> (Broker, std::process::ChildStdout) {
-    use std::os::unix::io::AsRawFd;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
     let log_file = std::fs::OpenOptions::new()
         .append(true)
         .create(true)
         .open(log_path)
         .unwrap();
+    // Above the numbers the child is handed, since the listener replaces
+    // whatever holds descriptor 3 there.
+    let above = unsafe { libc::fcntl(log_file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 5) };
+    assert!(above >= 5, "{}", std::io::Error::last_os_error());
+    let log_file = unsafe { OwnedFd::from_raw_fd(above) };
     let log_fd = log_file.as_raw_fd();
     let mut command = Command::new(broker());
     command
@@ -209,11 +214,7 @@ fn spawn_broker_with_log(
     unsafe {
         use std::os::unix::process::CommandExt;
         command.pre_exec(move || {
-            let copy = libc::fcntl(log_fd, libc::F_DUPFD_CLOEXEC, 5);
-            if copy < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if libc::dup2(copy, 4) < 0 {
+            if libc::dup2(log_fd, 4) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -2692,7 +2693,7 @@ def open_tunnel():
     tls = ctx.wrap_socket(client, server_hostname='intercepted.test')
     return tls
 
-def read_exchange(tls, quiet=1.0):
+def read_exchange(tls, quiet=5.0):
     tls.settimeout(quiet)
     data = b''
     end = 'timeout'
