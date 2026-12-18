@@ -280,6 +280,19 @@ with or without `--timeout`. The private namespace, `pasta`, `nft` and the
 built-in broker each have ten seconds to answer. A helper that does not is
 killed and the run is refused.
 
+## Naming and ending runs
+
+A run started outside a sandbox holds a name, and [`bailey ps`](/reference/cli#bailey-ps)
+and [`bailey kill`](/reference/cli#bailey-kill) find it by that name from
+another terminal. The run holds the name by a lock on a file in a directory only
+you can enter. The kernel drops the lock when the run's bailey processes are
+gone, however they ended, so a crashed run never keeps its name.
+
+The registry says where to look and nothing more. Before `bailey kill` signals a
+process, it checks that the run's lock is held by the bailey process the record
+names, and that the process to signal descends from it. The registry is also
+hidden from an isolated target that is granted the directory around it.
+
 ## Order of application
 
 Inside the forked child, before exec:

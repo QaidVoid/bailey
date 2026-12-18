@@ -7,6 +7,8 @@ Commands:
   run      Run a target under enforcement
   shell    Run a shell confined to this directory, covering everything it starts
   audit    Run a target under audit, recording its access and reconciling it
+  ps       List the runs that are live, by name
+  kill     End a live run by name, with every process in it
   show     Resolve and print the effective policy for a target
   profile  Inspect bundled profiles and generate profiles from audit traces
   trust    Accept a discovered config file, or list what has been accepted
@@ -27,6 +29,7 @@ exit status.
 
 | Option | Description |
 | --- | --- |
+| `--name <NAME>` | Name the run, for [`bailey ps`](#bailey-ps) and [`bailey kill`](#bailey-kill). Refused when a live run holds the name. Defaults to one derived from the target |
 | `-c, --config <FILE>` | Explicit config file, highest precedence |
 | `--allow-read <PATH>` | Grant read access to a path, above every config layer. Repeatable |
 | `--allow-write <PATH>` | Grant write access to a path. Repeatable |
@@ -49,7 +52,7 @@ exit status.
 | `--isolate` | Accepted and redundant: isolation is the default |
 | `--quiet` | Do not print what the run enforced |
 | `--json` | Print what the run enforced as JSON |
-| `--timeout <DURATION>` | End the run once this long has passed since the target was executed, and exit with 124. Seconds, or a number followed by `s`, `m` or `h`. See [timeouts](../guide/enforcement.md#timeouts) |
+| `--timeout <DURATION>` | End the run once this long has passed since the target was executed, and exit with 124. Seconds, or a number followed by `s`, `m` or `h`. See [timeouts](/guide/enforcement#timeouts) |
 
 `ARGS` are passed to the target untouched. Bailey stops interpreting options at
 the target, so `bailey run ./tool -c ./tool.conf` gives `-c ./tool.conf` to
@@ -108,6 +111,7 @@ the same policy without being invoked through bailey.
 
 | Option | Description |
 | --- | --- |
+| `--name <NAME>` | Name the run, for [`bailey ps`](#bailey-ps) and [`bailey kill`](#bailey-kill). Refused when a live run holds the name. Defaults to one derived from the target |
 | `--shell <PATH>` | The shell to run. Defaults to `$SHELL`, then `/bin/sh` |
 | `-c, --config <FILE>` | Explicit config file, highest precedence |
 | `--allow-read <PATH>` | Grant read access to a path, above every config layer. Repeatable |
@@ -167,12 +171,13 @@ accesses the current policy does not grant, split into high-risk and routine.
 
 | Option | Description |
 | --- | --- |
+| `--name <NAME>` | Name the run, for [`bailey ps`](#bailey-ps) and [`bailey kill`](#bailey-kill). Refused when a live run holds the name. Defaults to one derived from the target. Not available with `--unconfined` |
 | `-c, --config <FILE>` | Explicit config file |
 | `-p, --profile <NAME>` | Profile used as the base, as for `run` |
 | `--save-trace <FILE>` | Write the recorded trace as JSON |
 | `--unconfined` | Run with no confinement at all, reported when used |
 | `--observer <AUTO\|EBPF\|SECCOMP>` | Who records. `auto` (the default) starts the privileged helper and falls back to the unprivileged seccomp observer, loudly, when it cannot run. `ebpf` fails without the helper. `seccomp` never uses the helper; it needs Linux 5.5+ and records less: no kernel-internal opens, and every observed open, exec and connect waits for bailey |
-| `--timeout <DURATION>` | End the target once this long has passed since the target was executed, and exit with 124. Seconds, or a number followed by `s`, `m` or `h`. Not available with `--unconfined`. See [timeouts](../guide/enforcement.md#timeouts) |
+| `--timeout <DURATION>` | End the target once this long has passed since the target was executed, and exit with 124. Seconds, or a number followed by `s`, `m` or `h`. Not available with `--unconfined`. See [timeouts](/guide/enforcement#timeouts) |
 
 The resolved policy applies during an audit; the accesses it denies are recorded
 rather than permitted. `--unconfined` lifts that, and needs `--observer ebpf`:
@@ -196,6 +201,60 @@ Port publication is not available in audit, including entries from config.
 Audit needs one of its two observers: the privileged helper for eBPF, or just
 Linux 5.5+ for the seccomp fallback. See [installation](/guide/installation)
 and [without the helper](/guide/audit#without-the-helper).
+
+## `bailey ps`
+
+```
+bailey ps [--json]
+```
+
+Lists your live runs: name, the bailey process that started the run, the
+target's process, how long the run has lasted, how long its timeout leaves it,
+whether it is isolated, and its command. A run whose hooks or helpers are still
+starting has no target yet and shows as `starting`.
+
+`--json` prints one array with an object per run, with the fields `name`,
+`pid`, `target_pid`, `started`, `deadline`, `isolated`, `command` and `cwd`.
+Times are seconds since the Unix epoch. `target_pid` and `isolated` are null
+while the run is starting, and `deadline` is null without a timeout.
+
+### Names
+
+`--name` names a run started by `run`, `shell` or `audit`. A name is up to 64
+letters, digits, dots, dashes and underscores, and starts with a letter or
+digit. A run whose name is taken by a live run is refused before its hooks run.
+
+Without `--name`, the name is the target's file name, so `bailey run
+/usr/bin/python3 app.py` is `python3`. When that is taken, `-2`, `-3` and so on
+are tried up to `-999`.
+
+Runs are registered in `$XDG_RUNTIME_DIR/bailey/runs`, or in
+`/tmp/bailey-<uid>/runs` where there is no runtime directory private to you.
+
+Some runs are not registered. They say so, and refuse `--name`:
+
+- a run started inside a sandbox,
+- an audit with `--unconfined`,
+- a run for which neither directory can be made private to you.
+
+A run without `--name` also goes on unregistered when every name derived from
+its target is taken.
+
+## `bailey kill`
+
+```
+bailey kill [--signal <SIG>] <NAME>
+```
+
+Ends the run called `NAME` with SIGKILL, and exits once that is sent. An
+isolated run ends with everything in its PID namespace, and a run in a cgroup of
+its own with everything in that. A run with neither loses its target only, and
+the command warns that processes the target started may survive.
+
+`--signal` delivers a signal to the target alone instead, so it can shut down on
+its own terms. The signal is a name such as `TERM` or `SIGTERM`, or a number.
+
+A run that is still starting is refused. So is a name no live run holds.
 
 ## `bailey show`
 

@@ -412,6 +412,40 @@ JVM on a 30 GiB machine, because the JVM's reservation tracks physical RAM.
 Set it well above the target's largest reservation, and read it as the bound
 for the common runaway case, which is what the run's summary calls it.
 
+## Ending runs
+
+### Without isolation or a cgroup, only the target is ended
+
+`bailey kill` and `--timeout` end an isolated run whole through its PID
+namespace, and an unisolated one through a cgroup of its own. An unisolated run
+gets such a cgroup when it has a timeout or resource limits, and only where one
+can be made. Otherwise the target alone is killed, and processes it started may
+survive. Both say so.
+
+### A killed bailey leaves its target running
+
+Killing the bailey process that started a run with SIGKILL does not end the
+target. The run is no longer listed from that moment, and `bailey kill` cannot
+reach it. What cleans up depends on the network:
+
+- In a private network namespace that carries egress, a second bailey process
+  remains until the target exits and cleans up after it. The name stays taken
+  until then.
+- Otherwise nothing cleans up. The name is free at once, the run's cgroup stays
+  behind, and the next run removes the leftover staging directory.
+
+### A target that can write the registry can hide runs
+
+Isolation covers the registry over. A run with `--no-isolate` that is granted
+the runtime directory, or `/tmp` where the registry is there, can write it, and
+a `self_fuse` target can remove the cover. Such a target can hide, rename or
+block runs. It cannot aim `bailey kill` at a process outside a run, because the
+lock and the process tree are checked with the kernel.
+
+An unconfined process of yours that writes a record of its own can make
+`bailey kill` end a cgroup it moved a process into. It could already end that
+cgroup itself.
+
 ## Audit
 
 ### A short-lived child can be missed without a cgroup

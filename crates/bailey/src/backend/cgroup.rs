@@ -156,7 +156,12 @@ pub(crate) fn read_peaks(dir: &Path) -> crate::event::Usage {
 
 /// The cgroup bailey itself is in.
 pub fn own() -> Option<PathBuf> {
-    let content = fs::read_to_string("/proc/self/cgroup").ok()?;
+    of("self")
+}
+
+/// The cgroup a process is in.
+pub(crate) fn of(pid: impl std::fmt::Display) -> Option<PathBuf> {
+    let content = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
     let relative = content.lines().find_map(|line| line.strip_prefix("0::"))?;
     let relative = relative.trim().strip_prefix('/').unwrap_or("");
     Some(Path::new(CGROUP_ROOT).join(relative))

@@ -13,6 +13,7 @@
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::backend::audit_notify::Supervisor;
@@ -20,6 +21,7 @@ use crate::backend::enforce::{self, EnforceBackend, Exit};
 use crate::backend::{BackendError, Target, audit_helper};
 use crate::event::{Observer, Trace};
 use crate::policy::{Access, FsRule, Policy};
+use crate::registry::Claim;
 
 /// Which observer records an audit's trace.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -61,6 +63,8 @@ pub struct AuditBackend {
     pub observer: ObserverChoice,
     /// End the target once this long has passed since it was executed.
     pub timeout: Option<Duration>,
+    /// The run's hold on its name in the registry.
+    pub claim: Option<Arc<Claim>>,
 }
 
 impl AuditBackend {
@@ -142,6 +146,7 @@ impl AuditBackend {
             ca_bundle: None,
             timeout: self.timeout,
             keep_in_init: Vec::new(),
+            claim: self.claim.clone(),
         };
         audit_helper::record(recorder, backend.spawn(envelope, target)?)
     }
@@ -175,6 +180,7 @@ impl AuditBackend {
             ca_bundle: None,
             timeout: self.timeout,
             keep_in_init: Vec::new(),
+            claim: self.claim.clone(),
         };
         let mut run = match backend.spawn(envelope, target) {
             Ok(run) => {
@@ -370,6 +376,7 @@ mod tests {
                 isolate: false,
                 observer: ObserverChoice::Seccomp,
                 timeout: None,
+                claim: None,
             }
             .run_and_record(&policy, &target());
             match outcome {
@@ -421,6 +428,7 @@ mod tests {
             isolate: false,
             observer: ObserverChoice::Auto,
             timeout: None,
+            claim: None,
         }
         .run_and_record(&policy, &target())
         .expect("an unconfined run of /bin/true");

@@ -29,6 +29,7 @@ network::dns_dropped_without_a_wildcard_rule # the host's address is the sandbox
 network::the_bundled_profiles_connect_exactly_to_their_listed_sockets # the contract needs Landlock ABI 9 to observe
 reporting::a_granted_runtime_dir_with_no_connect_entry_prints_the_note # the note is about kernels where socket connect is controlled
 reporting::a_skip_is_logged_where_ci_reads_it # a fixed-path helper is trusted
+reporting::a_timeout_that_reached_the_target_only_is_listed_as_skipped # a delegated cgroup ends the run whole here
 reporting::doctor_reports_the_fallback_observer # a helper is discoverable on this host
 ? shell::brokered_shell_children_reach_only_the_selected_egress_proxy # this pasta cannot map the host loopback for a broker
 skip_log::the_skip_log_receives_distinct_variant_keys[first] # the canary runs, so both keys are expected

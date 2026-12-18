@@ -1,4 +1,5 @@
 audit::a_short_lived_child_is_recorded_when_scoping_by_cgroup[ebpf] # no audit helper configured
+audit::a_timed_out_audit_reports_what_it_recorded[ebpf] # no audit helper configured
 audit::an_audit_of_a_network_mode_it_cannot_honour_names_the_gap[ebpf] # no audit helper configured
 audit::an_ungranted_egress_attempt_is_refused_during_an_audit[ebpf] # no audit helper configured
 audit::an_unmeasured_peak_says_why[ebpf] # no audit helper configured
@@ -40,6 +41,7 @@ network::every_stream_protocol_respects_port_rules # landlock does not enforce p
 ? network::proxy_net_publishes_only_requested_loopback_tcp_and_keeps_forwarding # this pasta lacks an option the test needs
 network::the_bundled_profiles_connect_exactly_to_their_listed_sockets # the contract needs Landlock ABI 9 to observe
 reporting::a_granted_runtime_dir_with_no_connect_entry_prints_the_note # the note is about kernels where socket connect is controlled
+reporting::a_timeout_that_reached_the_target_only_is_listed_as_skipped # a delegated cgroup ends the run whole here
 ? reporting::doctor_reports_the_fallback_observer # a helper is discoverable on this host
 ? shell::brokered_shell_children_reach_only_the_selected_egress_proxy # this pasta cannot map the host loopback for a broker
 skip_log::the_skip_log_receives_distinct_variant_keys[first] # the canary runs, so both keys are expected

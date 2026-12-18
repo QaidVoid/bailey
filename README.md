@@ -96,6 +96,11 @@ bailey run ./program
 # covered by the directory's policy, prefix or no prefix.
 bailey shell
 
+# See what is running, and end a run with everything it started.
+bailey run --name build --timeout 30m make
+bailey ps
+bailey kill build
+
 # Have a directory's policy announce itself when you enter it.
 bailey hook fish | source     # or: eval "$(bailey hook bash)"
 

@@ -27,7 +27,8 @@ use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
 use enumflags2::BitFlags;
 use landlock::{
@@ -53,6 +54,7 @@ use crate::backend::{Backend, BackendError, Target, random_suffix};
 const AUDIT_LISTENER_MARKER: &str = "BAILEY_AUDIT_LISTENER";
 use crate::event::Usage;
 use crate::policy::{self, Egress, FsRule, Policy, PortForward, ResourceLimits};
+use crate::registry::{self, Claim, Process, Running};
 use crate::strings::quoted as json_string;
 
 /// Landlock ABI the backend targets. Best-effort compatibility degrades this
@@ -362,6 +364,9 @@ pub struct EnforceBackend {
     /// run's life. Every other one is closed there, as an exec would have
     /// done, and the target inherits none of them.
     pub keep_in_init: Vec<RawFd>,
+    /// The run's hold on its name in the registry, which the run's processes
+    /// are recorded under.
+    pub claim: Option<Arc<Claim>>,
 }
 
 /// How a run reports what it enforced.
@@ -757,6 +762,7 @@ impl EnforceBackend {
                     &world,
                     &self.implicit_write,
                     ca_bundle_file.as_deref(),
+                    &registry::candidates(),
                 )?;
                 // The bind source has to exist before it is bound at /tmp. It
                 // is created empty, which is what /tmp starts as anyway.
@@ -1147,9 +1153,23 @@ impl EnforceBackend {
                 Err(error) => report.skipped("forward", &error.to_string()),
             }
         }
+        let cgroup_kill = cgroup.kill_file();
+        if let Some(claim) = &self.claim {
+            let cgroup = match cgroup_kill {
+                Ok(_) if started.init.is_none() => cgroup.id(),
+                _ => None,
+            };
+            if let Err(error) = record_processes(claim, &started, cgroup, self.timeout) {
+                eprintln!(
+                    "bailey: warning: `{}` cannot be ended by name: its processes could \
+                     not be recorded: {error}",
+                    claim.name()
+                );
+            }
+        }
         Ok(RunHandle {
             started,
-            cgroup_kill: cgroup.kill_file(),
+            cgroup_kill,
             setup: Some(Setup {
                 cgroup,
                 _staging: staging,
@@ -1174,6 +1194,38 @@ struct Started {
     child: PidFd,
     child_pid: u32,
     init: Option<PidFd>,
+}
+
+/// Write a started run's processes into its record. A run that has already
+/// ended has none to write.
+fn record_processes(
+    claim: &Claim,
+    started: &Started,
+    cgroup: Option<u64>,
+    timeout: Option<Duration>,
+) -> io::Result<()> {
+    let identify = |handle| match Process::of(handle) {
+        Err(_) if handle.has_exited()? => Ok(None),
+        identified => identified.map(Some),
+    };
+    let Some(target) = identify(&started.target)? else {
+        return Ok(());
+    };
+    let init = match &started.init {
+        Some(init) => match identify(init)? {
+            Some(init) => Some(init),
+            None => return Ok(()),
+        },
+        None => None,
+    };
+    claim.publish(Running {
+        target,
+        init,
+        cgroup,
+        deadline: timeout
+            .and_then(|timeout| SystemTime::now().checked_add(timeout))
+            .map(registry::unix_time),
+    })
 }
 
 /// Fork the waiter of an isolated run and receive handles to PID 1 and the
@@ -1926,7 +1978,7 @@ fn claim_staging(path: &Path) -> io::Result<PathBuf> {
 /// The mode alone is not the test: a 0700 directory owned by someone else is
 /// unreadable to us but not ours, and a run that staged in one would fail on
 /// the create rather than fall back. Ownership is asked as well.
-fn runtime_dir_host() -> Option<PathBuf> {
+pub(crate) fn runtime_dir_host() -> Option<PathBuf> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     let dir = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
@@ -2092,6 +2144,7 @@ fn build_isolation_plan(
     world: &World,
     implicit_write: &[PathBuf],
     ca_bundle: Option<&Path>,
+    registries: &[PathBuf],
 ) -> Result<IsolationPlan, BackendError> {
     sweep_stale_staging();
 
@@ -2226,6 +2279,7 @@ fn build_isolation_plan(
             });
         }
     }
+    conceal.extend(registry_covers(&binds, registries));
 
     // The remount happens inside the reconstructed root, so an island is named
     // where the target sees it. The host spelling travels with it, because the
@@ -2318,6 +2372,38 @@ fn build_isolation_plan(
         ca_bundle_overlays,
         ca_bundle_visible,
     })
+}
+
+/// Covers for every place a bind shows the run registry in.
+///
+/// Compared by resolved path, because a grant may reach the registry through
+/// an alias such as `/var/run`. A directory that does not exist is skipped, as
+/// there is nothing to cover.
+fn registry_covers(binds: &[BindMount], registries: &[PathBuf]) -> Vec<Conceal> {
+    let registries: Vec<PathBuf> = registries
+        .iter()
+        .filter_map(|registry| registry.canonicalize().ok())
+        .collect();
+    let mut covers = Vec::new();
+    for bind in binds {
+        let Ok(source) = bind.source.canonicalize() else {
+            continue;
+        };
+        for registry in &registries {
+            if source.starts_with(registry) {
+                covers.push(Conceal {
+                    path: bind.at.clone(),
+                    is_dir: bind.is_dir,
+                });
+            } else if let Ok(relative) = registry.strip_prefix(&source) {
+                covers.push(Conceal {
+                    path: bind.at.join(relative),
+                    is_dir: true,
+                });
+            }
+        }
+    }
+    covers
 }
 
 /// Granted paths that sit beneath something bailey granted for writing on the
@@ -3782,8 +3868,8 @@ mod tests {
     /// since only a run holds the guard that removes it.
     fn plan_for(policy: &Policy, implicit: &[PathBuf]) -> IsolationPlan {
         let world = World::derive(Path::new("/bin/true"), policy, true);
-        let plan =
-            build_isolation_plan(policy, NetworkMode::Isolated, &world, implicit, None).unwrap();
+        let plan = build_isolation_plan(policy, NetworkMode::Isolated, &world, implicit, None, &[])
+            .unwrap();
         let _ = std::fs::remove_dir(&plan.staging);
         plan
     }
@@ -4634,7 +4720,8 @@ mod tests {
             at: None,
         });
         let world = World::derive(Path::new("/bin/true"), &policy, true);
-        let err = match build_isolation_plan(&policy, NetworkMode::Isolated, &world, &[], None) {
+        let err = match build_isolation_plan(&policy, NetworkMode::Isolated, &world, &[], None, &[])
+        {
             Err(err) => err,
             Ok(_) => {
                 if unsafe { libc::geteuid() } == 0 {
@@ -4779,6 +4866,60 @@ mod tests {
         );
     }
 
+    /// A grant that reaches the registry, by its own path, relocated, through
+    /// an alias, or from inside it, shows an empty directory in its place.
+    #[test]
+    fn the_registry_is_covered_everywhere_a_grant_shows_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let runtime = root.join("runtime");
+        let registry = runtime.join("bailey/runs");
+        std::fs::create_dir_all(&registry).unwrap();
+        let record = registry.join("one.json");
+        std::fs::write(&record, "").unwrap();
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&runtime, &alias).unwrap();
+        let bailey = runtime.join("bailey");
+
+        let mut policy = Policy::default();
+        policy.filesystem.push(read_rule(runtime.clone(), None));
+        policy.filesystem.push(read_rule(alias.clone(), None));
+        policy
+            .filesystem
+            .push(read_rule(bailey, Some(PathBuf::from("/shown"))));
+        policy
+            .filesystem
+            .push(read_rule(record, Some(PathBuf::from("/record"))));
+
+        let world = World::derive(Path::new("/bin/true"), &policy, true);
+        let missing = root.join("missing/bailey/runs");
+        let plan = build_isolation_plan(
+            &policy,
+            NetworkMode::Isolated,
+            &world,
+            &[],
+            None,
+            &[registry.clone(), missing],
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir(&plan.staging);
+        let mut covered: Vec<(&Path, bool)> = plan
+            .conceal
+            .iter()
+            .map(|cover| (cover.path.as_path(), cover.is_dir))
+            .collect();
+        covered.sort();
+        let through_alias = alias.join("bailey/runs");
+        let mut expected = vec![
+            (registry.as_path(), true),
+            (through_alias.as_path(), true),
+            (Path::new("/shown/runs"), true),
+            (Path::new("/record"), false),
+        ];
+        expected.sort();
+        assert_eq!(covered, expected);
+    }
+
     /// The staging directory a plan names exists the moment the plan is built,
     /// is private, and is not named by the run's pid alone.
     ///
@@ -4817,7 +4958,8 @@ mod tests {
         let policy = Policy::default();
         let world = World::derive(Path::new("/bin/true"), &policy, true);
 
-        let plan = build_isolation_plan(&policy, NetworkMode::Isolated, &world, &[], None).unwrap();
+        let plan =
+            build_isolation_plan(&policy, NetworkMode::Isolated, &world, &[], None, &[]).unwrap();
         let meta = std::fs::metadata(&plan.staging)
             .expect("the staging directory exists once the plan is built");
         assert_eq!(
@@ -4850,7 +4992,7 @@ mod tests {
 
         // A concurrent run stages beside this one, never at its name.
         let other =
-            build_isolation_plan(&policy, NetworkMode::Isolated, &world, &[], None).unwrap();
+            build_isolation_plan(&policy, NetworkMode::Isolated, &world, &[], None, &[]).unwrap();
         assert_ne!(plan.staging, other.staging, "the name is fresh per run");
 
         let _ = std::fs::remove_dir(&plan.staging);

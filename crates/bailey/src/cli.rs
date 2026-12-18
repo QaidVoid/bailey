@@ -1,23 +1,26 @@
 //! Command-line interface.
 //!
 //! Ties config resolution, bundled profiles, hook execution, backend selection,
-//! and reconciliation together behind the `run`, `audit`, `show`, `profile`,
-//! and `trust` subcommands.
+//! and reconciliation together behind the `run`, `audit`, `ps`, `kill`,
+//! `show`, `profile`, and `trust` subcommands.
 
 use std::io;
 use std::net::ToSocketAddrs;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
 use clap::{Parser, Subcommand};
+use nix::sys::signal::Signal;
 
 use crate::backend::pidfd::{Bounded, PidFd, SETUP_LIMIT, wait_readable};
 use crate::backend::world::{self, World};
 use crate::backend::{
     Backend, Target, audit::AuditBackend, audit::ObserverChoice, enforce::EnforceBackend,
-    enforce::Exit, enforce::Summary, enforce::describe_duration, forward, isolation, network,
+    enforce::Exit, enforce::Reach, enforce::Summary, enforce::describe_duration, forward,
+    isolation, network,
 };
 use crate::backend::{cgroup, probe};
 use crate::config::{self, Resolved};
@@ -27,6 +30,7 @@ use crate::hooks::{self, Hooks};
 use crate::policy::{Access, Egress, Policy, PortForward};
 use crate::profiles;
 use crate::reconcile::{self, Finding, Risk};
+use crate::registry::{self, Claim, Live};
 use crate::trust;
 
 /// Layered, deny-by-default sandbox for running untrusted programs on Linux.
@@ -45,6 +49,21 @@ enum Command {
     Shell(ShellArgs),
     /// Run a target under audit, recording its access and reconciling it.
     Audit(AuditArgs),
+    /// List the runs that are live, by name.
+    Ps {
+        /// Print the runs as a JSON array.
+        #[arg(long)]
+        json: bool,
+    },
+    /// End a live run by name, with every process in it.
+    Kill {
+        /// The name `bailey ps` lists the run under.
+        name: String,
+        /// Deliver this signal to the run's target alone instead of ending the
+        /// run. A name such as `TERM` or `SIGTERM`, or a number.
+        #[arg(long, value_name = "SIG", value_parser = parse_signal)]
+        signal: Option<Signal>,
+    },
     /// Resolve and print the effective policy for a target.
     Show(ShowArgs),
     /// Inspect bundled profiles and generate profiles from audit traces.
@@ -385,8 +404,27 @@ fn parse_timeout(value: &str) -> Result<Duration, String> {
     Ok(timeout)
 }
 
+/// Read the name of a run.
+fn parse_name(value: &str) -> Result<String, String> {
+    registry::check_name(value).map(|()| value.to_owned())
+}
+
+/// Read a signal as its name, with or without `SIG`, or as its number.
+fn parse_signal(value: &str) -> Result<Signal, String> {
+    let named = match value.parse::<i32>() {
+        Ok(number) => Signal::try_from(number),
+        Err(_) if value.starts_with("SIG") => value.parse(),
+        Err(_) => format!("SIG{value}").parse(),
+    };
+    named.map_err(|_| "no signal has that name or number".into())
+}
+
 #[derive(Debug, clap::Args)]
 struct RunArgs {
+    /// Name the run, for `bailey ps` and `bailey kill`. Refused when a live
+    /// run holds the name. Defaults to one derived from the target.
+    #[arg(long, value_parser = parse_name)]
+    name: Option<String>,
     /// Explicit config file, taking highest precedence.
     #[arg(short, long)]
     config: Option<PathBuf>,
@@ -461,6 +499,10 @@ struct NetworkArgs {
 
 #[derive(Debug, clap::Args)]
 struct ShellArgs {
+    /// Name the run, for `bailey ps` and `bailey kill`. Refused when a live
+    /// run holds the name. Defaults to one derived from the target.
+    #[arg(long, value_parser = parse_name)]
+    name: Option<String>,
     /// Explicit config file, taking highest precedence.
     #[arg(short, long)]
     config: Option<PathBuf>,
@@ -483,6 +525,10 @@ struct ShellArgs {
 
 #[derive(Debug, clap::Args)]
 struct AuditArgs {
+    /// Name the run, for `bailey ps` and `bailey kill`. Refused when a live
+    /// run holds the name. Defaults to one derived from the target.
+    #[arg(long, value_parser = parse_name, conflicts_with = "unconfined")]
+    name: Option<String>,
     /// Explicit config file, taking highest precedence.
     #[arg(short, long)]
     config: Option<PathBuf>,
@@ -636,6 +682,8 @@ fn dispatch(command: Command) -> anyhow::Result<i32> {
         Command::Run(args) => cmd_run(args),
         Command::Shell(args) => cmd_shell(args),
         Command::Audit(args) => cmd_audit(args),
+        Command::Ps { json } => cmd_ps(json),
+        Command::Kill { name, signal } => cmd_kill(&name, signal),
         Command::Show(args) => cmd_show(args),
         Command::Profile(args) => cmd_profile(args),
         Command::Trust(args) => cmd_trust(args),
@@ -2056,8 +2104,6 @@ fn wrap_builtin_broker(
                 RunningBroker::start(spawn, listener, port).map_err(|error| {
                     anyhow::anyhow!("the built-in egress broker could not start: {error}")
                 })?;
-            // The bundle has to be in place before the release, so the plan
-            // that mounts it never races the write.
             if let Some(pem) = ca_pem {
                 let bundle = bundle.ok_or_else(|| {
                     anyhow::anyhow!(
@@ -2438,8 +2484,6 @@ impl RunningBroker {
         let deadline = Instant::now() + SETUP_LIMIT;
         use std::io::Write as _;
         Bounded::new(stdin, &broker.process, deadline)?.write_all(&spawn.config.encode()?)?;
-        // This process outlives the run, so it keeps no copy of the credential
-        // values once the broker has them.
         drop(spawn.config);
 
         let ready = Bounded::new(&mut broker.stdout, &broker.process, deadline)
@@ -2987,6 +3031,7 @@ fn cmd_run(args: RunArgs) -> anyhow::Result<i32> {
     )?;
     report_untrusted(&program, args.config.as_deref());
     warn_if_target_denied(&resolved.policy, &program);
+    let claim = register(args.name.as_deref(), &program, &args.command)?;
 
     // The bundle directory is made before the fork, so the creator inherits
     // its path; the broker's CA is written into it after the broker answers.
@@ -3032,6 +3077,7 @@ fn cmd_run(args: RunArgs) -> anyhow::Result<i32> {
         ca_bundle,
         timeout: args.timeout,
         keep_in_init: Vec::new(),
+        claim,
     };
     let code = backend.run(&resolved.policy, &target)?;
     if let Err(err) = resolved.hooks.run_post_exit(code) {
@@ -3079,6 +3125,8 @@ fn cmd_shell(args: ShellArgs) -> anyhow::Result<i32> {
         .set
         .insert("BAILEY_SANDBOX_DIR".into(), dir.display().to_string());
 
+    let command = [shell.display().to_string()];
+    let claim = register(args.name.as_deref(), &shell, &command)?;
     let ca_bundle = ca_bundle_for(&resolved.policy);
     let ca_bundle_file = ca_bundle.as_ref().map(|dir| dir.join("ca-bundle.pem"));
     let (wrapped, guard_in_place, decision, pins) = prepare_network(
@@ -3115,6 +3163,7 @@ fn cmd_shell(args: ShellArgs) -> anyhow::Result<i32> {
         ca_bundle,
         timeout: None,
         keep_in_init: Vec::new(),
+        claim,
     };
     let code = backend.run(&resolved.policy, &target)?;
     if let Err(err) = resolved.hooks.run_post_exit(code) {
@@ -3247,7 +3296,7 @@ fn report_nesting() {
 
 fn cmd_audit(args: AuditArgs) -> anyhow::Result<i32> {
     refuse_root()?;
-    let (program, program_args) = split_command(args.command)?;
+    let (program, program_args) = split_command(args.command.clone())?;
     let profile = select_profile(args.profile.as_deref(), &program)?;
     let resolved = resolve(
         &profile,
@@ -3267,6 +3316,12 @@ fn cmd_audit(args: AuditArgs) -> anyhow::Result<i32> {
     // refuses the run rather than auditing against a rule that cannot match.
     let pins = pin_destinations(&resolved.policy)?;
 
+    let claim = if args.unconfined {
+        unregistered("an unconfined audit has no sandbox to end");
+        None
+    } else {
+        register(args.name.as_deref(), &target.program, &args.command)?
+    };
     resolved.hooks.run_pre_launch()?;
     if args.isolate {
         anyhow::bail!(
@@ -3322,6 +3377,7 @@ fn cmd_audit(args: AuditArgs) -> anyhow::Result<i32> {
         isolate: false,
         observer: args.observer,
         timeout: args.timeout,
+        claim,
     };
     let (exit, trace) = backend.run_and_record(&resolved.policy, &target)?;
     if let Err(err) = resolved.hooks.run_post_exit(exit.code) {
@@ -3373,6 +3429,153 @@ fn cmd_audit(args: AuditArgs) -> anyhow::Result<i32> {
         );
     }
     Ok(exit.code)
+}
+
+/// Register a run of `program` under `name`, or under a name derived from the
+/// program.
+///
+/// A run that was not given a name goes on without one, with a note, where it
+/// cannot be registered.
+fn register(
+    name: Option<&str>,
+    program: &Path,
+    command: &[String],
+) -> anyhow::Result<Option<Arc<Claim>>> {
+    let reason = if world::inside_sandbox() {
+        "it runs inside a sandbox".to_owned()
+    } else {
+        let claimed = registry::directory().and_then(|dir| match name {
+            Some(name) => Claim::named(&dir, name, command),
+            None => Claim::derived(&dir, program, command),
+        });
+        match (claimed, name) {
+            (Ok(Some(claim)), _) => return Ok(Some(Arc::new(claim))),
+            (Ok(None), Some(name)) if registry::find(name).is_some() => anyhow::bail!(
+                "a live run is already named `{name}`; `bailey ps` lists it, and \
+                 `bailey kill {name}` ends it"
+            ),
+            (Ok(None), Some(name)) => anyhow::bail!(
+                "the name `{name}` is still held by a run whose bailey process was \
+                 killed, until its target exits"
+            ),
+            (Ok(None), None) => "every name derived from its target is taken".to_owned(),
+            (Err(error), _) => format!("no private registry directory could be used: {error}"),
+        }
+    };
+    if let Some(name) = name {
+        anyhow::bail!("the run cannot be named `{name}`: {reason}");
+    }
+    unregistered(&reason);
+    Ok(None)
+}
+
+fn unregistered(reason: &str) {
+    eprintln!(
+        "bailey: note: this run is not registered, so `bailey ps` does not list it: {reason}"
+    );
+}
+
+/// A live run as `bailey ps` reports it.
+#[derive(serde::Serialize)]
+struct Listed<'a> {
+    name: &'a str,
+    pid: u32,
+    target_pid: Option<u32>,
+    started: u64,
+    deadline: Option<u64>,
+    isolated: Option<bool>,
+    command: &'a [String],
+    cwd: &'a str,
+}
+
+impl<'a> From<&'a Live> for Listed<'a> {
+    fn from(live: &'a Live) -> Self {
+        let record = &live.record;
+        let running = record.running.as_ref();
+        Self {
+            name: &live.name,
+            pid: record.owner.pid,
+            target_pid: running.map(|running| running.target.pid),
+            started: record.started,
+            deadline: running.and_then(|running| running.deadline),
+            isolated: running.map(|running| running.init.is_some()),
+            command: &record.command,
+            cwd: &record.cwd,
+        }
+    }
+}
+
+fn cmd_ps(json: bool) -> anyhow::Result<i32> {
+    let runs = registry::list()?;
+    let runs: Vec<Listed> = runs.iter().map(Listed::from).collect();
+    if json {
+        println!("{}", serde_json::to_string(&runs)?);
+        return Ok(0);
+    }
+    let now = registry::unix_time(SystemTime::now());
+    println!(
+        "{:<20} {:>8} {:>8} {:>8} {:>8} {:<8} COMMAND",
+        "NAME", "PID", "TARGET", "UPTIME", "LEFT", "ISOLATED"
+    );
+    for run in &runs {
+        let target = run
+            .target_pid
+            .map_or("starting".into(), |pid| pid.to_string());
+        let left = run
+            .deadline
+            .map_or("-".into(), |at| rough_duration(at.saturating_sub(now)));
+        let isolated = match run.isolated {
+            Some(true) => "yes",
+            Some(false) => "no",
+            None => "-",
+        };
+        println!(
+            "{:<20} {:>8} {target:>8} {:>8} {left:>8} {isolated:<8} {}",
+            run.name,
+            run.pid,
+            rough_duration(now.saturating_sub(run.started)),
+            printable(run.command)
+        );
+    }
+    Ok(0)
+}
+
+/// A number of seconds in its two largest units.
+fn rough_duration(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs}s"),
+        60..3600 => format!("{}m{:02}s", secs / 60, secs % 60),
+        3600..86400 => format!("{}h{:02}m", secs / 3600, secs % 3600 / 60),
+        _ => format!("{}d{:02}h", secs / 86400, secs % 86400 / 3600),
+    }
+}
+
+/// A command on one line, with every argument a terminal could act on escaped.
+fn printable(command: &[String]) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./=:,@%+".contains(c);
+    let shown: Vec<String> = command
+        .iter()
+        .map(|argument| match argument {
+            argument if !argument.is_empty() && argument.chars().all(plain) => argument.clone(),
+            argument => format!("{argument:?}"),
+        })
+        .collect();
+    shown.join(" ")
+}
+
+fn cmd_kill(name: &str, signal: Option<Signal>) -> anyhow::Result<i32> {
+    let run =
+        registry::find(name).ok_or_else(|| anyhow::anyhow!("no live run is named {name:?}"))?;
+    let refused = |refusal| anyhow::anyhow!("{name:?} was not signalled: {refusal}");
+    if let Some(signal) = signal {
+        run.signal(signal as i32).map_err(refused)?;
+    } else if let Reach::Target(reason) = run.kill().map_err(refused)? {
+        eprintln!(
+            "bailey: warning: only the target process of `{name}` was killed, so \
+             processes it started may survive: {reason}"
+        );
+    }
+    Ok(0)
 }
 
 fn cmd_show(args: ShowArgs) -> anyhow::Result<i32> {
