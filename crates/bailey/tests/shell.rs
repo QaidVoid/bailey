@@ -729,7 +729,7 @@ fn brokered_shell_children_reach_only_the_selected_egress_proxy() {
         return;
     }
     let pasta = bailey::cli::resolve_helper("pasta").unwrap();
-    if !bailey::cli::pasta_supports(&pasta, "--map-host-loopback") {
+    if !bailey::cli::pasta_supports(&pasta, "--map-host-loopback").unwrap() {
         common::skip("this pasta cannot map the host loopback for a broker");
         return;
     }

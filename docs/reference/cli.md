@@ -49,6 +49,7 @@ exit status.
 | `--isolate` | Accepted and redundant: isolation is the default |
 | `--quiet` | Do not print what the run enforced |
 | `--json` | Print what the run enforced as JSON |
+| `--timeout <DURATION>` | End the run once this long has passed since the target was executed, and exit with 124. Seconds, or a number followed by `s`, `m` or `h`. See [timeouts](../guide/enforcement.md#timeouts) |
 
 `ARGS` are passed to the target untouched. Bailey stops interpreting options at
 the target, so `bailey run ./tool -c ./tool.conf` gives `-c ./tool.conf` to
@@ -171,6 +172,7 @@ accesses the current policy does not grant, split into high-risk and routine.
 | `--save-trace <FILE>` | Write the recorded trace as JSON |
 | `--unconfined` | Run with no confinement at all, reported when used |
 | `--observer <AUTO\|EBPF\|SECCOMP>` | Who records. `auto` (the default) starts the privileged helper and falls back to the unprivileged seccomp observer, loudly, when it cannot run. `ebpf` fails without the helper. `seccomp` never uses the helper; it needs Linux 5.5+ and records less: no kernel-internal opens, and every observed open, exec and connect waits for bailey |
+| `--timeout <DURATION>` | End the target once this long has passed since the target was executed, and exit with 124. Seconds, or a number followed by `s`, `m` or `h`. Not available with `--unconfined`. See [timeouts](../guide/enforcement.md#timeouts) |
 
 The resolved policy applies during an audit; the accesses it denies are recorded
 rather than permitted. `--unconfined` lifts that, and needs `--observer ebpf`:
@@ -345,6 +347,13 @@ Set for hook commands:
 
 ## Exit status
 
-`bailey run` and `bailey audit` exit with the target's status. Bailey's own
-failures exit non-zero with a message on stderr prefixed `bailey:`. A target
-killed by a signal reports `-1`, which surfaces as 255.
+`bailey run`, `bailey shell` and `bailey audit` exit with the target's status.
+A target killed by a signal reports `128 + signal`, as a shell does, so SIGKILL
+reads as 137.
+
+A run ended by `--timeout` exits with 124, as `timeout(1)` does. A target can
+exit with 124 on its own, so the summary says which of the two it was, and the
+JSON summary carries `timed_out`.
+
+Bailey's own failures exit non-zero with a message on stderr prefixed
+`bailey:`.

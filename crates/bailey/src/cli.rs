@@ -6,18 +6,18 @@
 
 use std::io;
 use std::net::ToSocketAddrs;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 
+use crate::backend::pidfd::{Bounded, PidFd, SETUP_LIMIT, wait_readable};
 use crate::backend::world::{self, World};
 use crate::backend::{
     Backend, Target, audit::AuditBackend, audit::ObserverChoice, enforce::EnforceBackend,
-    enforce::Summary, forward, isolation, network,
+    enforce::Exit, enforce::Summary, enforce::describe_duration, forward, isolation, network,
 };
 use crate::backend::{cgroup, probe};
 use crate::config::{self, Resolved};
@@ -361,6 +361,30 @@ fn parse_http_rule(value: &str) -> anyhow::Result<FlagRule> {
     })
 }
 
+/// Read a timeout as a whole number of seconds, minutes or hours.
+fn parse_timeout(value: &str) -> Result<Duration, String> {
+    let (number, unit) = match value.char_indices().next_back() {
+        Some((at, 's')) => (&value[..at], 1),
+        Some((at, 'm')) => (&value[..at], 60),
+        Some((at, 'h')) => (&value[..at], 3600),
+        _ => (value, 1),
+    };
+    if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("give a whole number of seconds, or one followed by s, m or h".into());
+    }
+    let timeout = number
+        .parse::<u64>()
+        .ok()
+        .and_then(|number| number.checked_mul(unit))
+        .map(Duration::from_secs)
+        .filter(|timeout| Instant::now().checked_add(*timeout).is_some())
+        .ok_or("the timeout is too long")?;
+    if timeout.is_zero() {
+        return Err("a timeout of zero would end the run as it starts".into());
+    }
+    Ok(timeout)
+}
+
 #[derive(Debug, clap::Args)]
 struct RunArgs {
     /// Explicit config file, taking highest precedence.
@@ -389,6 +413,11 @@ struct RunArgs {
     /// Print what the run enforced as JSON.
     #[arg(long)]
     json: bool,
+    /// End the run once this long has passed since the target was executed,
+    /// and exit with 124. A number of seconds, or a number followed by `s`,
+    /// `m` or `h`.
+    #[arg(long, value_name = "DURATION", value_parser = parse_timeout)]
+    timeout: Option<Duration>,
     #[command(flatten)]
     network: NetworkArgs,
     /// The target executable, followed by its own arguments.
@@ -476,6 +505,11 @@ struct AuditArgs {
     /// the fallback alone, which needs Linux 5.5 or newer and records less.
     #[arg(long, value_enum, default_value_t = ObserverChoice::default())]
     observer: ObserverChoice,
+    /// End the run once this long has passed since the target was executed,
+    /// and exit with 124. A number of seconds, or a number followed by `s`,
+    /// `m` or `h`.
+    #[arg(long, value_name = "DURATION", value_parser = parse_timeout, conflicts_with = "unconfined")]
+    timeout: Option<Duration>,
     /// The target executable, followed by its own arguments.
     #[arg(required = true, num_args = 1.., trailing_var_arg = true, allow_hyphen_values = true)]
     command: Vec<String>,
@@ -1557,8 +1591,10 @@ fn network_decision(
 
 /// Feeds a ruleset to `nft -f -`, returning an error with nft's own message.
 fn run_nft(ruleset: &str) -> anyhow::Result<()> {
-    use std::io::Write;
+    use std::io::{Read, Write};
+
     let nft = resolve_helper("nft")?;
+    let deadline = Instant::now() + SETUP_LIMIT;
     let mut child = std::process::Command::new(&nft)
         .arg("-f")
         .arg("-")
@@ -1567,15 +1603,21 @@ fn run_nft(ruleset: &str) -> anyhow::Result<()> {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|err| anyhow::anyhow!("nft could not run: {err}"))?;
-    child
-        .stdin
-        .take()
-        .ok_or_else(|| anyhow::anyhow!("could not write the ruleset to nft"))?
-        .write_all(ruleset.as_bytes())?;
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
-        anyhow::bail!("nft: {}", String::from_utf8_lossy(&output.stderr).trim());
+    let process = PidFd::open(child.id())?;
+    let stdin = child.stdin.take().expect("nft's stdin is piped");
+    let stderr = child.stderr.take().expect("nft's stderr is piped");
+
+    let mut said = String::new();
+    let talked = Bounded::new(stdin, &process, deadline)
+        .and_then(|mut stdin| stdin.write_all(ruleset.as_bytes()))
+        .and_then(|()| Bounded::new(stderr, &process, deadline)?.read_to_string(&mut said));
+    let status = process
+        .reap_by(&mut child, deadline)
+        .map_err(|err| anyhow::anyhow!("nft: {err}"))?;
+    if !status.success() {
+        anyhow::bail!("nft: {}", said.trim());
     }
+    talked.map_err(|err| anyhow::anyhow!("nft: {err}"))?;
     Ok(())
 }
 
@@ -1676,15 +1718,97 @@ fn pasta_arguments(
 /// it as unrecognized, so its absence from `--help` is a refusal waiting to
 /// happen: a broker needs `--map-host-loopback`, a published port
 /// `--host-lo-to-ns-lo`.
-pub fn pasta_supports(pasta: &std::path::Path, option: &str) -> bool {
-    std::process::Command::new(pasta)
+///
+/// Fails when pasta does not answer within the limit on setup helpers.
+pub fn pasta_supports(pasta: &std::path::Path, option: &str) -> io::Result<bool> {
+    use std::io::Read;
+
+    let deadline = Instant::now() + SETUP_LIMIT;
+    let (output, writer) = io::pipe()?;
+    let mut child = std::process::Command::new(pasta)
         .arg("--help")
-        .output()
-        .map(|out| {
-            String::from_utf8_lossy(&out.stdout).contains(option)
-                || String::from_utf8_lossy(&out.stderr).contains(option)
-        })
-        .unwrap_or(false)
+        .stdin(std::process::Stdio::null())
+        .stdout(writer.try_clone()?)
+        .stderr(writer)
+        .spawn()?;
+    let process = PidFd::open(child.id())?;
+    let mut help = Vec::new();
+    let read = Bounded::new(output, &process, deadline)
+        .and_then(|mut output| output.read_to_end(&mut help));
+    process.reap_by(&mut child, deadline)?;
+    read?;
+    Ok(String::from_utf8_lossy(&help).contains(option))
+}
+
+/// Run pasta against the namespace of the process `creator` names, waiting
+/// for it to finish configuring within the limit on setup helpers.
+fn configure_with_pasta(
+    pasta: &Path,
+    args: &[String],
+    creator: u32,
+) -> io::Result<std::process::ExitStatus> {
+    let deadline = Instant::now() + SETUP_LIMIT;
+    let mut child = std::process::Command::new(pasta)
+        .args(args)
+        .arg(creator.to_string())
+        .spawn()?;
+    PidFd::open(child.id())?.reap_by(&mut child, deadline)
+}
+
+/// The forked process that creates a run's private namespace, until the run
+/// in it may start.
+///
+/// Dropped before [`Self::release`], it is killed and reaped, so a step that
+/// fails while the namespace is being set up leaves no process behind.
+struct Creator {
+    pid: libc::pid_t,
+    process: PidFd,
+    release: Option<Writer>,
+}
+
+impl Creator {
+    /// Take hold of the forked creator and wait for its namespace to exist.
+    fn wait_ready(pid: libc::pid_t, ready: Reader, release: Writer) -> anyhow::Result<Self> {
+        let process = PidFd::open(pid as u32).inspect_err(|_| {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            reap(pid);
+        })?;
+        let creator = Self {
+            pid,
+            process,
+            release: Some(release),
+        };
+        wait_readable(
+            ready.0.as_fd(),
+            &creator.process,
+            Instant::now() + SETUP_LIMIT,
+        )
+        .and_then(|()| ready.wait())
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "the private namespace could not be created ({error}); the run is refused"
+            )
+        })?;
+        Ok(creator)
+    }
+
+    /// Let the run start in the namespace, and wait for it to end.
+    fn release(mut self) -> io::Result<i32> {
+        if let Some(release) = &self.release {
+            release.send()?;
+        }
+        self.release = None;
+        Ok(reap(self.pid))
+    }
+}
+
+impl Drop for Creator {
+    fn drop(&mut self) {
+        if self.release.is_some() {
+            let _ = self.process.signal(libc::SIGKILL);
+            reap(self.pid);
+        }
+    }
 }
 
 fn wrap_in_private_namespace(
@@ -1726,7 +1850,16 @@ fn wrap_in_private_namespace(
             "a published port",
         ),
     ] {
-        if needed && !pasta_supports(&pasta, option) {
+        if !needed {
+            continue;
+        }
+        let supported = pasta_supports(&pasta, option).map_err(|error| {
+            anyhow::anyhow!(
+                "`{} --help` could not be read: {error}; the run is refused",
+                pasta.display()
+            )
+        })?;
+        if !supported {
             anyhow::bail!(
                 "{feature} needs pasta's {option}, which the pasta at {} does not \
                  have; install a newer pasta. The run is refused",
@@ -1786,34 +1919,22 @@ fn wrap_in_private_namespace(
         child => {
             let ready = ready.into_reader();
             let release = release.into_writer();
-            if ready.wait().is_err() {
-                reap(child);
-                anyhow::bail!("the private namespace could not be created; the run is refused");
+            let creator = Creator::wait_ready(child, ready, release)?;
+            let status =
+                configure_with_pasta(&pasta, &pasta_args, child as u32).map_err(|error| {
+                    anyhow::anyhow!(
+                        "pasta could not be run to configure the private namespace: {error}; \
+                         the run is refused"
+                    )
+                })?;
+            if !status.success() {
+                anyhow::bail!(
+                    "pasta could not configure the private namespace (exit {}); \
+                     the run is refused",
+                    status.code().unwrap_or(-1)
+                );
             }
-            let status = std::process::Command::new(&pasta)
-                .args(&pasta_args)
-                .arg(child.to_string())
-                .status();
-            let configured = matches!(&status, Ok(status) if status.success());
-            if !configured {
-                // Dropping the release end tells the child to stop, so it never
-                // runs with a namespace pasta did not finish configuring.
-                drop(release);
-                reap(child);
-                match status {
-                    Ok(status) => anyhow::bail!(
-                        "pasta could not configure the private namespace (exit {}); \
-                         the run is refused",
-                        status.code().unwrap_or(-1)
-                    ),
-                    Err(error) => anyhow::bail!(
-                        "pasta could not be run to configure the private namespace: {error}"
-                    ),
-                }
-            }
-            release.send()?;
-            drop(release);
-            Ok((Wrapped::Parent(reap(child)), None))
+            Ok((Wrapped::Parent(creator.release()?), None))
         }
     }
 }
@@ -1916,97 +2037,55 @@ fn wrap_builtin_broker(
             let ready = ready.into_reader();
             let release = release.into_writer();
             drop(child_side);
-            if ready.wait().is_err() {
-                reap(child);
-                anyhow::bail!("the private namespace could not be created; the run is refused");
-            }
-            let (listener, port) = match recv_fd_and_port(&parent_side) {
-                Ok(received) => received,
-                Err(error) => {
-                    drop(release);
-                    reap(child);
-                    anyhow::bail!(
-                        "the broker listener could not be received from the \
-                         namespace: {error}"
-                    );
-                }
-            };
-            drop(parent_side);
-            // The watcher names the log beside the run's counts, so the
-            // path is kept before the rest of the spawn moves into the
-            // broker's start-up.
-            let log_path = spawn.log_path.clone();
-            let (broker, ca_pem, broker_stdout) = match spawn_builtin_broker(spawn, listener, port)
-            {
-                Ok(answer) => answer,
-                Err(error) => {
-                    // Dropping the release end tells the child to stop, as it
-                    // does today when pasta fails.
-                    drop(release);
-                    reap(child);
-                    anyhow::bail!("the built-in egress broker could not start: {error}");
-                }
-            };
-            // The bundle reaches the creator through the path they agreed on
-            // before the fork; the file itself is here before the release, so
-            // the plan that mounts it never races the write.
-            if let Some(pem) = ca_pem {
-                let Some(bundle) = bundle else {
-                    drop(release);
-                    reap(child);
-                    anyhow::bail!(
-                        "the broker generated an interception CA, but this run \n                         has no bundle directory to hold it"
-                    );
-                };
-                if let Err(error) = write_ca_bundle(bundle, &pem) {
-                    drop(release);
-                    reap(child);
-                    anyhow::bail!("the CA bundle could not be written: {error}");
-                }
-            }
-            release.send()?;
-            drop(release);
-            let broker_pid = broker.id();
-            let asked_to_stop = Arc::new(AtomicBool::new(false));
-            let flag = Arc::clone(&asked_to_stop);
-            let watcher = std::thread::spawn(move || {
-                let mut broker = broker;
-                let status = broker.wait().ok();
-                // The broker wrote its counts before it stopped; read what
-                // is left of its stdout.
-                let mut stdout = broker_stdout;
-                let mut counts_text = String::new();
-                let _ = std::io::Read::read_to_string(&mut stdout, &mut counts_text);
-                (
-                    flag.load(Ordering::SeqCst),
-                    status,
-                    broker_counts(&counts_text),
+            let creator = Creator::wait_ready(child, ready, release)?;
+            let (listener, port) = wait_readable(
+                parent_side.as_fd(),
+                &creator.process,
+                Instant::now() + SETUP_LIMIT,
+            )
+            .and_then(|()| recv_fd_and_port(&parent_side))
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "the broker listener could not be received from the \
+                     namespace: {error}"
                 )
-            });
-            // The child of this fork is the run: reaping it is when the
-            // target is done and the broker's work with it.
-            let code = reap(child);
-            asked_to_stop.store(true, Ordering::SeqCst);
-            unsafe { libc::kill(broker_pid as libc::pid_t, libc::SIGTERM) };
-            let (was_asked, status, counts) = watcher.join().unwrap_or((true, None, None));
-            // The bundle outlived its use: the mounts died with the
-            // namespace, so the file is only a leftover now.
+            })?;
+            drop(parent_side);
+            let log_path = spawn.log_path.clone();
+            let (broker, ca_pem) =
+                RunningBroker::start(spawn, listener, port).map_err(|error| {
+                    anyhow::anyhow!("the built-in egress broker could not start: {error}")
+                })?;
+            // The bundle has to be in place before the release, so the plan
+            // that mounts it never races the write.
+            if let Some(pem) = ca_pem {
+                let bundle = bundle.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "the broker generated an interception CA, but this run \
+                         has no bundle directory to hold it"
+                    )
+                })?;
+                write_ca_bundle(bundle, &pem).map_err(|error| {
+                    anyhow::anyhow!("the CA bundle could not be written: {error}")
+                })?;
+            }
+            let code = creator.release()?;
+            let ended = broker.stop();
             if let Some(bundle) = bundle
                 && let Some(dir) = bundle.parent()
             {
                 let _ = std::fs::remove_dir_all(dir);
             }
-            if let (false, Some(status)) = (was_asked, status)
+            if let Some(status) = &ended.early
                 && announce
             {
                 eprintln!(
                     "bailey: the egress broker exited early ({}); egress was \
                      unavailable from then on",
-                    describe_exit(&status)
+                    describe_exit(status)
                 );
             }
-            // The broker's own numbers, after everything else the run said.
-            if announce && let Some((allowed, refused)) = counts {
+            if announce && let Some((allowed, refused)) = ended.counts {
                 let suffix = match &log_path {
                     Some(path) => format!(" (log: {})", path.display()),
                     None => String::new(),
@@ -2015,6 +2094,58 @@ fn wrap_builtin_broker(
             }
             Ok((Wrapped::Parent(code), None))
         }
+    }
+}
+
+/// How long the broker may take to stop once asked.
+const BROKER_STOP_LIMIT: Duration = Duration::from_secs(5);
+
+/// The built-in broker of one run, held until it is stopped.
+///
+/// Dropping it kills and reaps the broker, so a setup step that fails after
+/// the broker started leaves none running.
+struct RunningBroker {
+    child: std::process::Child,
+    process: PidFd,
+    stdout: std::process::ChildStdout,
+}
+
+/// What a stopped broker left behind.
+struct BrokerEnd {
+    /// How the broker exited, when it did so before it was asked to stop.
+    early: Option<std::process::ExitStatus>,
+    /// The allowed and refused decisions it counted.
+    counts: Option<(u64, u64)>,
+}
+
+impl RunningBroker {
+    /// Ask the broker to stop, kill it if it does not, and read its counts.
+    fn stop(mut self) -> BrokerEnd {
+        use std::io::Read;
+
+        let early = self.process.has_exited().unwrap_or(false);
+        let deadline = Instant::now() + BROKER_STOP_LIMIT;
+        if !early {
+            let _ = self.process.signal(libc::SIGTERM);
+            if !self.process.wait_exit(Some(deadline)).unwrap_or(false) {
+                let _ = self.process.signal(libc::SIGKILL);
+            }
+        }
+        let status = self.child.wait().ok();
+        let mut text = String::new();
+        let _ = Bounded::new(&mut self.stdout, &self.process, deadline)
+            .and_then(|mut stdout| stdout.read_to_string(&mut text));
+        BrokerEnd {
+            early: status.filter(|_| early),
+            counts: broker_counts(&text),
+        }
+    }
+}
+
+impl Drop for RunningBroker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -2102,7 +2233,7 @@ struct Writer(OwnedFd);
 impl Relay {
     fn new() -> io::Result<Self> {
         let mut fds = [0 as libc::c_int; 2];
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(Self {
@@ -2225,107 +2356,109 @@ fn recv_fd_and_port(
     }
 }
 
-/// Spawn the broker binary on the namespace's listener.
-///
-/// The listener becomes its descriptor 3, the log its descriptor 4, its
-/// configuration arrives as one JSON document on stdin, and its only
-/// argument is this process's pid, which it pins its parent check to.
-/// Secrets travel in the stdin document alone.
-fn spawn_builtin_broker(
-    spawn: BuiltinSpawn,
-    listener: std::os::unix::io::OwnedFd,
-    port: u16,
-) -> anyhow::Result<(
-    std::process::Child,
-    Option<String>,
-    std::process::ChildStdout,
-)> {
-    use std::os::unix::io::AsRawFd;
-    use std::os::unix::process::CommandExt as _;
-    use std::process::Stdio;
+impl RunningBroker {
+    /// Spawn the broker binary on the namespace's listener, returning it with
+    /// the interception CA it generated, if any.
+    ///
+    /// The listener becomes its descriptor 3, the log its descriptor 4, its
+    /// configuration arrives as one JSON document on stdin, and its only
+    /// argument is this process's pid, which it pins its parent check to.
+    /// Secrets travel in the stdin document alone.
+    fn start(
+        spawn: BuiltinSpawn,
+        listener: std::os::unix::io::OwnedFd,
+        port: u16,
+    ) -> anyhow::Result<(Self, Option<String>)> {
+        use std::os::unix::io::AsRawFd;
+        use std::os::unix::process::CommandExt as _;
+        use std::process::Stdio;
 
-    let helper = resolve_broker_helper().map_err(|error| {
-        anyhow::anyhow!("the built-in broker helper was not found in a trusted location: {error}")
-    })?;
-    let log = spawn
-        .log_path
-        .as_ref()
-        .map(|path| open_broker_log(path))
-        .transpose()?;
+        let helper = resolve_broker_helper().map_err(|error| {
+            anyhow::anyhow!(
+                "the built-in broker helper was not found in a trusted location: {error}"
+            )
+        })?;
+        let log = spawn
+            .log_path
+            .as_ref()
+            .map(|path| open_broker_log(path))
+            .transpose()?;
 
-    let mut command = std::process::Command::new(&helper);
-    command
-        .arg(std::process::id().to_string())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
-    let listener_fd = listener.as_raw_fd();
-    let log_fd = log.as_ref().map(|file| file.as_raw_fd());
-    // Safety: runs in the forked child before exec, where only
-    // async-signal-safe calls are made. Each descriptor is first copied
-    // above the fixed targets, so the dup2 calls cannot read a descriptor
-    // the other has overwritten, nor hit the identity call that clears no
-    // close-on-exec flag.
-    unsafe {
-        command.pre_exec(move || {
-            let listener_copy = libc::fcntl(listener_fd, libc::F_DUPFD_CLOEXEC, 5);
-            if listener_copy < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let log_copy = log_fd.map(|fd| libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 5));
-            if log_copy == Some(-1) {
-                return Err(io::Error::last_os_error());
-            }
-            if libc::dup2(listener_copy, 3) < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if let Some(copy) = log_copy
-                && libc::dup2(copy, 4) < 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let mut broker = command
-        .spawn()
-        .map_err(|error| anyhow::anyhow!("{} could not be run: {error}", helper.display()))?;
-    // The child holds its own copies on descriptors 3 and 4 now.
-    drop(listener);
-    drop(log);
-
-    let mut stdin = broker.stdin.take().expect("the broker's stdin is piped");
-    use std::io::Write as _;
-    stdin.write_all(&spawn.config.encode()?)?;
-    drop(stdin);
-    // The values have crossed to the broker, which holds them in memory
-    // only. This process keeps none: it outlives the run, and a secret a
-    // run is done with is not a secret the run should still hold.
-    drop(spawn.config);
-
-    let mut stdout = broker.stdout.take().expect("the broker's stdout is piped");
-    let ready = match crate::broker::BrokerReady::decode(&mut stdout) {
-        Ok(ready) => ready,
-        Err(error) => {
-            let _ = broker.kill();
-            let _ = broker.wait();
-            return Err(anyhow::anyhow!(
-                "the broker on 127.0.0.1:{port} did not answer a ready line: {error}"
-            ));
+        let mut command = std::process::Command::new(&helper);
+        command
+            .arg(std::process::id().to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        let listener_fd = listener.as_raw_fd();
+        let log_fd = log.as_ref().map(|file| file.as_raw_fd());
+        // Safety: runs in the forked child before exec, where only
+        // async-signal-safe calls are made. Each descriptor is first copied
+        // above the fixed targets, so the dup2 calls cannot read a descriptor
+        // the other has overwritten, nor hit the identity call that clears no
+        // close-on-exec flag.
+        unsafe {
+            command.pre_exec(move || {
+                let listener_copy = libc::fcntl(listener_fd, libc::F_DUPFD_CLOEXEC, 5);
+                if listener_copy < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let log_copy = log_fd.map(|fd| libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 5));
+                if log_copy == Some(-1) {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::dup2(listener_copy, 3) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if let Some(copy) = log_copy
+                    && libc::dup2(copy, 4) < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
         }
-    };
-    if ready.version != crate::broker::BROKER_PROTOCOL_VERSION {
-        let _ = broker.kill();
-        let _ = broker.wait();
-        anyhow::bail!(
-            "the broker speaks protocol version {}, this bailey speaks {}",
-            ready.version,
-            crate::broker::BROKER_PROTOCOL_VERSION
-        );
+        let mut child = command
+            .spawn()
+            .map_err(|error| anyhow::anyhow!("{} could not be run: {error}", helper.display()))?;
+        drop(listener);
+        drop(log);
+
+        let process = PidFd::open(child.id()).inspect_err(|_| {
+            let _ = child.kill();
+            let _ = child.wait();
+        })?;
+        let stdin = child.stdin.take().expect("the broker's stdin is piped");
+        let stdout = child.stdout.take().expect("the broker's stdout is piped");
+        let mut broker = Self {
+            child,
+            process,
+            stdout,
+        };
+        let deadline = Instant::now() + SETUP_LIMIT;
+        use std::io::Write as _;
+        Bounded::new(stdin, &broker.process, deadline)?.write_all(&spawn.config.encode()?)?;
+        // This process outlives the run, so it keeps no copy of the credential
+        // values once the broker has them.
+        drop(spawn.config);
+
+        let ready = Bounded::new(&mut broker.stdout, &broker.process, deadline)
+            .map_err(crate::broker::WireError::from)
+            .and_then(|mut stdout| crate::broker::BrokerReady::decode(&mut stdout))
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "the broker on 127.0.0.1:{port} did not answer a ready line: {error}"
+                )
+            })?;
+        if ready.version != crate::broker::BROKER_PROTOCOL_VERSION {
+            anyhow::bail!(
+                "the broker speaks protocol version {}, this bailey speaks {}",
+                ready.version,
+                crate::broker::BROKER_PROTOCOL_VERSION
+            );
+        }
+        Ok((broker, ready.ca_pem))
     }
-    // The rest of stdout belongs to the broker: whatever it writes after
-    // the ready line is its counts line, read after the wait.
-    Ok((broker, ready.ca_pem, stdout))
 }
 
 /// Open the broker's audit log.
@@ -2897,6 +3030,8 @@ fn cmd_run(args: RunArgs) -> anyhow::Result<i32> {
         audit_listener: None,
         pins,
         ca_bundle,
+        timeout: args.timeout,
+        keep_in_init: Vec::new(),
     };
     let code = backend.run(&resolved.policy, &target)?;
     if let Err(err) = resolved.hooks.run_post_exit(code) {
@@ -2978,6 +3113,8 @@ fn cmd_shell(args: ShellArgs) -> anyhow::Result<i32> {
         audit_listener: None,
         pins,
         ca_bundle,
+        timeout: None,
+        keep_in_init: Vec::new(),
     };
     let code = backend.run(&resolved.policy, &target)?;
     if let Err(err) = resolved.hooks.run_post_exit(code) {
@@ -3184,9 +3321,10 @@ fn cmd_audit(args: AuditArgs) -> anyhow::Result<i32> {
         // Not defaulted on, unlike `run`: see the check above.
         isolate: false,
         observer: args.observer,
+        timeout: args.timeout,
     };
-    let (code, trace) = backend.run_and_record(&resolved.policy, &target)?;
-    if let Err(err) = resolved.hooks.run_post_exit(code) {
+    let (exit, trace) = backend.run_and_record(&resolved.policy, &target)?;
+    if let Err(err) = resolved.hooks.run_post_exit(exit.code) {
         eprintln!("bailey: post-exit hook failed: {err}");
     }
 
@@ -3224,7 +3362,7 @@ fn cmd_audit(args: AuditArgs) -> anyhow::Result<i32> {
 
     let effective = policy_with_own_storage(&resolved.policy, &target.program);
     let findings = reconcile::reconcile(&trace.events, &effective, &pins, &target_dir);
-    print_findings(&findings, code);
+    print_findings(&findings, exit);
     if trace.observer == Observer::Seccomp {
         eprintln!(
             "bailey: note: recorded with the seccomp fallback observer, which is less \
@@ -3234,7 +3372,7 @@ fn cmd_audit(args: AuditArgs) -> anyhow::Result<i32> {
              for bailey"
         );
     }
-    Ok(code)
+    Ok(exit.code)
 }
 
 fn cmd_show(args: ShowArgs) -> anyhow::Result<i32> {
@@ -4101,12 +4239,19 @@ fn print_policy_to(
 /// work the target actually did, so "nothing ungranted" from a run that failed
 /// says nothing about whether the policy is sufficient: the target may have
 /// stopped long before reaching what it needs.
-fn print_findings(findings: &[Finding], exit_code: i32) {
+fn print_findings(findings: &[Finding], exit: Exit) {
     if findings.is_empty() {
-        println!("{}", nothing_observed(exit_code));
+        println!("{}", nothing_observed(exit));
         return;
     }
-    if exit_code != 0 {
+    let exit_code = exit.code;
+    if let Some(timeout) = exit.timed_out {
+        println!(
+            "audit: the run was ended by its timeout of {}, so this trace may stop \
+             short of what it needs",
+            describe_duration(timeout)
+        );
+    } else if exit_code != 0 {
         println!(
             "audit: the target exited {exit_code}, so this trace may stop short of what \
              it needs"
@@ -4156,7 +4301,15 @@ fn print_findings(findings: &[Finding], exit_code: i32) {
 /// From a run that worked, that is the answer everyone wants. From one that
 /// failed it is close to meaningless, and reads like a clean bill of health,
 /// which is the worst way for this to be wrong.
-fn nothing_observed(exit_code: i32) -> String {
+fn nothing_observed(exit: Exit) -> String {
+    if let Some(timeout) = exit.timed_out {
+        return format!(
+            "audit: no ungranted access observed before the run was ended by its timeout \
+             of {}. Nothing here says the policy is sufficient.",
+            describe_duration(timeout)
+        );
+    }
+    let exit_code = exit.code;
     if exit_code == 0 {
         return "audit: no ungranted access observed".into();
     }
@@ -5551,12 +5704,45 @@ fe80000000000000869e56fffe032b71 04 40 20 80    wlan0
         assert!(!ipv6_global_present(""));
     }
 
+    fn exited(code: i32) -> Exit {
+        Exit {
+            code,
+            signal: None,
+            timed_out: None,
+        }
+    }
+
+    #[test]
+    fn a_timeout_is_read_in_seconds_minutes_and_hours() {
+        for (text, seconds) in [("5", 5), ("90s", 90), ("2m", 120), ("1h", 3600)] {
+            assert_eq!(parse_timeout(text), Ok(Duration::from_secs(seconds)));
+        }
+        for text in ["0", "0s", "", "s", "soon", "-1", "+1", "1.5", "5d", "1 m"] {
+            assert!(parse_timeout(text).is_err(), "`{text}` was accepted");
+        }
+        for text in ["18446744073709551615h", "18446744073709551615"] {
+            assert!(parse_timeout(text).is_err(), "`{text}` was accepted");
+        }
+    }
+
+    #[test]
+    fn a_timed_out_audit_does_not_read_as_the_targets_failure() {
+        let ended = Exit {
+            code: 124,
+            signal: None,
+            timed_out: Some(Duration::from_secs(5)),
+        };
+        let said = nothing_observed(ended);
+        assert!(said.contains("timeout of 5s"), "{said}");
+        assert!(!said.contains("exited 124"), "{said}");
+    }
+
     #[test]
     fn a_clean_trace_from_a_failed_run_is_not_a_clean_bill_of_health() {
-        let worked = nothing_observed(0);
+        let worked = nothing_observed(exited(0));
         assert_eq!(worked, "audit: no ungranted access observed");
 
-        let failed = nothing_observed(1);
+        let failed = nothing_observed(exited(1));
         assert!(failed.contains("did not do its work"), "{failed}");
         assert!(
             !failed.contains("127 is what a shell returns"),
@@ -5565,7 +5751,7 @@ fe80000000000000869e56fffe032b71 04 40 20 80    wlan0
 
         // The case that prompted this: a `#!/usr/bin/env node` script whose node
         // is installed under the home, so nothing is ever opened to record.
-        let missing = nothing_observed(127);
+        let missing = nothing_observed(exited(127));
         assert!(missing.contains("did not do its work"), "{missing}");
         assert!(missing.contains(world::SANDBOX_PATH), "{missing}");
     }

@@ -27,7 +27,7 @@ use bailey_common::{
     KIND_CONNECT, KIND_EXECUTE, KIND_READ, KIND_WRITE, NO_CGROUP, PROTOCOL_VERSION,
 };
 
-use crate::backend::enforce::Confined;
+use crate::backend::enforce::{Exit, RunHandle, describe_duration};
 use crate::backend::probe::{HELPER_INSTALL_PATH, HelperCandidate};
 use crate::backend::{BackendError, Target};
 use crate::event::{AccessEvent, AccessKind, Resolution, Resource, Trace, Usage};
@@ -133,16 +133,14 @@ impl Recorder {
     }
 }
 
-/// Run `confined` under observation and return its exit code with the trace.
+/// Run a held target under observation, returning how it ended with the trace.
 ///
 /// The target arrives stopped before exec. It is released only after the helper
-/// confirms it is watching. The trace carries the run's peaks, read through
-/// [`Confined::wait_measured`] before the cgroup is removed, so every observer
-/// that goes through here records the same measurement; a second observer path
-/// must do the same rather than reading less.
-pub fn record(mut recorder: Recorder, confined: Confined) -> Result<(i32, Trace), BackendError> {
-    let pid = confined.pid();
-    let cgroup = confined.cgroup_id().unwrap_or(NO_CGROUP);
+/// confirms it is watching. The trace carries the run's peaks and says when a
+/// timeout cut it short.
+pub fn record(mut recorder: Recorder, mut run: RunHandle) -> Result<(Exit, Trace), BackendError> {
+    let pid = run.pid();
+    let cgroup = run.cgroup_id().unwrap_or(NO_CGROUP);
     if cgroup == NO_CGROUP {
         eprintln!(
             "bailey: warning: no cgroup for this run, so observation follows the \
@@ -153,10 +151,26 @@ pub fn record(mut recorder: Recorder, confined: Confined) -> Result<(i32, Trace)
     wait_for_stop(pid)?;
     recorder.observe(pid, cgroup)?;
     resume(pid)?;
-    let (code, usage) = confined.wait_measured()?;
+    let outcome = run.wait()?;
     let mut trace = recorder.finish();
-    trace.usage = Some(usage);
-    Ok((code, trace))
+    trace.usage = Some(outcome.usage);
+    note_timeout(&mut trace, outcome.exit);
+    Ok((outcome.exit, trace))
+}
+
+/// Record a timeout as a loss of the trace, beside any the observer reported.
+pub(crate) fn note_timeout(trace: &mut Trace, exit: Exit) {
+    let Some(timeout) = exit.timed_out else {
+        return;
+    };
+    let cut = format!(
+        "the run was ended by its timeout of {}, so nothing after that was recorded",
+        describe_duration(timeout)
+    );
+    trace.loss = Some(match trace.loss.take() {
+        Some(loss) => format!("{loss}; {cut}"),
+        None => cut,
+    });
 }
 
 /// Wait for the target to reach its pre-exec stop.
@@ -339,7 +353,7 @@ fn resolve_relative(pid: u32, dirfd: i32, path: &Path) -> Option<PathBuf> {
 
 /// Run `target` under observation via the privileged helper, without
 /// confinement. Kept for callers that explicitly opt out of the audit envelope.
-pub fn run_unconfined(target: &Target) -> Result<(i32, Trace), BackendError> {
+pub fn run_unconfined(target: &Target) -> Result<(Exit, Trace), BackendError> {
     let mut recorder = Recorder::start()?;
 
     let mut command = Command::new(&target.program);
@@ -380,7 +394,7 @@ pub fn run_unconfined(target: &Target) -> Result<(i32, Trace), BackendError> {
             "tasks: unconfined run, no cgroup".to_owned(),
         ],
     });
-    Ok((status.code().unwrap_or(-1), trace))
+    Ok((Exit::of(status), trace))
 }
 
 #[cfg(test)]

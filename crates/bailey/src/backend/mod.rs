@@ -16,6 +16,7 @@ pub mod forward;
 pub mod fuse;
 pub mod isolation;
 pub mod network;
+pub(crate) mod pidfd;
 pub mod probe;
 pub mod relay;
 pub mod world;

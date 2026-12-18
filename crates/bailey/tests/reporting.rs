@@ -937,3 +937,105 @@ fn a_granted_runtime_dir_with_no_connect_entry_prints_the_note() {
         "a policy that lists a socket beneath the grant must not be nagged: {summary}"
     );
 }
+
+/// Run a target under a timeout, with a config whose hooks write to files in
+/// the returned directory.
+fn run_under_timeout(args: &[&str], target: &[&str]) -> (std::process::Output, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("bailey.toml");
+    let at = |name: &str| dir.path().join(name).display().to_string();
+    fs::write(
+        &config,
+        format!(
+            "[hooks]\npre_launch = [\"touch {}\"]\npost_exit = [\"echo $BAILEY_EXIT_CODE > {}\"]\n",
+            at("launched"),
+            at("code")
+        ),
+    )
+    .unwrap();
+    let output = Command::new(bailey())
+        .current_dir(dir.path())
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path().join("config"))
+        .env("XDG_DATA_HOME", dir.path().join("data"))
+        .args(args)
+        .arg("-c")
+        .arg(&config)
+        .args(target)
+        .output()
+        .unwrap();
+    (output, dir)
+}
+
+#[test]
+fn a_timed_out_run_says_so_and_exits_with_124() {
+    let target = ["/bin/sleep", "60"];
+    let (output, dir) = run_under_timeout(&["run", "--timeout", "1s"], &target);
+    let summary = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(124), "{summary}");
+    assert!(
+        summary.contains("bailey: the run timed out after 1s"),
+        "{summary}"
+    );
+    assert!(!summary.contains("target exited"), "{summary}");
+    let code = fs::read_to_string(dir.path().join("code")).unwrap();
+    assert_eq!(code.trim(), "124");
+
+    let (output, _dir) = run_under_timeout(&["run", "--json", "--timeout", "1"], &target);
+    let line = String::from_utf8_lossy(&output.stdout);
+    let parsed: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(parsed["timed_out"], true);
+    assert_eq!(parsed["exit_code"], 124);
+    assert_eq!(parsed["signal"], serde_json::Value::Null);
+}
+
+#[test]
+fn a_run_that_ends_in_time_reports_no_timeout() {
+    let (output, _dir) = run_under_timeout(
+        &["run", "--json", "--timeout", "1m"],
+        &["/bin/sh", "-c", "exit 124"],
+    );
+    let line = String::from_utf8_lossy(&output.stdout);
+    let parsed: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(parsed["timed_out"], false);
+    assert_eq!(output.status.code(), Some(124));
+}
+
+#[test]
+fn a_timeout_that_reached_the_target_only_is_listed_as_skipped() {
+    if bailey::backend::cgroup::usable_root(&[]).is_some() {
+        common::skip("a delegated cgroup ends the run whole here");
+        return;
+    }
+    let (output, _dir) = run_under_timeout(
+        &["run", "--no-isolate", "--timeout", "1s"],
+        &["/bin/sleep", "60"],
+    );
+    let summary = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(124), "{summary}");
+    assert!(
+        summary.contains("not enforced, timeout: it reached the target process only"),
+        "{summary}"
+    );
+}
+
+#[test]
+fn an_unusable_timeout_is_refused_before_anything_runs() {
+    for args in [
+        &["run", "--timeout", "0"][..],
+        &["run", "--timeout", "soon"],
+        &["audit", "--timeout", "0s"],
+        &["audit", "--unconfined", "--timeout", "5s"],
+    ] {
+        let (output, dir) = run_under_timeout(args, &["/bin/true"]);
+        assert!(!output.status.success(), "{args:?} was accepted");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("--timeout"),
+            "{args:?}"
+        );
+        assert!(!dir.path().join("launched").exists(), "{args:?} ran a hook");
+    }
+    let shell = run(&["shell", "--timeout", "5s"]);
+    assert!(!shell.status.success());
+    assert!(String::from_utf8_lossy(&shell.stderr).contains("unexpected argument '--timeout'"));
+}

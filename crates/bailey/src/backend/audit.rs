@@ -13,9 +13,10 @@
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::backend::audit_notify::Supervisor;
-use crate::backend::enforce::{self, EnforceBackend};
+use crate::backend::enforce::{self, EnforceBackend, Exit};
 use crate::backend::{BackendError, Target, audit_helper};
 use crate::event::{Observer, Trace};
 use crate::policy::{Access, FsRule, Policy};
@@ -58,16 +59,18 @@ pub struct AuditBackend {
     pub isolate: bool,
     /// Which observer records the trace.
     pub observer: ObserverChoice,
+    /// End the target once this long has passed since it was executed.
+    pub timeout: Option<Duration>,
 }
 
 impl AuditBackend {
-    /// Run `target` while recording its access, returning the target's exit
-    /// code and the recorded trace.
+    /// Run `target` while recording its access, returning how it ended and
+    /// the recorded trace.
     pub fn run_and_record(
         &self,
         policy: &Policy,
         target: &Target,
-    ) -> Result<(i32, Trace), BackendError> {
+    ) -> Result<(Exit, Trace), BackendError> {
         if self.unconfined {
             if self.observer == ObserverChoice::Seccomp {
                 return Err(BackendError::Command(
@@ -121,7 +124,7 @@ impl AuditBackend {
         recorder: audit_helper::Recorder,
         envelope: &Policy,
         target: &Target,
-    ) -> Result<(i32, Trace), BackendError> {
+    ) -> Result<(Exit, Trace), BackendError> {
         let backend = EnforceBackend {
             isolate: self.isolate,
             stop_before_exec: true,
@@ -137,12 +140,10 @@ impl AuditBackend {
             audit_listener: None,
             pins: Vec::new(),
             ca_bundle: None,
+            timeout: self.timeout,
+            keep_in_init: Vec::new(),
         };
-        let confined = backend.spawn(envelope, target)?;
-        // `record` is the only funnel for a confined eBPF audit: it waits
-        // through `wait_measured`, so its trace always carries the run's
-        // peaks, measured or explained.
-        audit_helper::record(recorder, confined)
+        audit_helper::record(recorder, backend.spawn(envelope, target)?)
     }
 
     /// The seccomp fallback path: a supervisor thread answers the target's
@@ -150,13 +151,13 @@ impl AuditBackend {
     ///
     /// The target is not held at exec: its exec is itself a notified syscall,
     /// and the supervisor started here answers it. Usage still comes from
-    /// [`enforce::Confined::wait_measured`], so a fallback trace carries the
+    /// [`enforce::RunHandle::wait`], so a fallback trace carries the
     /// run's peaks exactly as an eBPF trace does.
     fn record_seccomp(
         &self,
         envelope: &Policy,
         target: &Target,
-    ) -> Result<(i32, Trace), BackendError> {
+    ) -> Result<(Exit, Trace), BackendError> {
         let (handover_parent, handover_child) = UnixStream::pair().map_err(BackendError::Io)?;
         let supervisor = Supervisor::start(handover_parent);
         let backend = EnforceBackend {
@@ -172,13 +173,15 @@ impl AuditBackend {
             audit_listener: Some(handover_child.as_raw_fd()),
             pins: Vec::new(),
             ca_bundle: None,
+            timeout: self.timeout,
+            keep_in_init: Vec::new(),
         };
-        let confined = match backend.spawn(envelope, target) {
-            Ok(confined) => {
+        let mut run = match backend.spawn(envelope, target) {
+            Ok(run) => {
                 // The child has its own copy of the socket from the fork;
                 // this copy only keeps the handover socket alive.
                 drop(handover_child);
-                confined
+                run
             }
             Err(spawn_error) => {
                 // The child is gone or never armed; the handover socket
@@ -193,13 +196,14 @@ impl AuditBackend {
                 return Err(nested_or(spawn_error));
             }
         };
-        let (code, usage) = confined.wait_measured()?;
+        let ended = run.wait()?;
         let outcome = supervisor.finish();
         let mut trace = Trace::new(outcome.events, outcome.dropped);
-        trace.usage = Some(usage);
+        trace.usage = Some(ended.usage);
         trace.observer = Observer::Seccomp;
         trace.loss = outcome.loss;
-        Ok((code, trace))
+        audit_helper::note_timeout(&mut trace, ended.exit);
+        Ok((ended.exit, trace))
     }
 }
 
@@ -365,12 +369,13 @@ mod tests {
                 unconfined: false,
                 isolate: false,
                 observer: ObserverChoice::Seccomp,
+                timeout: None,
             }
             .run_and_record(&policy, &target());
             match outcome {
-                Ok((0, _trace)) => unsafe { libc::_exit(0) },
+                Ok((Exit { code: 0, .. }, _trace)) => unsafe { libc::_exit(0) },
                 Ok((status, _)) => {
-                    eprintln!("the audited target exited {status}");
+                    eprintln!("the audited target exited {}", status.code);
                     unsafe { libc::_exit(1) }
                 }
                 Err(err) => {
@@ -415,10 +420,11 @@ mod tests {
             unconfined: true,
             isolate: false,
             observer: ObserverChoice::Auto,
+            timeout: None,
         }
         .run_and_record(&policy, &target())
         .expect("an unconfined run of /bin/true");
-        assert_eq!(unconfined, 0);
+        assert_eq!(unconfined.code, 0);
         let usage = trace.usage.expect("the unconfined path records a usage");
         assert_eq!(usage.memory_peak_bytes, None);
         assert!(

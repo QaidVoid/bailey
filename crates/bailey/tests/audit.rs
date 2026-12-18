@@ -1186,3 +1186,43 @@ fn a_leftover_descendant_gets_enosys() {
         "the descendant's notified syscall must fail with ENOSYS: {stderr}"
     );
 }
+
+fn timed_out_audit_reported(observer: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = dir.path().join("trace.json");
+    let ungranted = dir.path().join("ungranted");
+    fs::write(&ungranted, "").unwrap();
+    let output = pinned(dir.path())
+        .current_dir(dir.path())
+        .args(["audit", "--observer", observer, "--timeout", "2s"])
+        .arg("--save-trace")
+        .arg(&saved)
+        .args(["/bin/sh", "-c"])
+        .arg(format!("cat {}; exec sleep 60", ungranted.display()))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(124), "{stderr}");
+    assert!(
+        stdout.contains(ungranted.to_str().unwrap()),
+        "{stdout}{stderr}"
+    );
+    assert!(stdout.contains("ended by its timeout of 2s"), "{stdout}");
+    assert!(!stdout.contains("exited 124"), "{stdout}");
+    assert!(stderr.contains("ended by its timeout of 2s"), "{stderr}");
+    let trace: Value = serde_json::from_str(&fs::read_to_string(&saved).unwrap()).unwrap();
+    assert!(
+        trace["loss"]
+            .as_str()
+            .is_some_and(|loss| loss.contains("timeout of 2s")),
+        "{trace}"
+    );
+}
+
+#[test]
+fn a_timed_out_audit_reports_what_it_recorded() {
+    for observer in observers() {
+        timed_out_audit_reported(observer);
+    }
+}

@@ -567,7 +567,7 @@ impl Drop for EchoServer {
 /// Whether the trusted pasta lacks `option`, skipping the test if so.
 fn pasta_lacks(option: &str) -> bool {
     let pasta = bailey::cli::resolve_helper("pasta").unwrap();
-    if bailey::cli::pasta_supports(&pasta, option) {
+    if bailey::cli::pasta_supports(&pasta, option).unwrap() {
         return false;
     }
     common::skip(&format!("this pasta lacks {option}"));

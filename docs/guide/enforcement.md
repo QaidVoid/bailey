@@ -257,6 +257,29 @@ nothing bound for the runaway case, not as the memory limit it is not.
 `cpu_percent` has no equivalent: `RLIMIT_CPU` bounds total CPU seconds rather
 than a share.
 
+## Timeouts
+
+`--timeout` bounds how long a target may run. The clock starts when the target
+is executed, and when it runs out the whole run is ended with SIGKILL:
+
+- An isolated run ends with its PID namespace, so nothing the target started
+  survives.
+- A run without isolation asks for a cgroup of its own when it is given a
+  timeout, and ends with that. The cgroup costs a few milliseconds at startup,
+  which is why a run without a timeout does not ask for one.
+- A run with neither loses its target process only. Processes the target
+  started may survive, and the summary lists the timeout as not enforced with
+  the reason.
+
+The timeout does not cover what comes before the target: `pre_launch` hooks,
+FUSE mount commands and building the reconstructed root. Hooks and mount
+commands are yours, so bailey does not bound them.
+
+Helpers that bailey starts itself while it sets up the network are bounded
+with or without `--timeout`. The private namespace, `pasta`, `nft` and the
+built-in broker each have ten seconds to answer. A helper that does not is
+killed and the run is refused.
+
 ## Order of application
 
 Inside the forked child, before exec:

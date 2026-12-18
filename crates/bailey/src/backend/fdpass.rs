@@ -63,11 +63,17 @@ pub(crate) fn recv_fds(
     message.msg_iovlen = 1;
     message.msg_controllen = space as _;
     message.msg_control = control.as_mut_ptr().cast();
-    let received =
-        unsafe { libc::recvmsg(stream.as_raw_fd(), &mut message, libc::MSG_CMSG_CLOEXEC) };
-    if received < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let received = loop {
+        let received =
+            unsafe { libc::recvmsg(stream.as_raw_fd(), &mut message, libc::MSG_CMSG_CLOEXEC) };
+        if received >= 0 {
+            break received;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    };
     if received == 0 {
         // The far end died or never armed; every received descriptor in the
         // queue was closed by the kernel, so there is nothing to clean up.

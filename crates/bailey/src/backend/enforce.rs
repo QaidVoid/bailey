@@ -21,12 +21,13 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use enumflags2::BitFlags;
 use landlock::{
@@ -36,10 +37,12 @@ use landlock::{
 
 use crate::backend::audit_notify;
 use crate::backend::cgroup;
+use crate::backend::fdpass;
 use crate::backend::forward;
 use crate::backend::fuse;
 use crate::backend::isolation::{self, BindMount, Conceal, IsolationPlan, ReadOnly};
 use crate::backend::network::{self, NetworkMode};
+use crate::backend::pidfd::PidFd;
 use crate::backend::relay;
 use crate::backend::world::{self, World};
 use crate::backend::{Backend, BackendError, Target, random_suffix};
@@ -95,6 +98,9 @@ pub struct Exit {
     pub code: i32,
     /// The signal the wait saw kill the target, when it saw one.
     pub signal: Option<i32>,
+    /// The timeout that ended the run, when one did. The code is then 124,
+    /// as `timeout(1)` reports it.
+    pub timed_out: Option<Duration>,
 }
 
 impl Exit {
@@ -104,7 +110,19 @@ impl Exit {
         let code = status
             .code()
             .unwrap_or_else(|| signal.map_or(-1, |signal| 128 + signal));
-        Exit { code, signal }
+        Exit {
+            code,
+            signal,
+            timed_out: None,
+        }
+    }
+
+    fn after_timeout(timeout: Duration) -> Self {
+        Exit {
+            code: 124,
+            signal: None,
+            timed_out: Some(timeout),
+        }
     }
 
     /// The line the run reports, or none when the target ended cleanly.
@@ -116,6 +134,12 @@ impl Exit {
     /// code. Saying which of the two it has keeps the summary from claiming
     /// more than it knows.
     fn said(&self) -> Option<String> {
+        if let Some(timeout) = self.timed_out {
+            return Some(format!(
+                "bailey: the run timed out after {}",
+                describe_duration(timeout)
+            ));
+        }
         match (self.code, self.signal) {
             (0, None) => None,
             (_, Some(signal)) => Some(format!("bailey: target killed by {}", signal_name(signal))),
@@ -125,6 +149,18 @@ impl Exit {
             )),
             (code, None) => Some(format!("bailey: target exited with {code}")),
         }
+    }
+}
+
+/// A duration in the form `--timeout` takes it.
+pub(crate) fn describe_duration(duration: Duration) -> String {
+    if duration.subsec_nanos() > 0 {
+        return format!("{}s", duration.as_secs_f64());
+    }
+    match duration.as_secs() {
+        secs if secs >= 3600 && secs % 3600 == 0 => format!("{}h", secs / 3600),
+        secs if secs >= 60 && secs % 60 == 0 => format!("{}m", secs / 60),
+        secs => format!("{secs}s"),
     }
 }
 
@@ -196,10 +232,11 @@ impl RunReport {
             .signal
             .map_or_else(|| "null".to_owned(), |signal| signal.to_string());
         format!(
-            "{{\"applied\":[{}],\"skipped\":[{}],\"exit_code\":{},\"signal\":{signal}}}",
+            "{{\"applied\":[{}],\"skipped\":[{}],\"exit_code\":{},\"signal\":{signal},\"timed_out\":{}}}",
             applied.join(","),
             skipped.join(","),
-            exit.code
+            exit.code,
+            exit.timed_out.is_some()
         )
     }
 }
@@ -318,6 +355,13 @@ pub struct EnforceBackend {
     /// intercepts. The isolation plan binds the bundle file inside it over
     /// the system bundle paths, and the run removes the directory at the end.
     pub ca_bundle: Option<PathBuf>,
+    /// End the run once this long has passed since its target was executed.
+    /// [`RunHandle::wait`] is what enforces it.
+    pub timeout: Option<Duration>,
+    /// Close-on-exec descriptors that PID 1 of an isolated run keeps for the
+    /// run's life. Every other one is closed there, as an exec would have
+    /// done, and the target inherits none of them.
+    pub keep_in_init: Vec<RawFd>,
 }
 
 /// How a run reports what it enforced.
@@ -342,18 +386,19 @@ pub enum Summary {
 
 impl Backend for EnforceBackend {
     fn run(&self, policy: &Policy, target: &Target) -> Result<i32, BackendError> {
-        let confined = self.spawn(policy, target)?;
-        confined.wait()
+        Ok(self.spawn(policy, target)?.wait()?.exit.code)
     }
 }
 
 impl EnforceBackend {
-    /// Establish the confinement and spawn the target under it, without waiting.
+    /// Establish the confinement and execute the target under it, without
+    /// waiting for it to end.
     ///
+    /// Returns once the target has been executed, with or without isolation.
     /// This is what lets the audit backend confine and observe the same process:
     /// it needs the target's PID, and needs the target held, before letting it
     /// run.
-    pub fn spawn(&self, policy: &Policy, target: &Target) -> Result<Confined, BackendError> {
+    pub fn spawn(&self, policy: &Policy, target: &Target) -> Result<RunHandle, BackendError> {
         if self.audit_listener.is_some() && self.isolate {
             return Err(BackendError::Command(
                 "the fallback observer cannot run under namespace isolation: the \
@@ -782,7 +827,8 @@ impl EnforceBackend {
         // The cgroup is created before the fork so the target can join it from
         // `pre_exec`. Joining before exec is what makes the limits cover every
         // process the target goes on to create.
-        let cgroup = CgroupGuard::create(&policy.resources, self.always_cgroup);
+        let bounds_by_cgroup = self.timeout.is_some() && isolation.is_none();
+        let cgroup = CgroupGuard::create(&policy.resources, self.always_cgroup || bounds_by_cgroup);
         let procs = cgroup.procs_path();
         // Where no cgroup bounds the process count, `RLIMIT_NPROC` can, but
         // only on a run that makes a user namespace of its own: the count is
@@ -901,240 +947,356 @@ impl EnforceBackend {
             })
             .collect();
 
-        // Safety: the closure runs in the forked child before exec. Bailey
-        // may be multi-threaded at this point: the forward relay thread and
-        // the audit supervisor thread both exist, and both block in `recvmsg`
-        // at the fork, so neither holds a lock the child could inherit and
-        // then wait on. Namespaces and the reconstructed root are set up
-        // first, then Landlock is applied against the new root, then seccomp
-        // closes the syscall surface last.
-        // Close-on-exec, so a successful exec leaves the parent reading
-        // nothing, and a failed setup leaves its message behind.
         let (setup_error_read, setup_error_write) =
             nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)
                 .map_err(|err| BackendError::Io(io::Error::from_raw_os_error(err as i32)))?;
         let setup_error_fd = setup_error_write.as_raw_fd();
-        unsafe {
-            command.pre_exec(move || {
-                let result = (|| -> io::Result<()> {
-                    set_no_new_privs()?;
-                    // Set before the namespaces and before seccomp: an rlimit is
-                    // inherited across fork and exec, so every process the target
-                    // goes on to start carries it too, and lowering it here cannot
-                    // be undone by a target that has no privilege to raise it.
-                    if let Some(bytes) = file_bytes {
-                        set_file_size_limit(bytes)?;
-                    }
-                    // A process may raise its own soft limit as far as the hard
-                    // one, so leaving the hard limit unlimited lets a target
-                    // arrange its own core dump. Where that dump goes is the
-                    // host's `core_pattern`, which may be a program that runs
-                    // outside the sandbox with the target's memory.
-                    set_no_core_dumps()?;
-                    if stop_before_exec {
-                        // Trace ourselves, so the kernel stops this process at
-                        // `execve` rather than before it. Stopping earlier would
-                        // deadlock: the parent's spawn does not return until this
-                        // process execs or fails.
+        let handoff = isolation
+            .is_some()
+            .then(UnixStream::pair)
+            .transpose()
+            .map_err(BackendError::Io)?;
+        let handoff_fd = handoff.as_ref().map(|(_, child_end)| child_end.as_raw_fd());
+        let kept: Vec<RawFd> = self
+            .keep_in_init
+            .iter()
+            .copied()
+            .chain([setup_error_fd])
+            .chain(handoff_fd)
+            .chain(forward_fd)
+            .collect();
+        let confine = move || {
+            let result = (|| -> io::Result<()> {
+                if isolation.is_some() {
+                    close_on_exec_now(&kept)?;
+                }
+                set_no_new_privs()?;
+                // Set before the namespaces and before seccomp: an rlimit is
+                // inherited across fork and exec, so every process the target
+                // goes on to start carries it too, and lowering it here cannot
+                // be undone by a target that has no privilege to raise it.
+                if let Some(bytes) = file_bytes {
+                    set_file_size_limit(bytes)?;
+                }
+                // A process may raise its own soft limit as far as the hard
+                // one, so leaving the hard limit unlimited lets a target
+                // arrange its own core dump. Where that dump goes is the
+                // host's `core_pattern`, which may be a program that runs
+                // outside the sandbox with the target's memory.
+                set_no_core_dumps()?;
+                if stop_before_exec {
+                    // Trace ourselves, so the kernel stops this process at
+                    // `execve` rather than before it. Stopping earlier would
+                    // deadlock: the parent's spawn does not return until this
+                    // process execs or fails.
+                    unsafe {
                         libc::ptrace(
                             libc::PTRACE_TRACEME,
                             0,
                             std::ptr::null_mut::<libc::c_void>(),
                             std::ptr::null_mut::<libc::c_void>(),
-                        );
-                    }
-                    // Before the namespaces, while the host's cgroup filesystem is
-                    // still reachable.
-                    if let Some(procs) = &procs {
-                        std::fs::write(procs, "0")?;
-                    }
-                    if let Some(isolation) = &isolation {
-                        isolation::enter(isolation, create_guard)
-                            .map_err(|error| io::Error::other(format!("enter: {error}")))?;
-                    } else if network_only {
-                        network::enter_isolated(create_guard)?;
-                    }
-                    // After the namespaces, where the count starts at this process:
-                    // set before them it would charge the fork isolation makes to
-                    // reach PID 1 against the policy's number.
-                    if let Some(max) = pids_via_rlimit {
-                        set_process_limit(max)?;
-                    }
-                    // Inside the namespace now and before any policy: the forward
-                    // listeners must bind the sandbox's own loopback, and Landlock
-                    // comes after. The descriptors cross to the parent and are
-                    // closed here at exec.
-                    if let Some(fd) = forward_fd {
-                        forward::arm(fd, &forward_ports)?;
-                    }
-                    // Landlock and self-serve mounts cannot be combined: this
-                    // kernel refuses a new filesystem to any process under a
-                    // Landlock domain, and a FUSE mount is a new filesystem.
-                    // Confinement then rests on the reconstructed root alone,
-                    // which is why the config refuses the mount-backed
-                    // restrictions the target could take down.
-                    if !keep_mount {
-                        plan.apply()?;
-                    }
-                    // Both rlimits land after the setup steps that open
-                    // descriptors or map memory (the namespace and root
-                    // reconstruction, the forward listeners, the Landlock
-                    // ruleset), so the target's numbers bound the target's tree
-                    // rather than the run's own scaffolding. Seccomp and the
-                    // capability drop after them need neither new descriptors nor
-                    // meaningful address space. The PID 1 supervisor that spawns
-                    // the target under isolation comes after and is bounded,
-                    // which is correct: it is part of the target's tree.
-                    if let Some(count) = open_files {
-                        set_open_files_limit(count)?;
-                    }
-                    if let Some(bytes) = address_space_via_rlimit {
-                        set_address_space_limit(bytes)?;
-                    }
-                    seccompiler::apply_filter(&seccomp)
-                        .map_err(|err| io::Error::other(format!("seccomp: {err}")))?;
-                    // Last, so everything above still has what it needs. With no
-                    // capabilities left, a user namespace a target reaches through
-                    // `clone` maps nothing the target could not already name, and
-                    // the mount syscalls it would need inside one are denied
-                    // outright; `unshare` and `setns` are denied for the same
-                    // reason.
-                    drop_capabilities(keep_mount)?;
-                    // The fallback audit's observer, armed last of all: nothing
-                    // bailey does in the child after this point is notified
-                    // except the final exec, and the listener crosses to the
-                    // supervisor before the target can name anything. The child
-                    // end of the handover socket is close-on-exec, so it does not
-                    // survive into the target either.
-                    if let Some(handover) = audit_listener {
-                        // An inherited listener means this audit is nested
-                        // inside another fallback audit, and a stack holds
-                        // exactly one. The outer run arms the marker with its
-                        // target's environment, so the marker is what refuses
-                        // cleanly. Mainstream kernels answer the second install
-                        // with EBUSY (EINVAL where the arming task is a fork of
-                        // an observed process), which covers a listener nobody
-                        // marked; some kernels let the install stand and fail
-                        // the exec instead, and the errno mapping below is what
-                        // names those.
-                        if std::env::var_os(AUDIT_LISTENER_MARKER).is_some() {
-                            return Err(io::Error::other(
-                                "a seccomp listener already observes this \
+                        )
+                    };
+                }
+                // Before the namespaces, while the host's cgroup filesystem is
+                // still reachable.
+                if let Some(procs) = &procs {
+                    std::fs::write(procs, "0")?;
+                }
+                if let (Some(isolation), Some(handoff)) = (&isolation, handoff_fd) {
+                    isolation::enter(isolation, create_guard, handoff)
+                        .map_err(|error| io::Error::other(format!("enter: {error}")))?;
+                } else if network_only {
+                    network::enter_isolated(create_guard)?;
+                }
+                // After the namespaces, where the count starts at this process:
+                // set before them it would charge the fork isolation makes to
+                // reach PID 1 against the policy's number.
+                if let Some(max) = pids_via_rlimit {
+                    set_process_limit(max)?;
+                }
+                // Inside the namespace now and before any policy: the forward
+                // listeners must bind the sandbox's own loopback, and Landlock
+                // comes after. The descriptors cross to the parent and are
+                // closed here at exec.
+                if let Some(fd) = forward_fd {
+                    forward::arm(fd, &forward_ports)?;
+                }
+                // Landlock and self-serve mounts cannot be combined: this
+                // kernel refuses a new filesystem to any process under a
+                // Landlock domain, and a FUSE mount is a new filesystem.
+                // Confinement then rests on the reconstructed root alone,
+                // which is why the config refuses the mount-backed
+                // restrictions the target could take down.
+                if !keep_mount {
+                    plan.apply()?;
+                }
+                // Both rlimits land after the setup steps that open
+                // descriptors or map memory (the namespace and root
+                // reconstruction, the forward listeners, the Landlock
+                // ruleset), so the target's numbers bound the target's tree
+                // rather than the run's own scaffolding. Seccomp and the
+                // capability drop after them need neither new descriptors nor
+                // meaningful address space. The PID 1 supervisor that spawns
+                // the target under isolation comes after and is bounded,
+                // which is correct: it is part of the target's tree.
+                if let Some(count) = open_files {
+                    set_open_files_limit(count)?;
+                }
+                if let Some(bytes) = address_space_via_rlimit {
+                    set_address_space_limit(bytes)?;
+                }
+                seccompiler::apply_filter(&seccomp)
+                    .map_err(|err| io::Error::other(format!("seccomp: {err}")))?;
+                // Last, so everything above still has what it needs. With no
+                // capabilities left, a user namespace a target reaches through
+                // `clone` maps nothing the target could not already name, and
+                // the mount syscalls it would need inside one are denied
+                // outright; `unshare` and `setns` are denied for the same
+                // reason.
+                drop_capabilities(keep_mount)?;
+                // The fallback audit's observer, armed last of all: nothing
+                // bailey does in the child after this point is notified
+                // except the final exec, and the listener crosses to the
+                // supervisor before the target can name anything. The child
+                // end of the handover socket is close-on-exec, so it does not
+                // survive into the target either.
+                if let Some(handover) = audit_listener {
+                    // An inherited listener means this audit is nested
+                    // inside another fallback audit, and a stack holds
+                    // exactly one. The outer run arms the marker with its
+                    // target's environment, so the marker is what refuses
+                    // cleanly. Mainstream kernels answer the second install
+                    // with EBUSY (EINVAL where the arming task is a fork of
+                    // an observed process), which covers a listener nobody
+                    // marked; some kernels let the install stand and fail
+                    // the exec instead, and the errno mapping below is what
+                    // names those.
+                    if std::env::var_os(AUDIT_LISTENER_MARKER).is_some() {
+                        return Err(io::Error::other(
+                            "a seccomp listener already observes this \
                              process, and a fallback audit cannot run \
                              nested",
-                            ));
-                        }
-                        audit_notify::arm(handover).map_err(|err| {
-                            if err
-                                .raw_os_error()
-                                .is_some_and(|errno| errno == libc::EBUSY || errno == libc::EINVAL)
-                            {
-                                io::Error::other(
-                                    "a seccomp listener already observes this \
+                        ));
+                    }
+                    audit_notify::arm(handover).map_err(|err| {
+                        if err
+                            .raw_os_error()
+                            .is_some_and(|errno| errno == libc::EBUSY || errno == libc::EINVAL)
+                        {
+                            io::Error::other(
+                                "a seccomp listener already observes this \
                                  process, and a fallback audit cannot run \
                                  nested",
-                                )
-                            } else {
-                                err
-                            }
-                        })?;
-                    }
-                    // This process is PID 1 of the sandbox. Exec'ing the target
-                    // here would make the target the namespace's init, and the
-                    // kernel reaps nothing for an init: every orphan the target
-                    // leaves would stay a zombie pinning a host PID until the run
-                    // ended. The target runs as a child instead, and this process
-                    // waits, reaping what reparents to it. Only a non-isolated run
-                    // falls through to the exec below.
-                    if isolation.is_some() {
-                        isolation::run_as_init(
-                            &target_program,
-                            &target_args,
-                            &target_env,
-                            target_cwd.as_deref(),
-                        )?;
-                    }
-                    Ok(())
-                })();
-                // An error that carries only a message reaches the parent as a
-                // bare EINVAL, which is all `Command` passes back, so the
-                // message goes down the pipe first.
-                if let Err(error) = &result
-                    && error.raw_os_error().is_none()
-                {
-                    let message = error.to_string();
-                    libc::write(setup_error_fd, message.as_ptr().cast(), message.len());
+                            )
+                        } else {
+                            err
+                        }
+                    })?;
                 }
-                result
-            });
-        }
+                // This process is PID 1 of the sandbox. Exec'ing the target
+                // here would make the target the namespace's init, and the
+                // kernel reaps nothing for an init: every orphan the target
+                // leaves would stay a zombie pinning a host PID until the run
+                // ended. The target runs as a child instead, and this process
+                // waits, reaping what reparents to it. Only a non-isolated run
+                // falls through to the exec below.
+                if let Some(handoff) = handoff_fd {
+                    isolation::run_as_init(
+                        &target_program,
+                        &target_args,
+                        &target_env,
+                        target_cwd.as_deref(),
+                        handoff,
+                    )?;
+                }
+                Ok(())
+            })();
+            if let Err(error) = &result {
+                send_setup_error(setup_error_fd, error);
+            }
+            result
+        };
 
         if self.summary == Summary::Established {
             report.print_established();
         }
 
-        // The handover arrives from inside the pre-exec fork, and under
-        // isolation the intermediate parent never execs, so the spawn below
-        // does not return until the run is over. Receiving on this thread
-        // would serve nothing but the corpse: the relay runs on its own
-        // thread instead, for as long as the process lives, which for a run
-        // is the same span.
-        let forward_up = forward_forwards.is_some().then(|| {
-            let up = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let announce = forward_announce.expect("an announce exists for forwards");
-            let forwards = forward_forwards
-                .clone()
-                .expect("announced forwards are set");
-            let up_for_thread = up.clone();
-            std::thread::spawn(move || {
-                if let Ok(guard) = forward::ForwardGuard::receive(&announce, &forwards) {
-                    up_for_thread.store(true, std::sync::atomic::Ordering::Release);
-                    guard.serve(forward::PUMP_IDLE);
-                }
-            });
-            up
-        });
-
-        let spawned = command.spawn();
-        let child = match spawned {
-            Ok(child) => child,
-            Err(error) => {
-                drop(setup_error_write);
-                let mut message = String::new();
-                let _ = io::Read::read_to_string(
-                    &mut std::fs::File::from(setup_error_read),
-                    &mut message,
-                );
-                if !message.is_empty() {
-                    return Err(BackendError::Command(message));
-                }
-                return Err(BackendError::Io(error));
-            }
+        let started = match handoff {
+            Some((ours, childs)) => start_isolated(ours, childs, confine),
+            None => start_plain(&mut command, confine),
         };
-        // The parent's copy of the child end must close before the handover is
-        // read, or the socket never reaches an end when the sandbox dies.
+        drop(setup_error_write);
+        let started = started.map_err(|error| setup_failure(setup_error_read, error))?;
+        let deadline = self
+            .timeout
+            .and_then(|timeout| Instant::now().checked_add(timeout));
+
         drop(forward_child_end);
-        if let (Some(up), Some(forwards)) = (&forward_up, &forward_forwards) {
-            if up.load(std::sync::atomic::Ordering::Acquire) {
-                for forward in forwards {
-                    report.applied(&format!(
-                        "forward 127.0.0.1:{} to host port {}",
-                        forward.port, forward.host_port
-                    ));
+        if let (Some(announce), Some(forwards)) = (forward_announce, forward_forwards) {
+            match forward::ForwardGuard::receive(&announce, &forwards) {
+                Ok(guard) => {
+                    guard.serve(forward::PUMP_IDLE);
+                    for forward in &forwards {
+                        report.applied(&format!(
+                            "forward 127.0.0.1:{} to host port {}",
+                            forward.port, forward.host_port
+                        ));
+                    }
                 }
-            } else {
-                report.skipped("forward", "the handover never arrived");
+                Err(error) => report.skipped("forward", &error.to_string()),
             }
         }
-        Ok(Confined {
-            child,
-            cgroup,
-            staging,
-            fuse: fuse_guard,
-            relay: relay_guard,
+        Ok(RunHandle {
+            started,
+            cgroup_kill: cgroup.kill_file(),
+            setup: Some(Setup {
+                cgroup,
+                _staging: staging,
+                _fuse: fuse_guard,
+                _relay: relay_guard,
+            }),
             report,
             summary: self.summary,
+            timeout: self.timeout,
+            deadline,
+            outcome: None,
         })
+    }
+}
+
+/// The processes of a run whose target has been executed.
+struct Started {
+    target: PidFd,
+    pid: u32,
+    /// The child whose exit is the run's exit: the waiter in front of PID 1
+    /// under isolation, the target itself without it.
+    child: PidFd,
+    child_pid: u32,
+    init: Option<PidFd>,
+}
+
+/// Fork the waiter of an isolated run and receive handles to PID 1 and the
+/// target once the target has been executed.
+///
+/// The waiter never executes, so `Command::spawn` would return only when the
+/// run was over. PID 1 waits for an answer after it sends the handles, so a
+/// failure here ends the sandbox instead of leaving one nothing holds.
+fn start_isolated(
+    ours: UnixStream,
+    childs: UnixStream,
+    mut confine: impl FnMut() -> io::Result<()>,
+) -> io::Result<Started> {
+    let waiter = match unsafe { libc::fork() } {
+        -1 => return Err(io::Error::last_os_error()),
+        0 => {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut confine));
+            unsafe { libc::_exit(1) }
+        }
+        waiter => waiter as u32,
+    };
+    drop(childs);
+    let started = (|| {
+        let child = PidFd::open(waiter)?;
+        let mut handles = fdpass::recv_fds(&ours, 2, "process handles")?
+            .into_iter()
+            .map(|fd| PidFd::from(unsafe { OwnedFd::from_raw_fd(fd) }));
+        let (Some(init), Some(target)) = (handles.next(), handles.next()) else {
+            return Err(io::Error::other("the sandbox handed over too few handles"));
+        };
+        let pid = target.pid()?;
+        isolation::accept_handover(&ours)?;
+        Ok(Started {
+            target,
+            pid,
+            child,
+            child_pid: waiter,
+            init: Some(init),
+        })
+    })();
+    drop(ours);
+    if started.is_err() {
+        reap(waiter)?;
+    }
+    started
+}
+
+/// Start the target of a run without isolation as this process's child.
+fn start_plain(
+    command: &mut Command,
+    confine: impl FnMut() -> io::Result<()> + Send + Sync + 'static,
+) -> io::Result<Started> {
+    unsafe { command.pre_exec(confine) };
+    let mut child = command.spawn()?;
+    let pid = child.id();
+    match PidFd::open(pid).and_then(|target| Ok((target, PidFd::open(pid)?))) {
+        Ok((target, handle)) => Ok(Started {
+            target,
+            pid,
+            child: handle,
+            child_pid: pid,
+            init: None,
+        }),
+        Err(error) => {
+            child.kill()?;
+            child.wait()?;
+            Err(error)
+        }
+    }
+}
+
+/// Wait for a child that has exited or is about to.
+fn reap(pid: u32) -> io::Result<std::process::ExitStatus> {
+    let mut status = 0;
+    while unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) } < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    Ok(std::process::ExitStatus::from_raw(status))
+}
+
+/// Close every close-on-exec descriptor of this process but `kept`.
+///
+/// The waiter and PID 1 of an isolated run never execute, so they would hold
+/// what an exec closes, and a target can open its PID 1's descriptors through
+/// `/proc`.
+fn close_on_exec_now(kept: &[RawFd]) -> io::Result<()> {
+    let open: Vec<RawFd> = std::fs::read_dir("/proc/self/fd")?
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .collect();
+    for fd in open {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags >= 0 && flags & libc::FD_CLOEXEC != 0 && !kept.contains(&fd) {
+            unsafe { libc::close(fd) };
+        }
+    }
+    Ok(())
+}
+
+/// Tell the supervising process why the setup failed: a zero byte and the
+/// error number for a system error, the message for any other.
+fn send_setup_error(fd: RawFd, error: &io::Error) {
+    let bytes = match error.raw_os_error() {
+        Some(errno) => [&[0], errno.to_ne_bytes().as_slice()].concat(),
+        None => error.to_string().into_bytes(),
+    };
+    unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
+}
+
+/// The error a failed start reports: what the child sent, or `fallback` when
+/// it sent nothing.
+fn setup_failure(sent: OwnedFd, fallback: io::Error) -> BackendError {
+    let mut bytes = Vec::new();
+    let _ = io::Read::read_to_end(&mut std::fs::File::from(sent), &mut bytes);
+    match bytes.as_slice() {
+        [] => BackendError::Io(fallback),
+        [0, errno @ ..] => BackendError::Io(match errno.try_into() {
+            Ok(errno) => io::Error::from_raw_os_error(i32::from_ne_bytes(errno)),
+            Err(_) => fallback,
+        }),
+        message => BackendError::Command(String::from_utf8_lossy(message).into_owned()),
     }
 }
 
@@ -1310,64 +1472,149 @@ impl Drop for StagingGuard {
     }
 }
 
-/// A target running under enforcement, not yet waited on.
-pub struct Confined {
-    child: std::process::Child,
+/// What the supervising process set up for a run, released in this order once
+/// the run has ended.
+struct Setup {
     cgroup: CgroupGuard,
-    staging: StagingGuard,
-    fuse: fuse::FuseGuard,
-    relay: Option<relay::RelayGuard>,
-    report: RunReport,
-    summary: Summary,
+    _staging: StagingGuard,
+    _fuse: fuse::FuseGuard,
+    _relay: Option<relay::RelayGuard>,
 }
 
-impl Confined {
-    /// The target's process id.
+/// How a finished run ended, and what it used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    /// How the run ended.
+    pub exit: Exit,
+    /// The run's resource peaks, where its cgroup measured them.
+    pub usage: Usage,
+}
+
+/// How far ending a run reached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reach {
+    /// Every process of the run.
+    Run,
+    /// The target alone, with the reason. Processes it started may survive.
+    Target(String),
+}
+
+/// A run whose target has been executed.
+///
+/// Every signal goes through a process handle, so none can reach a process
+/// that took over a pid. Dropping the handle neither signals nor reaps the
+/// run. It does release what the run was set up with, such as its socket
+/// relays and FUSE mounts, so a caller that wants the run to work keeps the
+/// handle until [`Self::wait`] returns.
+pub struct RunHandle {
+    started: Started,
+    /// The `cgroup.kill` of the run's own cgroup, or why there is none.
+    cgroup_kill: Result<std::fs::File, String>,
+    setup: Option<Setup>,
+    report: RunReport,
+    summary: Summary,
+    timeout: Option<Duration>,
+    deadline: Option<Instant>,
+    outcome: Option<Outcome>,
+}
+
+impl RunHandle {
+    /// The target's process id, in the calling process's PID namespace.
     pub fn pid(&self) -> u32 {
-        self.child.id()
+        self.started.pid
+    }
+
+    /// A pidfd for the target.
+    pub fn pidfd(&self) -> BorrowedFd<'_> {
+        self.started.target.as_fd()
     }
 
     /// The id of the cgroup the target belongs to, when it has one of its own.
     pub fn cgroup_id(&self) -> Option<u64> {
-        self.cgroup.id()
+        self.setup.as_ref()?.cgroup.id()
     }
 
-    /// Wait for the target to exit and tear the run's world down.
-    pub fn wait(self) -> Result<i32, BackendError> {
-        self.wait_measured().map(|(code, _)| code)
+    /// Send a signal to the target alone, failing with `ESRCH` once it is
+    /// gone.
+    pub fn signal(&self, signal: i32) -> io::Result<()> {
+        self.started.target.signal(signal)
     }
 
-    /// Wait for the target, read the run's resource peaks from its cgroup, and
-    /// tear the run's world down.
+    /// End the whole run with SIGKILL, and say how far that reached.
     ///
-    /// The peaks only exist while the cgroup does, so they are read after the
-    /// target exits and before the guard removes the directory. A caller that
-    /// wants them must come here rather than to [`Self::wait`].
-    pub fn wait_measured(mut self) -> Result<(i32, Usage), BackendError> {
-        let status = self.child.wait().map_err(BackendError::Io)?;
-        let usage = self.cgroup.peaks();
-        drop(self.cgroup);
-        // The staging directory was only ever a mountpoint in the target's own
-        // namespace; on the host it is an empty directory, removed when the
-        // guard drops.
-        drop(self.staging);
-        // The mounts are on the host, so they come down after the target is
-        // gone and there is no one left to read them.
-        drop(self.fuse);
-        // The relay listeners close with the run, so a client inside cannot
-        // reach past it.
-        drop(self.relay);
-        // The forwarded listeners live on the relay thread, which ends with
-        // the process; the sandbox's loopback stops existing with the last
-        // holder of the namespace.
-        let exit = Exit::of(status);
+    /// An isolated run ends with its PID namespace, and one with a cgroup of
+    /// its own ends with that. A run with neither loses its target only. The
+    /// run is still to be waited on afterwards.
+    pub fn kill(&self) -> io::Result<Reach> {
+        if let Some(init) = &self.started.init {
+            init.signal(libc::SIGKILL)?;
+            return Ok(Reach::Run);
+        }
+        let reason = match &self.cgroup_kill {
+            Ok(file) => match io::Write::write_all(&mut &*file, b"1") {
+                Ok(()) => return Ok(Reach::Run),
+                Err(error) => format!("the run's cgroup could not be killed: {error}"),
+            },
+            Err(reason) => reason.clone(),
+        };
+        self.started.target.signal(libc::SIGKILL)?;
+        Ok(Reach::Target(reason))
+    }
+
+    /// Return how the run ended, or `None` while it is still running.
+    ///
+    /// This does not block, and does not end a run that is past its timeout.
+    /// Only [`Self::wait`] does that.
+    pub fn try_wait(&mut self) -> Result<Option<Outcome>, BackendError> {
+        if self.outcome.is_none() && !self.started.child.has_exited()? {
+            return Ok(None);
+        }
+        self.finish(None).map(Some)
+    }
+
+    /// Wait for the run to end, ending it when its timeout expires first.
+    ///
+    /// The first call to see the end releases what the run was set up with
+    /// and prints its summary. Later calls return the same outcome.
+    pub fn wait(&mut self) -> Result<Outcome, BackendError> {
+        let mut ended_by = None;
+        if self.outcome.is_none() && !self.started.child.wait_exit(self.deadline)? {
+            match self.kill() {
+                Ok(reach) => {
+                    ended_by = self.timeout;
+                    if let Reach::Target(reason) = reach {
+                        self.report.skipped(
+                            "timeout",
+                            &format!("it reached the target process only: {reason}"),
+                        );
+                    }
+                }
+                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
+                Err(error) => return Err(BackendError::Io(error)),
+            }
+        }
+        self.finish(ended_by)
+    }
+
+    /// Reap the ended run, read its peaks while its cgroup still exists, and
+    /// release what it was set up with.
+    fn finish(&mut self, ended_by: Option<Duration>) -> Result<Outcome, BackendError> {
+        if let Some(outcome) = &self.outcome {
+            return Ok(outcome.clone());
+        }
+        self.started.child.wait_exit(None)?;
+        let status = reap(self.started.child_pid)?;
+        let exit = ended_by.map_or_else(|| Exit::of(status), Exit::after_timeout);
+        let usage = self
+            .setup
+            .take()
+            .map_or_else(CgroupGuard::unmeasured, |setup| setup.cgroup.peaks());
         match self.summary {
             Summary::Text => self.report.print(exit),
             Summary::Json => println!("{}", self.report.to_json(exit)),
-            // Already printed, before the target ever ran.
             Summary::Established | Summary::Quiet => {}
         }
-        Ok((exit.code, usage))
+        Ok(self.outcome.insert(Outcome { exit, usage }).clone())
     }
 }
 
@@ -3292,15 +3539,35 @@ impl CgroupGuard {
     fn peaks(&self) -> Usage {
         match &self.dir {
             Some(dir) => cgroup::read_peaks(dir),
-            None => Usage {
-                memory_peak_bytes: None,
-                tasks_peak: None,
-                unmeasured: vec![
-                    "memory: no cgroup for this run".to_owned(),
-                    "tasks: no cgroup for this run".to_owned(),
-                ],
-            },
+            None => Self::unmeasured(),
         }
+    }
+
+    fn unmeasured() -> Usage {
+        Usage {
+            memory_peak_bytes: None,
+            tasks_peak: None,
+            unmeasured: vec![
+                "memory: no cgroup for this run".to_owned(),
+                "tasks: no cgroup for this run".to_owned(),
+            ],
+        }
+    }
+
+    /// Open the cgroup's `cgroup.kill`, or say why the run has none.
+    fn kill_file(&self) -> Result<std::fs::File, String> {
+        let Some(dir) = &self.dir else {
+            return Err(limits_skip_reason(
+                self.failure
+                    .as_deref()
+                    .or(Some("the run has no cgroup of its own")),
+                self.scope_failure.as_deref(),
+            ));
+        };
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join("cgroup.kill"))
+            .map_err(|error| format!("the kernel cannot kill a cgroup (needs Linux 5.14): {error}"))
     }
 
     /// The kernel's id for this cgroup, which is what a BPF program comparing

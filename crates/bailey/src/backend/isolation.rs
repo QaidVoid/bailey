@@ -8,8 +8,9 @@
 
 use std::ffi::{CString, OsString};
 use std::fs;
-use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::io::{self, Read};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -17,6 +18,9 @@ use nix::mount::{MntFlags, MsFlags, mount, umount2};
 use nix::sched::{CloneFlags, unshare};
 use nix::sys::statvfs::statvfs;
 use nix::unistd::{chdir, pivot_root};
+
+use crate::backend::fdpass::send_fds;
+use crate::backend::pidfd::PidFd;
 
 /// Hostname a target sees, in place of the machine's own.
 const SANDBOX_HOSTNAME: &str = "sandbox";
@@ -254,9 +258,10 @@ fn probe() -> io::Result<()> {
 ///
 /// Returns `Ok` only in the child that becomes PID 1 of the new PID
 /// namespace. The caller then hands the target to [`run_as_init`], which keeps
-/// PID 1 free to reap the namespace's orphans. The intermediate parent waits
-/// for that child and exits with its status, so it never returns.
-pub fn enter(plan: &IsolationPlan, create_guard: bool) -> io::Result<()> {
+/// PID 1 free to reap the namespace's orphans. The intermediate parent closes
+/// its copy of `handoff`, waits for that child and exits with its status, so it
+/// never returns.
+pub fn enter(plan: &IsolationPlan, create_guard: bool, handoff: RawFd) -> io::Result<()> {
     let uid = unsafe { libc::getuid() };
     let gid = unsafe { libc::getgid() };
 
@@ -314,6 +319,7 @@ pub fn enter(plan: &IsolationPlan, create_guard: bool) -> io::Result<()> {
         pid => {
             // Parent: reap the sandbox's init and exit with its status.
             // Never returns.
+            unsafe { libc::close(handoff) };
             let mut status: libc::c_int = 0;
             unsafe { libc::waitpid(pid, &mut status, 0) };
             unsafe { libc::_exit(status_code(status)) }
@@ -335,14 +341,18 @@ pub fn enter(plan: &IsolationPlan, create_guard: bool) -> io::Result<()> {
 /// the target's own exit code, or `128 + signal` when the target died by
 /// signal.
 ///
-/// Only a failure to start the target returns, so the caller can report it
-/// through the usual spawn-error path. On success the process never returns:
-/// it exits from inside.
+/// Once the target has been executed, handles to this process and to the
+/// target go to the supervising process through `handoff`.
+///
+/// Only a failure to start the target or to hand it over returns, so the
+/// caller can report it through the usual spawn-error path. On success the
+/// process never returns: it exits from inside.
 pub fn run_as_init(
     program: &Path,
     args: &[String],
     env: &[(OsString, OsString)],
     cwd: Option<&Path>,
+    handoff: RawFd,
 ) -> io::Result<()> {
     let mut command = Command::new(program);
     command.args(args);
@@ -354,7 +364,40 @@ pub fn run_as_init(
         command.current_dir(cwd);
     }
     let pid = command.spawn()?.id();
+    hand_over(unsafe { OwnedFd::from_raw_fd(handoff) }, pid)?;
     unsafe { libc::_exit(supervise(pid)) }
+}
+
+/// Send handles to PID 1 and the target, and wait for them to be accepted.
+///
+/// The far end closes without an answer when it could not take the handles,
+/// and the sandbox must not outlive the process that was to hold it.
+fn hand_over(handoff: OwnedFd, target: u32) -> io::Result<()> {
+    let init = PidFd::open(std::process::id())?;
+    let target = PidFd::open(target)?;
+    send_fds(
+        handoff.as_raw_fd(),
+        &[init.as_fd().as_raw_fd(), target.as_fd().as_raw_fd()],
+    )?;
+    let mut answer = [0u8; 1];
+    fs::File::from(handoff).read_exact(&mut answer)
+}
+
+/// Answer [`hand_over`]: the handles arrived and are held.
+pub(crate) fn accept_handover(handoff: &UnixStream) -> io::Result<()> {
+    let answer = [0u8; 1];
+    let sent = unsafe {
+        libc::send(
+            handoff.as_raw_fd(),
+            answer.as_ptr().cast(),
+            answer.len(),
+            libc::MSG_NOSIGNAL,
+        )
+    };
+    if sent < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Wait on every child, reaping the namespace's orphans, and report the
