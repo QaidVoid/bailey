@@ -411,10 +411,11 @@ fn parse_name(value: &str) -> Result<String, String> {
 
 /// Read a signal as its name, with or without `SIG`, or as its number.
 fn parse_signal(value: &str) -> Result<Signal, String> {
+    let name = value.to_ascii_uppercase();
     let named = match value.parse::<i32>() {
         Ok(number) => Signal::try_from(number),
-        Err(_) if value.starts_with("SIG") => value.parse(),
-        Err(_) => format!("SIG{value}").parse(),
+        Err(_) if name.starts_with("SIG") => name.parse(),
+        Err(_) => format!("SIG{name}").parse(),
     };
     named.map_err(|_| "no signal has that name or number".into())
 }
@@ -667,6 +668,7 @@ struct GenerateArgs {
 
 /// Parse arguments and dispatch the selected command.
 pub fn run() -> ExitCode {
+    keep_exited_children();
     let cli = Cli::parse();
     match dispatch(cli.command) {
         Ok(code) => ExitCode::from(code as u8),
@@ -675,6 +677,12 @@ pub fn run() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Undo a caller's choice to ignore `SIGCHLD`, which is inherited and has the
+/// kernel reap children before their status is read.
+fn keep_exited_children() {
+    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
 }
 
 fn dispatch(command: Command) -> anyhow::Result<i32> {
@@ -1651,21 +1659,24 @@ fn run_nft(ruleset: &str) -> anyhow::Result<()> {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|err| anyhow::anyhow!("nft could not run: {err}"))?;
-    let process = PidFd::open(child.id())?;
+    let process = PidFd::of_child(&mut child)?;
     let stdin = child.stdin.take().expect("nft's stdin is piped");
     let stderr = child.stderr.take().expect("nft's stderr is piped");
 
     let mut said = String::new();
-    let talked = Bounded::new(stdin, &process, deadline)
-        .and_then(|mut stdin| stdin.write_all(ruleset.as_bytes()))
-        .and_then(|()| Bounded::new(stderr, &process, deadline)?.read_to_string(&mut said));
+    let wrote = Bounded::new(stdin, &process, deadline)
+        .and_then(|mut stdin| stdin.write_all(ruleset.as_bytes()));
+    let read = Bounded::new(stderr, &process, deadline)
+        .and_then(|mut stderr| stderr.read_to_string(&mut said));
     let status = process
         .reap_by(&mut child, deadline)
         .map_err(|err| anyhow::anyhow!("nft: {err}"))?;
     if !status.success() {
         anyhow::bail!("nft: {}", said.trim());
     }
-    talked.map_err(|err| anyhow::anyhow!("nft: {err}"))?;
+    wrote
+        .and(read)
+        .map_err(|err| anyhow::anyhow!("nft: {err}"))?;
     Ok(())
 }
 
@@ -1779,7 +1790,7 @@ pub fn pasta_supports(pasta: &std::path::Path, option: &str) -> io::Result<bool>
         .stdout(writer.try_clone()?)
         .stderr(writer)
         .spawn()?;
-    let process = PidFd::open(child.id())?;
+    let process = PidFd::of_child(&mut child)?;
     let mut help = Vec::new();
     let read = Bounded::new(output, &process, deadline)
         .and_then(|mut output| output.read_to_end(&mut help));
@@ -1800,7 +1811,7 @@ fn configure_with_pasta(
         .args(args)
         .arg(creator.to_string())
         .spawn()?;
-    PidFd::open(child.id())?.reap_by(&mut child, deadline)
+    PidFd::of_child(&mut child)?.reap_by(&mut child, deadline)
 }
 
 /// The forked process that creates a run's private namespace, until the run
@@ -2470,10 +2481,7 @@ impl RunningBroker {
         drop(listener);
         drop(log);
 
-        let process = PidFd::open(child.id()).inspect_err(|_| {
-            let _ = child.kill();
-            let _ = child.wait();
-        })?;
+        let process = PidFd::of_child(&mut child)?;
         let stdin = child.stdin.take().expect("the broker's stdin is piped");
         let stdout = child.stdout.take().expect("the broker's stdout is piped");
         let mut broker = Self {
@@ -3036,7 +3044,7 @@ fn cmd_run(args: RunArgs) -> anyhow::Result<i32> {
     // The bundle directory is made before the fork, so the creator inherits
     // its path; the broker's CA is written into it after the broker answers.
     let ca_bundle = ca_bundle_for(&resolved.policy);
-    let ca_bundle_file = ca_bundle.as_ref().map(|dir| dir.join("ca-bundle.pem"));
+    let ca_bundle_file = ca_bundle.as_ref().map(|dir| dir.0.join("ca-bundle.pem"));
 
     let (wrapped, guard_in_place, decision, pins) = prepare_network(
         &mut resolved.policy,
@@ -3074,7 +3082,7 @@ fn cmd_run(args: RunArgs) -> anyhow::Result<i32> {
         guard_in_place,
         audit_listener: None,
         pins,
-        ca_bundle,
+        ca_bundle: ca_bundle.as_ref().map(|dir| dir.0.clone()),
         timeout: args.timeout,
         keep_in_init: Vec::new(),
         claim,
@@ -3128,7 +3136,7 @@ fn cmd_shell(args: ShellArgs) -> anyhow::Result<i32> {
     let command = [shell.display().to_string()];
     let claim = register(args.name.as_deref(), &shell, &command)?;
     let ca_bundle = ca_bundle_for(&resolved.policy);
-    let ca_bundle_file = ca_bundle.as_ref().map(|dir| dir.join("ca-bundle.pem"));
+    let ca_bundle_file = ca_bundle.as_ref().map(|dir| dir.0.join("ca-bundle.pem"));
     let (wrapped, guard_in_place, decision, pins) = prepare_network(
         &mut resolved.policy,
         &args.network,
@@ -3160,7 +3168,7 @@ fn cmd_shell(args: ShellArgs) -> anyhow::Result<i32> {
         guard_in_place,
         audit_listener: None,
         pins,
-        ca_bundle,
+        ca_bundle: ca_bundle.as_ref().map(|dir| dir.0.clone()),
         timeout: None,
         keep_in_init: Vec::new(),
         claim,
@@ -3177,13 +3185,24 @@ fn cmd_shell(args: ShellArgs) -> anyhow::Result<i32> {
 /// `None` when no host is intercepted: no CA is generated, and nothing is
 /// mounted. Made here, before any fork, so both the parent that writes the
 /// bundle and the creator that mounts it can name the path.
-fn ca_bundle_for(policy: &crate::policy::Policy) -> Option<std::path::PathBuf> {
+fn ca_bundle_for(policy: &crate::policy::Policy) -> Option<CaBundleDir> {
     if policy.network.broker == Some(crate::policy::Broker::Builtin)
         && !policy.http.intercept.is_empty()
     {
-        Some(create_ca_bundle_dir().expect("the CA bundle directory is created"))
+        let dir = create_ca_bundle_dir().expect("the CA bundle directory is created");
+        Some(CaBundleDir(dir))
     } else {
         None
+    }
+}
+
+/// The directory of a run's combined CA bundle, removed when dropped, so a run
+/// that is refused before it reaches the backend leaves none behind.
+struct CaBundleDir(PathBuf);
+
+impl Drop for CaBundleDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -3455,8 +3474,9 @@ fn register(
                  `bailey kill {name}` ends it"
             ),
             (Ok(None), Some(name)) => anyhow::bail!(
-                "the name `{name}` is still held by a run whose bailey process was \
-                 killed, until its target exits"
+                "the name `{name}` is still held by a run that cannot be listed, \
+                 because its bailey process was killed or was started from a \
+                 program of another name, until its target exits"
             ),
             (Ok(None), None) => "every name derived from its target is taken".to_owned(),
             (Err(error), _) => format!("no private registry directory could be used: {error}"),

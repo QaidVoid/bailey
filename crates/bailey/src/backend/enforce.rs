@@ -403,12 +403,22 @@ impl EnforceBackend {
     /// This is what lets the audit backend confine and observe the same process:
     /// it needs the target's PID, and needs the target held, before letting it
     /// run.
+    ///
+    /// The run is waited on as a child of this process, so the process must
+    /// not ignore `SIGCHLD` or reap children it did not start.
     pub fn spawn(&self, policy: &Policy, target: &Target) -> Result<RunHandle, BackendError> {
         if self.audit_listener.is_some() && self.isolate {
             return Err(BackendError::Command(
                 "the fallback observer cannot run under namespace isolation: the \
                  recorded paths would name the reconstructed root's view of the \
                  filesystem, which reconciliation cannot place"
+                    .into(),
+            ));
+        }
+        if self.stop_before_exec && self.isolate {
+            return Err(BackendError::Command(
+                "a target cannot be held before its exec under namespace isolation, \
+                 where it is not a child of this process"
                     .into(),
             ));
         }
@@ -734,6 +744,14 @@ impl EnforceBackend {
         } else {
             None
         };
+        let mut staging = StagingGuard {
+            dirs: Vec::new(),
+            plain: generated_files
+                .iter()
+                .map(|(dir, _)| dir.clone())
+                .chain(self.ca_bundle.clone())
+                .collect(),
+        };
         // The bundle file inside the per-run directory, what the plan binds
         // and what the CA variables name when nothing covers it.
         let ca_bundle_file = self.ca_bundle.as_ref().map(|dir| dir.join("ca-bundle.pem"));
@@ -762,8 +780,9 @@ impl EnforceBackend {
                     &world,
                     &self.implicit_write,
                     ca_bundle_file.as_deref(),
-                    &registry::candidates(),
+                    &registry::reserved(),
                 )?;
+                staging.dirs.push(plan.staging.clone());
                 // The bind source has to exist before it is bound at /tmp. It
                 // is created empty, which is what /tmp starts as anyway.
                 if let Some(dir) = &plan.tmp_dir {
@@ -909,19 +928,6 @@ impl EnforceBackend {
         if let Some(cwd) = &target.cwd {
             command.current_dir(cwd);
         }
-        let staging = StagingGuard {
-            dirs: isolation
-                .as_ref()
-                .map(|plan| plan.staging.clone())
-                .into_iter()
-                .collect(),
-            plain: generated_files
-                .map(|(dir, _)| vec![dir])
-                .unwrap_or_default()
-                .into_iter()
-                .chain(self.ca_bundle.clone())
-                .collect(),
-        };
         let stop_before_exec = self.stop_before_exec;
         let create_guard = creates_guard(self.guard_in_place);
         let audit_listener = self.audit_listener;
@@ -1138,11 +1144,12 @@ impl EnforceBackend {
             .timeout
             .and_then(|timeout| Instant::now().checked_add(timeout));
 
+        let mut forward_guard = None;
         drop(forward_child_end);
         if let (Some(announce), Some(forwards)) = (forward_announce, forward_forwards) {
             match forward::ForwardGuard::receive(&announce, &forwards) {
                 Ok(guard) => {
-                    guard.serve(forward::PUMP_IDLE);
+                    forward_guard.insert(guard).serve(forward::PUMP_IDLE);
                     for forward in &forwards {
                         report.applied(&format!(
                             "forward 127.0.0.1:{} to host port {}",
@@ -1175,6 +1182,7 @@ impl EnforceBackend {
                 _staging: staging,
                 _fuse: fuse_guard,
                 _relay: relay_guard,
+                _forward: forward_guard,
             }),
             report,
             summary: self.summary,
@@ -1281,24 +1289,17 @@ fn start_plain(
     unsafe { command.pre_exec(confine) };
     let mut child = command.spawn()?;
     let pid = child.id();
-    match PidFd::open(pid).and_then(|target| Ok((target, PidFd::open(pid)?))) {
-        Ok((target, handle)) => Ok(Started {
-            target,
-            pid,
-            child: handle,
-            child_pid: pid,
-            init: None,
-        }),
-        Err(error) => {
-            child.kill()?;
-            child.wait()?;
-            Err(error)
-        }
-    }
+    Ok(Started {
+        target: PidFd::of_child(&mut child)?,
+        pid,
+        child: PidFd::of_child(&mut child)?,
+        child_pid: pid,
+        init: None,
+    })
 }
 
 /// Wait for a child that has exited or is about to.
-fn reap(pid: u32) -> io::Result<std::process::ExitStatus> {
+pub(super) fn reap(pid: u32) -> io::Result<std::process::ExitStatus> {
     let mut status = 0;
     while unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) } < 0 {
         let error = io::Error::last_os_error();
@@ -1531,6 +1532,7 @@ struct Setup {
     _staging: StagingGuard,
     _fuse: fuse::FuseGuard,
     _relay: Option<relay::RelayGuard>,
+    _forward: Option<forward::ForwardGuard>,
 }
 
 /// How a finished run ended, and what it used.
@@ -1540,6 +1542,8 @@ pub struct Outcome {
     pub exit: Exit,
     /// The run's resource peaks, where its cgroup measured them.
     pub usage: Usage,
+    /// How far the timeout reached, when it was what ended the run.
+    pub timeout_reach: Option<Reach>,
 }
 
 /// How far ending a run reached.
@@ -1615,8 +1619,9 @@ impl RunHandle {
 
     /// Return how the run ended, or `None` while it is still running.
     ///
-    /// This does not block, and does not end a run that is past its timeout.
-    /// Only [`Self::wait`] does that.
+    /// This does not wait for the run, and does not end one that is past its
+    /// timeout. Only [`Self::wait`] does that. The call that sees the end also
+    /// releases what the run was set up with, which can take a moment.
     pub fn try_wait(&mut self) -> Result<Option<Outcome>, BackendError> {
         if self.outcome.is_none() && !self.started.child.has_exited()? {
             return Ok(None);
@@ -1629,44 +1634,54 @@ impl RunHandle {
     /// The first call to see the end releases what the run was set up with
     /// and prints its summary. Later calls return the same outcome.
     pub fn wait(&mut self) -> Result<Outcome, BackendError> {
-        let mut ended_by = None;
-        if self.outcome.is_none() && !self.started.child.wait_exit(self.deadline)? {
+        let mut reach = None;
+        if self.outcome.is_none() && !self.started.target.wait_exit(self.deadline)? {
             match self.kill() {
-                Ok(reach) => {
-                    ended_by = self.timeout;
-                    if let Reach::Target(reason) = reach {
-                        self.report.skipped(
-                            "timeout",
-                            &format!("it reached the target process only: {reason}"),
-                        );
-                    }
-                }
+                Ok(reached) => reach = Some(reached),
                 Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
                 Err(error) => return Err(BackendError::Io(error)),
             }
         }
-        self.finish(ended_by)
+        if let Some(Reach::Target(reason)) = &reach {
+            let reason = format!("it reached the target process only: {reason}");
+            self.report.skipped("timeout", &reason);
+        }
+        self.finish(reach)
     }
 
     /// Reap the ended run, read its peaks while its cgroup still exists, and
     /// release what it was set up with.
-    fn finish(&mut self, ended_by: Option<Duration>) -> Result<Outcome, BackendError> {
+    fn finish(&mut self, timeout_reach: Option<Reach>) -> Result<Outcome, BackendError> {
         if let Some(outcome) = &self.outcome {
             return Ok(outcome.clone());
         }
         self.started.child.wait_exit(None)?;
         let status = reap(self.started.child_pid)?;
-        let exit = ended_by.map_or_else(|| Exit::of(status), Exit::after_timeout);
-        let usage = self
-            .setup
-            .take()
+        let exit = match (&timeout_reach, self.timeout) {
+            (Some(_), Some(timeout)) => Exit::after_timeout(timeout),
+            _ => Exit::of(status),
+        };
+        let setup = self.setup.take();
+        let usage = setup
+            .as_ref()
             .map_or_else(CgroupGuard::unmeasured, |setup| setup.cgroup.peaks());
+        if let Some(setup) = &setup
+            && status.signal() == Some(libc::SIGKILL)
+        {
+            setup.cgroup.wait_empty();
+        }
+        drop(setup);
         match self.summary {
             Summary::Text => self.report.print(exit),
             Summary::Json => println!("{}", self.report.to_json(exit)),
             Summary::Established | Summary::Quiet => {}
         }
-        Ok(self.outcome.insert(Outcome { exit, usage }).clone())
+        let outcome = Outcome {
+            exit,
+            usage,
+            timeout_reach,
+        };
+        Ok(self.outcome.insert(outcome).clone())
     }
 }
 
@@ -2279,7 +2294,17 @@ fn build_isolation_plan(
             });
         }
     }
-    conceal.extend(registry_covers(&binds, registries));
+    let temporary = policy.resources.tmp_dir.iter().map(|dir| BindMount {
+        source: dir.clone(),
+        at: "/tmp".into(),
+        is_dir: true,
+    });
+    let shown: Vec<BindMount> = binds
+        .iter()
+        .cloned()
+        .chain(temporary.filter(|_| world.private_tmp))
+        .collect();
+    conceal.extend(registry_covers(&shown, registries));
 
     // The remount happens inside the reconstructed root, so an island is named
     // where the target sees it. The host spelling travels with it, because the
@@ -2374,15 +2399,34 @@ fn build_isolation_plan(
     })
 }
 
-/// Covers for every place a bind shows the run registry in.
+/// Covers for every place a bind shows a directory reserved for the registry
+/// in.
 ///
 /// Compared by resolved path, because a grant may reach the registry through
-/// an alias such as `/var/run`. A directory that does not exist is skipped, as
-/// there is nothing to cover.
-fn registry_covers(binds: &[BindMount], registries: &[PathBuf]) -> Vec<Conceal> {
-    let registries: Vec<PathBuf> = registries
+/// an alias such as `/var/run`. The whole reserved directory is covered, since
+/// a target could move it aside with a cover further down, and a missing one is
+/// created, since a later run may put a registry there.
+fn registry_covers(binds: &[BindMount], reserved: &[PathBuf]) -> Vec<Conceal> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let shown = |dir: &Path| {
+        let sources = binds
+            .iter()
+            .filter_map(|bind| bind.source.canonicalize().ok());
+        sources.into_iter().any(|source| dir.starts_with(source))
+    };
+    let registries: Vec<PathBuf> = reserved
         .iter()
-        .filter_map(|registry| registry.canonicalize().ok())
+        .filter_map(|registry| {
+            if registry
+                .parent()?
+                .canonicalize()
+                .is_ok_and(|dir| shown(&dir))
+            {
+                let _ = std::fs::DirBuilder::new().mode(0o700).create(registry);
+            }
+            registry.canonicalize().ok().filter(|dir| dir.is_dir())
+        })
         .collect();
     let mut covers = Vec::new();
     for bind in binds {
@@ -3656,6 +3700,22 @@ impl CgroupGuard {
             .map_err(|error| format!("the kernel cannot kill a cgroup (needs Linux 5.14): {error}"))
     }
 
+    /// Wait briefly for a killed cgroup's last members to exit, since it cannot
+    /// be removed before.
+    fn wait_empty(&self) {
+        let Some(events) = self.dir.as_ref().map(|dir| dir.join("cgroup.events")) else {
+            return;
+        };
+        for _ in 0..50 {
+            match std::fs::read_to_string(&events) {
+                Ok(text) if text.contains("populated 1") => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                _ => return,
+            }
+        }
+    }
+
     /// The kernel's id for this cgroup, which is what a BPF program comparing
     /// `bpf_get_current_cgroup_id()` sees. On cgroup v2 it is the directory's
     /// inode number.
@@ -3676,21 +3736,20 @@ impl Drop for CgroupGuard {
 
 /// Create the run's own cgroup under an already-found `base`, with the
 /// policy's limits written into it.
+///
+/// The pid alone would not name it, since one process may have several runs and
+/// a pid is reused.
 fn create_run_cgroup(base: PathBuf, limits: &ResourceLimits) -> io::Result<PathBuf> {
-    // A pid is reused, so a leftover directory from an earlier run with the
-    // same number would be joined and written to rather than replaced. Created
-    // outright, so an existing one is an error rather than a surprise.
-    let dir = base.join(format!("bailey.{}", std::process::id()));
-    match std::fs::create_dir(&dir) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            // Left behind by a run that could not clean up. Its limits are not
-            // this run's, so it is emptied of settings by being replaced.
-            std::fs::remove_dir(&dir).and_then(|()| std::fs::create_dir(&dir))?;
-        }
-        Err(error) => return Err(error),
+    let dir = base.join(format!("bailey.{}.{}", std::process::id(), random_suffix()));
+    std::fs::create_dir(&dir)?;
+    if let Err(error) = write_limits(&dir, limits) {
+        let _ = std::fs::remove_dir(&dir);
+        return Err(error);
     }
+    Ok(dir)
+}
 
+fn write_limits(dir: &Path, limits: &ResourceLimits) -> io::Result<()> {
     if let Some(memory) = limits.memory_bytes {
         std::fs::write(dir.join("memory.max"), memory.to_string())?;
     }
@@ -3702,7 +3761,7 @@ fn create_run_cgroup(base: PathBuf, limits: &ResourceLimits) -> io::Result<PathB
         std::fs::write(dir.join("cpu.max"), format!("{quota} 100000"))?;
     }
 
-    Ok(dir)
+    Ok(())
 }
 
 /// The skipped reason for resource limits: the failure that stopped the

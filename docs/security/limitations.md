@@ -440,7 +440,14 @@ Isolation covers the registry over. A run with `--no-isolate` that is granted
 the runtime directory, or `/tmp` where the registry is there, can write it, and
 a `self_fuse` target can remove the cover. Such a target can hide, rename or
 block runs. It cannot aim `bailey kill` at a process outside a run, because the
-lock and the process tree are checked with the kernel.
+lock, its holder's program and the process tree are checked with the kernel. The
+exception is a target that can also write the directory another program was
+started from. It can rename that program to `bailey` and have a file that
+program holds locked taken for a run's.
+
+The cover assumes that the directory above the runtime directory is not granted
+for writing, as `/run/user` is not writable to you. If `XDG_RUNTIME_DIR` is
+beneath a writable grant, a target can move the whole runtime directory aside.
 
 An unconfined process of yours that writes a record of its own can make
 `bailey kill` end a cgroup it moved a process into. It could already end that

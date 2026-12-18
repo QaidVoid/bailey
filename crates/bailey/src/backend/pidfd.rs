@@ -25,6 +25,14 @@ impl PidFd {
         Ok(Self(unsafe { OwnedFd::from_raw_fd(fd as RawFd) }))
     }
 
+    /// Open a handle to `child`, killing and reaping it where none can be had.
+    pub(crate) fn of_child(child: &mut Child) -> io::Result<Self> {
+        Self::open(child.id()).inspect_err(|_| {
+            let _ = child.kill();
+            let _ = child.wait();
+        })
+    }
+
     /// The process's id in this process's PID namespace.
     pub(crate) fn pid(&self) -> io::Result<u32> {
         let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", self.0.as_raw_fd()))?;
@@ -72,7 +80,7 @@ impl PidFd {
         if self.wait_exit(Some(deadline))? {
             return child.wait();
         }
-        self.signal(libc::SIGKILL)?;
+        child.kill()?;
         child.wait()?;
         Err(timed_out())
     }
@@ -116,6 +124,9 @@ impl<'a, T: AsFd> Bounded<'a, T> {
     }
 
     fn ready(&self, events: libc::c_short) -> io::Result<bool> {
+        if Instant::now() >= self.deadline {
+            return Err(timed_out());
+        }
         let mut fds = [
             libc::pollfd {
                 fd: self.inner.as_fd().as_raw_fd(),
@@ -251,6 +262,17 @@ mod tests {
         let handle = PidFd::open(child.id()).unwrap();
         let mut out = Bounded::new(child.stdout.take().unwrap(), &handle, soon()).unwrap();
         let error = out.read(&mut [0; 8]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn a_process_that_never_stops_talking_times_the_read_out() {
+        let mut child = Command::new("yes").stdout(Stdio::piped()).spawn().unwrap();
+        let handle = PidFd::open(child.id()).unwrap();
+        let mut out = Bounded::new(child.stdout.take().unwrap(), &handle, soon()).unwrap();
+        let error = io::copy(&mut out, &mut io::sink()).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         child.kill().unwrap();
         child.wait().unwrap();

@@ -140,17 +140,17 @@ fn cgroup_is_removed_after_the_run() {
         .arg("/bin/true")
         .spawn()
         .unwrap();
-    let run_cgroup = cgroup::usable_root(&["memory", "pids"])
-        .unwrap()
-        .join(format!("bailey.{}", child.id()));
+    let root = cgroup::usable_root(&["memory", "pids"]).unwrap();
+    let prefix = format!("bailey.{}.", child.id());
     let status = child.wait().unwrap();
     assert!(status.success());
 
-    assert!(
-        !run_cgroup.exists(),
-        "the run's own cgroup must be removed after the run: {}",
-        run_cgroup.display()
-    );
+    let left: Vec<_> = std::fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with(&prefix))
+        .collect();
+    assert!(left.is_empty(), "the run's own cgroup is removed: {left:?}");
 }
 
 /// A session the search fails in gets a delegated scope from the user

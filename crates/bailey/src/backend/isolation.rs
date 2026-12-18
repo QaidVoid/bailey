@@ -11,6 +11,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -19,6 +20,7 @@ use nix::sched::{CloneFlags, unshare};
 use nix::sys::statvfs::statvfs;
 use nix::unistd::{chdir, pivot_root};
 
+use crate::backend::enforce::reap;
 use crate::backend::fdpass::send_fds;
 use crate::backend::pidfd::PidFd;
 
@@ -26,6 +28,7 @@ use crate::backend::pidfd::PidFd;
 const SANDBOX_HOSTNAME: &str = "sandbox";
 
 /// A path to bind into the reconstructed root.
+#[derive(Clone)]
 pub struct BindMount {
     /// Source path on the host.
     pub source: PathBuf,
@@ -320,9 +323,8 @@ pub fn enter(plan: &IsolationPlan, create_guard: bool, handoff: RawFd) -> io::Re
             // Parent: reap the sandbox's init and exit with its status.
             // Never returns.
             unsafe { libc::close(handoff) };
-            let mut status: libc::c_int = 0;
-            unsafe { libc::waitpid(pid, &mut status, 0) };
-            unsafe { libc::_exit(status_code(status)) }
+            let code = reap(pid as u32).map_or(1, |status| status_code(status.into_raw()));
+            unsafe { libc::_exit(code) }
         }
     }
 }

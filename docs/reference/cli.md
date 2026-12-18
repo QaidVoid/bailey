@@ -228,8 +228,11 @@ Without `--name`, the name is the target's file name, so `bailey run
 /usr/bin/python3 app.py` is `python3`. When that is taken, `-2`, `-3` and so on
 are tried up to `-999`.
 
-Runs are registered in `$XDG_RUNTIME_DIR/bailey/runs`, or in
-`/tmp/bailey-<uid>/runs` where there is no runtime directory private to you.
+Runs are registered in `$XDG_RUNTIME_DIR/bailey/runs`, with `/run/user/<uid>` as
+the runtime directory when the variable is unset, or in `/tmp/bailey-<uid>/runs`
+where there is no runtime directory private to you. `bailey ps` and
+`bailey kill` look in both. Commands given different values of
+`XDG_RUNTIME_DIR` do not see each other's runs.
 
 Some runs are not registered. They say so, and refuse `--name`:
 

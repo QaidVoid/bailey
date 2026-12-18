@@ -15,7 +15,7 @@
 //! writable. `PATH`, the binary's directory, and the environment are never
 //! consulted.
 
-use std::io::{Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::mem::size_of;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
@@ -27,7 +27,8 @@ use bailey_common::{
     KIND_CONNECT, KIND_EXECUTE, KIND_READ, KIND_WRITE, NO_CGROUP, PROTOCOL_VERSION,
 };
 
-use crate::backend::enforce::{Exit, RunHandle, describe_duration};
+use crate::backend::enforce::{Exit, Outcome, Reach, RunHandle, describe_duration};
+use crate::backend::pidfd::{Bounded, PidFd};
 use crate::backend::probe::{HELPER_INSTALL_PATH, HelperCandidate};
 use crate::backend::{BackendError, Target};
 use crate::event::{AccessEvent, AccessKind, Resolution, Resource, Trace, Usage};
@@ -35,8 +36,8 @@ use crate::event::{AccessEvent, AccessKind, Resolution, Resource, Trace, Usage};
 /// Maximum number of events retained, to bound memory for chatty targets.
 pub(crate) const MAX_EVENTS: usize = 200_000;
 
-/// How long to wait for the target to stop before exec, and for the helper to
-/// acknowledge the scope.
+/// How long to wait for the target to stop before exec, for the helper to
+/// acknowledge the scope, and for it to hand over the rest of the trace.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Name of the helper binary.
@@ -45,8 +46,16 @@ const HELPER_BIN: &str = "bailey-bpf-helper";
 /// A running helper, ready to be told which process to observe.
 pub struct Recorder {
     process: Child,
-    stdin: std::process::ChildStdin,
+    handle: PidFd,
+    stdin: Option<std::process::ChildStdin>,
     stdout: ChildStdout,
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
 }
 
 impl Recorder {
@@ -65,12 +74,25 @@ impl Recorder {
                 ))
             })?;
 
-        let stdin = process.stdin.take().expect("piped stdin");
-        let mut stdout = process.stdout.take().expect("piped stdout");
+        let handle = PidFd::of_child(&mut process).map_err(BackendError::Io)?;
+        let stdin = process.stdin.take();
+        let stdout = process.stdout.take().expect("piped stdout");
+        let mut recorder = Self {
+            process,
+            handle,
+            stdin,
+            stdout,
+        };
 
         let mut hello = [0u8; 2];
-        if stdout.read_exact(&mut hello).is_err() {
-            let _ = process.wait();
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        if let Err(error) = recorder.read_by(&mut hello, deadline) {
+            if error.kind() == io::ErrorKind::TimedOut {
+                return Err(BackendError::Unsupported(format!(
+                    "audit helper did not start: {error}"
+                )));
+            }
+            let _ = recorder.handle.wait_exit(Some(deadline));
             return Err(BackendError::Unsupported(
                 "audit helper did not start; it needs CAP_BPF and CAP_PERFMON \
                  (grant them with `setcap cap_bpf,cap_perfmon+ep`, or run under a \
@@ -91,11 +113,11 @@ impl Recorder {
             )));
         }
 
-        Ok(Self {
-            process,
-            stdin,
-            stdout,
-        })
+        Ok(recorder)
+    }
+
+    fn read_by(&mut self, buf: &mut [u8], deadline: Instant) -> io::Result<()> {
+        Bounded::new(&mut self.stdout, &self.handle, deadline)?.read_exact(buf)
     }
 
     /// Tell the helper what to observe, and wait for it to confirm.
@@ -107,12 +129,16 @@ impl Recorder {
         let mut scope = [0u8; 12];
         scope[..4].copy_from_slice(&pid.to_le_bytes());
         scope[4..].copy_from_slice(&cgroup.to_le_bytes());
-        self.stdin.write_all(&scope).map_err(BackendError::Io)?;
-        self.stdin.flush().map_err(BackendError::Io)?;
+        let stdin = self.stdin.as_mut().expect("the helper is not stopped yet");
+        stdin.write_all(&scope).map_err(BackendError::Io)?;
+        stdin.flush().map_err(BackendError::Io)?;
 
         let mut ack = [0u8; 1];
-        self.stdout.read_exact(&mut ack).map_err(|_| {
-            BackendError::Unsupported("audit helper did not confirm the observation scope".into())
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        self.read_by(&mut ack, deadline).map_err(|error| {
+            BackendError::Unsupported(format!(
+                "audit helper did not confirm the observation scope: {error}"
+            ))
         })?;
         if ack[0] != ACK {
             return Err(BackendError::Unsupported(
@@ -122,13 +148,24 @@ impl Recorder {
         Ok(())
     }
 
-    /// Stop recording and collect the trace.
+    /// Stop recording and collect the trace. A helper that does not hand it all
+    /// over in time is killed, and the trace says that its end is missing.
     pub fn finish(mut self) -> Trace {
         // Closing stdin is the stop signal; the helper drains, writes its
         // summary, and exits.
-        drop(self.stdin);
-        let trace = read_frames(&mut self.stdout);
-        let _ = self.process.wait();
+        drop(self.stdin.take());
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        let (mut trace, complete) = match Bounded::new(&mut self.stdout, &self.handle, deadline) {
+            Ok(stdout) => read_frames(&mut BufReader::new(stdout)),
+            Err(_) => (Trace::new(Vec::new(), 0), false),
+        };
+        let ended = self.handle.reap_by(&mut self.process, deadline);
+        if !complete || ended.is_err() {
+            lose(
+                &mut trace,
+                "the audit helper did not hand over the end of the trace".into(),
+            );
+        }
         trace
     }
 }
@@ -148,28 +185,44 @@ pub fn record(mut recorder: Recorder, mut run: RunHandle) -> Result<(Exit, Trace
              be missed. Run `bailey doctor` for why."
         );
     }
-    wait_for_stop(pid)?;
-    recorder.observe(pid, cgroup)?;
-    resume(pid)?;
+    let released = wait_for_stop(pid)
+        .and_then(|()| recorder.observe(pid, cgroup))
+        .and_then(|()| resume(pid));
+    if let Err(error) = released {
+        let _ = run.kill();
+        let _ = run.wait();
+        return Err(error);
+    }
     let outcome = run.wait()?;
     let mut trace = recorder.finish();
+    note_timeout(&mut trace, &outcome);
     trace.usage = Some(outcome.usage);
-    note_timeout(&mut trace, outcome.exit);
     Ok((outcome.exit, trace))
 }
 
 /// Record a timeout as a loss of the trace, beside any the observer reported.
-pub(crate) fn note_timeout(trace: &mut Trace, exit: Exit) {
-    let Some(timeout) = exit.timed_out else {
+pub(crate) fn note_timeout(trace: &mut Trace, outcome: &Outcome) {
+    let Some(timeout) = outcome.exit.timed_out else {
         return;
     };
-    let cut = format!(
+    let mut cut = format!(
         "the run was ended by its timeout of {}, so nothing after that was recorded",
         describe_duration(timeout)
     );
+    if let Some(Reach::Target(reason)) = &outcome.timeout_reach {
+        cut.push_str(&format!(
+            "; the timeout reached the target process only, so processes it started may \
+             survive: {reason}"
+        ));
+    }
+    lose(trace, cut);
+}
+
+/// Add `what` to what the trace says it is missing.
+fn lose(trace: &mut Trace, what: String) {
     trace.loss = Some(match trace.loss.take() {
-        Some(loss) => format!("{loss}; {cut}"),
-        None => cut,
+        Some(loss) => format!("{loss}; {what}"),
+        None => what,
     });
 }
 
@@ -222,8 +275,10 @@ fn resume(pid: u32) -> Result<(), BackendError> {
     Ok(())
 }
 
-/// Read the helper's framed stream into a trace.
-fn read_frames(stream: &mut impl Read) -> Trace {
+/// Read the helper's framed stream into a trace, and say whether it reached the
+/// summary the helper ends with.
+fn read_frames(stream: &mut impl Read) -> (Trace, bool) {
+    let mut complete = false;
     let mut events = Vec::new();
     let mut dropped = 0u64;
     let mut record_buf = vec![0u8; size_of::<AccessRecord>()];
@@ -250,12 +305,13 @@ fn read_frames(stream: &mut impl Read) -> Trace {
                     break;
                 }
                 dropped += u64::from_le_bytes(lost);
+                complete = true;
             }
             _ => break,
         }
     }
 
-    Trace::new(events, dropped)
+    (Trace::new(events, dropped), complete)
 }
 
 fn locate_helper() -> Result<PathBuf, BackendError> {
@@ -377,11 +433,17 @@ pub fn run_unconfined(target: &Target) -> Result<(Exit, Trace), BackendError> {
     }
 
     let mut child = command.spawn().map_err(BackendError::Io)?;
+    let handle = PidFd::of_child(&mut child).map_err(BackendError::Io)?;
     let pid = child.id();
-    wait_for_stop(pid)?;
     // An unconfined run has no cgroup of its own to scope to.
-    recorder.observe(pid, NO_CGROUP)?;
-    resume(pid)?;
+    let released = wait_for_stop(pid)
+        .and_then(|()| recorder.observe(pid, NO_CGROUP))
+        .and_then(|()| resume(pid));
+    if let Err(error) = released {
+        let _ = handle.signal(libc::SIGKILL);
+        let _ = child.wait();
+        return Err(error);
+    }
     let status = child.wait().map_err(BackendError::Io)?;
     let mut trace = recorder.finish();
     // An unconfined run has no cgroup of its own, so there are no peaks to
@@ -400,7 +462,68 @@ pub fn run_unconfined(target: &Target) -> Result<(Exit, Trace), BackendError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::enforce::EnforceBackend;
     use crate::backend::probe::{HELPER_PATHS, HelperCheck};
+
+    /// A recorder whose helper is a shell script.
+    fn recorder(script: &str) -> Recorder {
+        let mut process = Command::new("sh")
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        Recorder {
+            handle: PidFd::of_child(&mut process).unwrap(),
+            stdin: process.stdin.take(),
+            stdout: process.stdout.take().unwrap(),
+            process,
+        }
+    }
+
+    #[test]
+    fn a_target_whose_observer_fails_is_ended() {
+        let backend = EnforceBackend {
+            stop_before_exec: true,
+            summary: crate::backend::enforce::Summary::Quiet,
+            ..EnforceBackend::default()
+        };
+        let target = Target {
+            program: "/bin/sleep".into(),
+            args: vec!["60".into()],
+            cwd: None,
+        };
+        let mut policy = crate::policy::Policy::default();
+        for dir in ["/usr", "/bin", "/lib", "/lib64"] {
+            policy.filesystem.push(crate::policy::FsRule {
+                path: dir.into(),
+                access: crate::policy::Access::READ | crate::policy::Access::EXECUTE,
+                at: None,
+            });
+        }
+        let run = backend.spawn(&policy, &target).unwrap();
+        let pid = run.pid();
+        assert!(record(recorder("printf wrong"), run).is_err());
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    }
+
+    #[test]
+    fn a_recorder_that_hangs_at_the_end_is_ended_and_the_loss_noted() {
+        let started = Instant::now();
+        let trace = recorder("exec sleep 60").finish();
+        assert!(started.elapsed() < HANDSHAKE_TIMEOUT * 2);
+        assert!(trace.loss.unwrap().contains("end of the trace"));
+    }
+
+    #[test]
+    fn a_recorder_that_dies_before_its_summary_leaves_a_noted_loss() {
+        let cut = recorder("exit 17").finish();
+        assert!(cut.loss.unwrap().contains("end of the trace"));
+        let whole = recorder(&format!(
+            "printf '\\{FRAME_SUMMARY:03o}\\0\\0\\0\\0\\0\\0\\0\\0'"
+        ));
+        assert_eq!(whole.finish().loss, None);
+    }
 
     #[test]
     fn the_no_helper_error_names_both_paths_and_why() {

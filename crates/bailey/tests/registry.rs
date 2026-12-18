@@ -663,6 +663,47 @@ fn a_run_goes_on_where_no_registry_directory_is_private() {
 }
 
 #[test]
+fn runs_are_found_in_every_registry_of_the_user() {
+    if !isolated() {
+        return;
+    }
+    let user = User::new();
+    let uid = 54322;
+    let shared = PathBuf::from(format!("/tmp/bailey-{uid}"));
+    let script = r#"
+        "$1" run --no-isolate -c bailey.toml --name one sleep 60 &
+        export XDG_RUNTIME_DIR="$PWD/runtime"
+        tries=0
+        until "$1" kill --signal 0 one 2>/dev/null; do
+            tries=$((tries + 1))
+            [ $tries -lt 100 ] || break
+            sleep 0.05
+        done
+        "$1" ps
+        "$1" run --no-isolate -c bailey.toml --name one true
+        echo "second: $?"
+        "$1" kill one
+        wait $!
+        echo "first: $?"
+    "#;
+    let output = Command::new("unshare")
+        .args(["--user", &format!("--map-user={uid}"), "sh", "-c", script])
+        .args(["sh", env!("CARGO_BIN_EXE_bailey")])
+        .current_dir(user.dir.path())
+        .env("HOME", user.path("home"))
+        .env_remove("XDG_RUNTIME_DIR")
+        .env_remove("BAILEY_SANDBOX")
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(&shared);
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(said.contains("sleep 60"), "{said}{}", stderr(&output));
+    assert!(stderr(&output).contains("already named `one`"), "{said}");
+    assert!(said.contains("second: 1"), "{said}");
+    assert!(said.contains("first: 137"), "{said}{}", stderr(&output));
+}
+
+#[test]
 fn the_registry_is_hidden_from_an_isolated_target() {
     if !isolated() {
         return;
@@ -674,8 +715,10 @@ fn the_registry_is_hidden_from_an_isolated_target() {
     ));
     let registry = user.registry();
     let script = format!(
-        "ls -a {0}; touch {0}/planted && echo planted; echo done",
-        registry.display()
+        "ls -a {0}; touch {0}/planted && echo planted; \
+         mv {1} {1}.old && echo moved; echo done",
+        registry.display(),
+        registry.parent().unwrap().display()
     );
     let output = user
         .bailey("run")
@@ -686,7 +729,29 @@ fn the_registry_is_hidden_from_an_isolated_target() {
     assert!(listing.contains("done"), "{listing}{}", stderr(&output));
     assert!(!listing.contains("one."), "{listing}");
     assert!(!listing.contains("planted"), "{listing}");
+    assert!(!listing.contains("moved"), "{listing}");
     user.assert_registry_empty();
+}
+
+#[test]
+fn the_registry_is_hidden_beneath_a_temporary_directory_on_disk() {
+    if !isolated() {
+        return;
+    }
+    let user = User::new();
+    user.configure(&format!(
+        "[resources]\ntmp_dir = \"{}\"\n",
+        user.path("runtime").display()
+    ));
+    let output = user
+        .bailey("run")
+        .args(["--name", "one", "sh", "-c", "ls -aR /tmp; echo done"])
+        .output()
+        .unwrap();
+    let listing = String::from_utf8_lossy(&output.stdout);
+    assert!(listing.contains("done"), "{listing}{}", stderr(&output));
+    assert!(listing.contains("bailey"), "{listing}");
+    assert!(!listing.contains("one."), "{listing}");
 }
 
 #[test]

@@ -84,6 +84,13 @@ impl AuditBackend {
                         .into(),
                 ));
             }
+            if self.timeout.is_some() {
+                return Err(BackendError::Command(
+                    "an unconfined audit takes no timeout, since nothing bounds \
+                     what it would have to end"
+                        .into(),
+                ));
+            }
             eprintln!(
                 "bailey: warning: auditing without confinement; the target runs \
                  with your full authority"
@@ -205,10 +212,10 @@ impl AuditBackend {
         let ended = run.wait()?;
         let outcome = supervisor.finish();
         let mut trace = Trace::new(outcome.events, outcome.dropped);
-        trace.usage = Some(ended.usage);
         trace.observer = Observer::Seccomp;
         trace.loss = outcome.loss;
-        audit_helper::note_timeout(&mut trace, ended.exit);
+        audit_helper::note_timeout(&mut trace, &ended);
+        trace.usage = Some(ended.usage);
         Ok((ended.exit, trace))
     }
 }

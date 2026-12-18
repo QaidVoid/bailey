@@ -37,6 +37,9 @@ const NAME_LIMIT: usize = 64;
 /// The highest suffix tried for a name derived from the target.
 const SUFFIX_LIMIT: u32 = 999;
 
+/// How much of a run's command line its record keeps, in bytes.
+const COMMAND_LIMIT: usize = 64 * 1024;
+
 /// The largest record worth reading.
 const RECORD_LIMIT: u64 = 4 * 1024 * 1024;
 
@@ -76,7 +79,8 @@ pub struct Record {
     pub owner: Process,
     /// When the run was registered, in seconds since the Unix epoch.
     pub started: u64,
-    /// The target and its arguments.
+    /// The target and its arguments, ending in `...` where they were too long
+    /// to keep.
     pub command: Vec<String>,
     /// The directory the run was started from.
     pub cwd: String,
@@ -103,15 +107,42 @@ pub(crate) fn unix_time(at: SystemTime) -> u64 {
         .map_or(0, |since| since.as_secs())
 }
 
-/// Every directory a registry may be in, preferred first.
-pub(crate) fn candidates() -> Vec<PathBuf> {
-    let shared = PathBuf::from(format!("/tmp/bailey-{}", unsafe { libc::geteuid() }));
+/// The user's runtime directories that are private to them, preferred first.
+///
+/// The session's is found without `XDG_RUNTIME_DIR` too, so a run started from
+/// cron and one started from a session share a registry.
+fn runtime_dirs() -> impl Iterator<Item = PathBuf> {
+    let session = PathBuf::from(format!("/run/user/{}", unsafe { libc::geteuid() }));
     runtime_dir_host()
-        .map(|runtime| runtime.join("bailey"))
         .into_iter()
-        .chain([shared])
-        .map(|parent| parent.join("runs"))
+        .chain(Some(session).filter(|dir| private(dir)))
+}
+
+fn shared() -> PathBuf {
+    PathBuf::from(format!("/tmp/bailey-{}", unsafe { libc::geteuid() }))
+}
+
+/// Every directory that is bailey's own to keep a registry in, whatever
+/// environment the run that uses it was started from.
+pub(crate) fn reserved() -> Vec<PathBuf> {
+    runtime_dirs()
+        .map(|runtime| runtime.join("bailey"))
+        .chain([shared()])
         .collect()
+}
+
+/// Every directory this process may keep a registry in, preferred first.
+fn candidates() -> impl Iterator<Item = PathBuf> {
+    runtime_dirs()
+        .take(1)
+        .map(|runtime| runtime.join("bailey"))
+        .chain([shared()])
+        .map(|parent| parent.join("runs"))
+}
+
+/// Every registry this user has runs in.
+fn existing() -> impl Iterator<Item = PathBuf> {
+    candidates().filter(|dir| dir.parent().is_some_and(private) && private(dir))
 }
 
 /// The directory this user's runs are registered in, created if needed.
@@ -138,6 +169,10 @@ fn make_private(dir: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+fn private(dir: &Path) -> bool {
+    check_private(dir).is_ok()
 }
 
 fn check_private(dir: &Path) -> io::Result<()> {
@@ -187,6 +222,24 @@ fn derived_name(program: &Path) -> String {
     if name.is_empty() { "run".into() } else { name }
 }
 
+/// The arguments of `command` that fit in a record.
+fn abridged(command: &[String]) -> Vec<String> {
+    let mut room = COMMAND_LIMIT;
+    let mut kept: Vec<String> = command
+        .iter()
+        .take_while(|argument| {
+            let left = room.checked_sub(argument.len() + 1);
+            room = left.unwrap_or(0);
+            left.is_some()
+        })
+        .cloned()
+        .collect();
+    if kept.len() < command.len() {
+        kept.push("...".into());
+    }
+    kept
+}
+
 /// A run's hold on its name.
 ///
 /// Dropping it in the process that took it removes the record. A copy that a
@@ -200,9 +253,12 @@ pub struct Claim {
 
 impl Claim {
     /// Claim `name` in `dir` for a run of `command`, or return `None` when a
-    /// live run holds it.
+    /// live run holds it there or in another registry of this user.
     pub fn named(dir: &Path, name: &str, command: &[String]) -> io::Result<Option<Self>> {
         check_name(name).map_err(io::Error::other)?;
+        if existing().any(|other| other != dir && live(&other, name).is_some()) {
+            return Ok(None);
+        }
         let Some(lock) = take(&lock_path(dir, name), || {})? else {
             return Ok(None);
         };
@@ -214,7 +270,7 @@ impl Claim {
                 name: name.to_owned(),
                 owner: Process::of(&PidFd::open(std::process::id())?)?,
                 started: unix_time(SystemTime::now()),
-                command: command.to_vec(),
+                command: abridged(command),
                 cwd: std::env::current_dir()
                     .unwrap_or_default()
                     .to_string_lossy()
@@ -398,30 +454,21 @@ pub enum Refusal {
 
 /// Every live run of this user, by name.
 pub fn list() -> io::Result<Vec<Live>> {
-    let Some(dir) = existing_directory() else {
-        return Ok(Vec::new());
-    };
-    let mut names: Vec<String> = fs::read_dir(&dir)?
-        .filter_map(|entry| {
-            let file = entry.ok()?.file_name();
-            Some(file.to_str()?.strip_suffix(".lock")?.to_owned())
-        })
-        .collect();
-    names.sort();
-    Ok(names.iter().filter_map(|name| live(&dir, name)).collect())
+    let mut runs = Vec::new();
+    for dir in existing() {
+        for entry in fs::read_dir(&dir)? {
+            let file = entry?.file_name();
+            let name = file.to_str().and_then(|file| file.strip_suffix(".lock"));
+            runs.extend(name.and_then(|name| live(&dir, name)));
+        }
+    }
+    runs.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(runs)
 }
 
 /// The live run called `name`, if there is one.
 pub fn find(name: &str) -> Option<Live> {
-    live(&existing_directory()?, name)
-}
-
-fn existing_directory() -> Option<PathBuf> {
-    candidates().into_iter().find(|dir| {
-        dir.parent()
-            .is_some_and(|parent| check_private(parent).is_ok())
-            && check_private(dir).is_ok()
-    })
+    existing().find_map(|dir| live(&dir, name))
 }
 
 fn live(dir: &Path, name: &str) -> Option<Live> {
@@ -429,7 +476,7 @@ fn live(dir: &Path, name: &str) -> Option<Live> {
     let record = read_record(&record_path(dir, name))?;
     let lock = open_plain(&lock_path(dir, name)).ok()?;
     let owner = PidFd::open(record.owner.pid).ok()?;
-    if !holds(record.owner.pid, &lock).ok()? {
+    if !runs_this_program(record.owner.pid) || !holds(record.owner.pid, &lock).ok()? {
         return None;
     }
     (Process::of(&owner).ok()? == record.owner).then(|| Live {
@@ -456,6 +503,26 @@ fn read_record(path: &Path) -> Option<Record> {
         return None;
     }
     serde_json::from_slice(&text).ok()
+}
+
+/// Whether process `pid` runs the program this process runs.
+///
+/// Other programs lock files too, and a target that can write one can move it
+/// into the registry to have its holder taken for the owner of a run. A program
+/// of the same file name counts, so that replacing bailey does not hide the
+/// runs it had started.
+fn runs_this_program(pid: u32) -> bool {
+    let program = |process: &str| {
+        let exe = PathBuf::from(format!("/proc/{process}/exe"));
+        let file = fs::metadata(&exe).ok()?;
+        let name = fs::read_link(&exe).ok()?.file_name()?.to_str()?.to_owned();
+        let name = name.strip_suffix(" (deleted)").unwrap_or(&name).to_owned();
+        Some(((file.dev(), file.ino()), name))
+    };
+    match (program("self"), program(&pid.to_string())) {
+        (Some(ours), Some(theirs)) => ours.0 == theirs.0 || ours.1 == theirs.1,
+        _ => false,
+    }
 }
 
 /// Whether process `pid` has the file open and exclusively locked.
@@ -518,8 +585,9 @@ impl Live {
     /// Hold a process the record names, once it is shown to descend from the
     /// owner.
     ///
-    /// Each process on the way up is held before its parent is read, and all
-    /// are seen alive at the end, so none can have been replaced in between.
+    /// Each process on the way up is held, seen to still have the parent it
+    /// was followed to, and then seen alive, so none can have been replaced in
+    /// between.
     fn verify(&self, named: &Process) -> Result<Descendant, Refusal> {
         let mut lineage: Vec<(u32, PidFd)> = Vec::new();
         let mut pid = named.pid;
@@ -537,6 +605,12 @@ impl Live {
             }
             lineage.push((pid, handle));
             pid = stat.parent;
+        }
+        let parents = lineage.iter().skip(1).map(|(pid, _)| *pid);
+        for ((child, _), parent) in lineage.iter().zip(parents.chain([pid])) {
+            if stat(*child).map_err(|_| Refusal::Gone)?.parent != parent {
+                return Err(Refusal::Gone);
+            }
         }
         for handle in lineage
             .iter()
@@ -960,6 +1034,39 @@ mod tests {
         claimed.write(&record).unwrap();
         assert!(live(dir.path(), "one").is_none());
         end(child);
+    }
+
+    #[test]
+    fn a_file_another_program_locked_makes_no_run() {
+        let dir = registry();
+        let claimed = claim(dir.path(), "one").unwrap();
+        let holder = Command::new("sleep")
+            .arg("60")
+            .stdin(claimed.lock.try_clone().unwrap())
+            .spawn()
+            .unwrap();
+        let mut record = claimed.record.clone();
+        record.owner = identify(holder.id());
+        claimed.write(&record).unwrap();
+        assert!(holds(holder.id(), &claimed.lock).unwrap());
+        assert!(live(dir.path(), "one").is_none());
+        end(holder);
+    }
+
+    #[test]
+    fn a_command_line_too_long_to_keep_is_cut_and_the_run_stays_listed() {
+        let dir = registry();
+        let short = ["sh".to_owned(), "-c".to_owned(), "true".to_owned()];
+        assert_eq!(abridged(&short), short);
+        for command in [
+            [&short[..], &vec!["\u{1}".repeat(100_000); 50]].concat(),
+            [&short[..], &vec![String::new(); 2_000_000]].concat(),
+        ] {
+            let _claimed = Claim::named(dir.path(), "one", &command).unwrap().unwrap();
+            let kept = live(dir.path(), "one").unwrap().record.command;
+            assert_eq!(kept[..3], short);
+            assert_eq!(kept.last().unwrap(), "...");
+        }
     }
 
     #[test]

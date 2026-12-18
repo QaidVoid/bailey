@@ -1218,6 +1218,14 @@ fn timed_out_audit_reported(observer: &str) {
             .is_some_and(|loss| loss.contains("timeout of 2s")),
         "{trace}"
     );
+    let has_cgroup = !trace["usage"]
+        .to_string()
+        .contains("no cgroup for this run");
+    assert_eq!(
+        stderr.contains("reached the target process only"),
+        !has_cgroup,
+        "{stderr}{trace}"
+    );
 }
 
 #[test]

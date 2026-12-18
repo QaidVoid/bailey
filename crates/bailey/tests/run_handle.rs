@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use bailey::backend::Target;
 use bailey::backend::enforce::{EnforceBackend, Reach, RunHandle, Summary};
-use bailey::policy::{Access, FsRule, Policy};
+use bailey::policy::{Access, FsRule, Policy, PortForward};
 
 /// The system paths a dynamically linked program loads through, and `extra`.
 fn policy(extra: Option<&Path>) -> Policy {
@@ -149,7 +149,9 @@ fn an_isolated_run_is_handed_over_while_its_target_runs() {
         started.elapsed() < Duration::from_secs(1),
         "the spawn returned only once the target had ended"
     );
-    let line = fs::read_to_string(format!("/proc/{}/cmdline", run.pid())).unwrap();
+    let shown = || fs::read_to_string(format!("/proc/{}/cmdline", run.pid())).unwrap();
+    wait_until("the target shows its command line", || !shown().is_empty());
+    let line = shown();
     assert!(line.starts_with("/bin/sh\0-c\0sleep 1"), "{line:?}");
     let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", run.pidfd().as_raw_fd()));
     assert!(
@@ -284,6 +286,63 @@ fn a_target_that_ends_before_its_timeout_is_unaffected() {
             .exit;
         assert_eq!((exit.code, exit.timed_out), (5, None));
     }
+}
+
+#[test]
+fn a_target_cannot_be_held_under_isolation() {
+    let mut backend = backend(true);
+    backend.stop_before_exec = true;
+    let error = backend.spawn(&policy(None), &shell("exit 0")).err();
+    assert!(error.unwrap().to_string().contains("cannot be held"));
+}
+
+#[test]
+fn a_caller_that_ignores_child_exits_still_gets_the_status() {
+    let dir = tempfile::tempdir().unwrap();
+    for isolate in modes() {
+        let flag = if isolate { "--isolate" } else { "--no-isolate" };
+        let script = r#"trap "" CHLD; "$@"; echo "status $?""#;
+        let output = Command::new("sh")
+            .args([
+                "-c",
+                script,
+                "sh",
+                env!("CARGO_BIN_EXE_bailey"),
+                "run",
+                flag,
+            ])
+            .args(["/bin/sh", "-c", "exit 7"])
+            .current_dir(dir.path())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(said.contains("status 7"), "isolated: {isolate}, {said}");
+    }
+}
+
+#[test]
+fn a_finished_run_stops_carrying_its_forwards() {
+    if !bailey::backend::isolation::available() {
+        common::skip("needs user namespaces");
+        return;
+    }
+    let threads = || {
+        fs::read_dir("/proc/self/task")
+            .unwrap()
+            .filter_map(|task| fs::read_to_string(task.ok()?.path().join("comm")).ok())
+            .filter(|name| name.trim_end() == "bailey-forward")
+            .count()
+    };
+    let mut policy = policy(None);
+    policy.forwards.push(PortForward {
+        port: 4100,
+        host_port: 4100,
+    });
+    let mut run = backend(true).spawn(&policy, &shell("sleep 0.3")).unwrap();
+    wait_until("the forward is served", || threads() == 1);
+    run.wait().unwrap();
+    wait_until("the forward has stopped", || threads() == 0);
 }
 
 #[test]

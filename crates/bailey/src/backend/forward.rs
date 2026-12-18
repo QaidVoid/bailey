@@ -152,8 +152,14 @@ impl ForwardGuard {
                 continue;
             };
             let host_port = *host_port;
-            thread::spawn(move || {
-                for client in acceptor.incoming().flatten() {
+            let carrier = thread::Builder::new().name("bailey-forward".into());
+            let _ = carrier.spawn(move || {
+                for client in acceptor.incoming() {
+                    let client = match client {
+                        Ok(client) => client,
+                        Err(error) if error.raw_os_error() == Some(libc::EINVAL) => return,
+                        Err(_) => continue,
+                    };
                     let Ok(service) = TcpStream::connect((Ipv4Addr::LOCALHOST, host_port)) else {
                         // No host service on this port right now. The client
                         // sees a closed connection instead of a hang, which
@@ -163,6 +169,15 @@ impl ForwardGuard {
                     pump(client, service, idle);
                 }
             });
+        }
+    }
+}
+
+impl Drop for ForwardGuard {
+    /// Stop accepting, which ends the threads [`Self::serve`] started.
+    fn drop(&mut self) {
+        for (listener, _) in &self.listeners {
+            unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) };
         }
     }
 }
