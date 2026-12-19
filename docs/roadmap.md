@@ -47,6 +47,9 @@ the detail.
 - **One TCP port at a time.** A `[[forward]]` entry carries a host port onto
   the sandbox's own loopback, so a tool that dials a local daemon reaches it
   while the network namespace keeps refusing everything else.
+- **A workspace you agree to.** With `--overlay`, a run works on a project
+  copy-on-write. Its changes are listed when it ends, and are committed, dropped,
+  or kept for `bailey changes`. A commit is refused where the project changed too.
 - **HTTP egress held to named requests.** A `broker = "builtin"` run grants
   tunnels to hosts the `[[http.allow]]` rules open, refuses the rest with the
   deciding rule named in the refusal, terminates the TLS of intercepted hosts

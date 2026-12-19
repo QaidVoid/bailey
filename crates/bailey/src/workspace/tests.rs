@@ -1,0 +1,1125 @@
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+
+use super::commit::{apply, conflicts};
+use super::layer::Refusal;
+use super::*;
+use crate::policy::{FuseMount, SocketRelay};
+use std::os::fd::AsRawFd;
+
+/// A project and the upper directory of an overlay over it.
+struct Fixture {
+    dir: tempfile::TempDir,
+    baseline: Baseline,
+}
+
+impl Fixture {
+    /// Lay out a project, then note it as a run that starts now does.
+    fn new(lay_out: impl FnOnce(&Path)) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for name in ["project", "upper"] {
+            fs::create_dir(root.join(name)).unwrap();
+            mode(&root.join(name), 0o755);
+        }
+        let project = root.join("project");
+        lay_out(&project);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        Self {
+            baseline: Baseline::of(&project).unwrap(),
+            dir,
+        }
+    }
+
+    fn project(&self, path: &str) -> PathBuf {
+        self.baseline.project.join(path)
+    }
+
+    fn upper(&self, path: &str) -> PathBuf {
+        self.dir.path().join("upper").join(path)
+    }
+
+    fn write(&self, path: &str, text: &str) {
+        let path = self.upper(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn delete(&self, path: &str) {
+        let path = self.upper(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let name = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mknod(name.as_ptr(), libc::S_IFCHR, 0) }, 0);
+    }
+
+    fn files(&self) -> File {
+        open_directory(&self.upper("")).unwrap()
+    }
+
+    fn changes(&self, denied: &[&str]) -> ChangeSet {
+        let denied: Vec<PathBuf> = denied.iter().map(PathBuf::from).collect();
+        let mut changes = ChangeSet::read(&self.files(), &denied).unwrap();
+        self.compare(&mut changes);
+        changes
+    }
+
+    fn compare(&self, changes: &mut ChangeSet) {
+        let project = open_directory(&self.baseline.project).unwrap();
+        changes
+            .compare(Some(&project), &self.files(), &self.baseline)
+            .unwrap();
+    }
+
+    fn conflicts(&self, changes: &ChangeSet) -> Vec<String> {
+        let project = open_project(&self.baseline).unwrap();
+        conflicts(&project, &self.baseline, changes, &self.files())
+            .unwrap()
+            .into_iter()
+            .map(|conflict| conflict.path.display().to_string())
+            .collect()
+    }
+
+    fn apply(&self, changes: &ChangeSet) {
+        assert_eq!(self.conflicts(changes), [""; 0]);
+        let project = open_project(&self.baseline).unwrap();
+        apply(&project, changes, &self.files(), "x", &mut Vec::new()).unwrap();
+    }
+
+    fn read(&self, path: &str) -> String {
+        fs::read_to_string(self.project(path)).unwrap()
+    }
+}
+
+fn mode(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Make the entry at `path` what overlayfs makes of a directory that was
+/// removed and made again.
+fn replacing(changes: &mut ChangeSet, path: &str) {
+    named(changes, path).kind = Kind::Directory { replaces: true };
+}
+
+fn named<'a>(changes: &'a mut ChangeSet, path: &str) -> &'a mut Entry {
+    let mut entries = changes.entries.iter_mut();
+    entries.find(|entry| entry.path == Path::new(path)).unwrap()
+}
+
+fn listed(changes: &ChangeSet) -> Vec<(String, Difference)> {
+    changes
+        .differing()
+        .map(|entry| (entry.path.display().to_string(), entry.difference.unwrap()))
+        .collect()
+}
+
+fn is_root() -> bool {
+    unsafe { libc::geteuid() == 0 }
+}
+
+#[test]
+fn the_summary_lists_each_kind() {
+    let fixture = Fixture::new(|project| {
+        fs::write(project.join("a"), "a").unwrap();
+        fs::write(project.join("b"), "b").unwrap();
+    });
+    fixture.write("a", "changed");
+    fixture.delete("b");
+    fixture.write("c", "new");
+    let changes = fixture.changes(&[]);
+    assert_eq!(
+        listed(&changes),
+        [
+            ("a".into(), Difference::Modified),
+            ("b".into(), Difference::Deleted),
+            ("c".into(), Difference::Added)
+        ]
+    );
+    assert_eq!(changes.counts(), "1 added, 1 modified, 1 deleted");
+}
+
+#[test]
+fn an_unchanged_copy_is_not_reported() {
+    let fixture = Fixture::new(|project| {
+        fs::write(project.join("a"), "a").unwrap();
+        symlink("a", project.join("link")).unwrap();
+        fs::create_dir(project.join("dir")).unwrap();
+    });
+    fs::copy(fixture.project("a"), fixture.upper("a")).unwrap();
+    symlink("a", fixture.upper("link")).unwrap();
+    fs::create_dir(fixture.upper("dir")).unwrap();
+    assert_eq!(listed(&fixture.changes(&[])), []);
+}
+
+#[test]
+fn a_mode_change_is_modified() {
+    let fixture = Fixture::new(|project| {
+        fs::write(project.join("a"), "a").unwrap();
+        fs::create_dir(project.join("dir")).unwrap();
+    });
+    fixture.write("a", "a");
+    mode(&fixture.upper("a"), 0o700);
+    fs::create_dir(fixture.upper("dir")).unwrap();
+    mode(&fixture.upper("dir"), 0o500);
+    mode(&fixture.upper(""), 0o750);
+    let changes = fixture.changes(&[]);
+    assert_eq!(
+        listed(&changes),
+        [
+            ("".into(), Difference::Modified),
+            ("a".into(), Difference::Modified),
+            ("dir".into(), Difference::Modified)
+        ]
+    );
+    fixture.apply(&changes);
+    for (path, expected) in [("", 0o750), ("a", 0o700), ("dir", 0o500)] {
+        let meta = fs::metadata(fixture.project(path)).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, expected, "{path}");
+    }
+}
+
+#[test]
+fn a_deletion_of_a_missing_path_is_dropped() {
+    let fixture = Fixture::new(|_| {});
+    fixture.delete("gone");
+    let changes = fixture.changes(&[]);
+    assert_eq!(listed(&changes), []);
+    fixture.apply(&changes);
+}
+
+#[test]
+fn an_escaping_symlink_is_flagged() {
+    let fixture = Fixture::new(|_| {});
+    fs::create_dir(fixture.upper("dir")).unwrap();
+    for (at, to, escapes) in [
+        ("absolute", "/etc/passwd", true),
+        ("above", "../other", true),
+        ("dir/above", "x/../../../other", true),
+        ("inside", "dir/x", false),
+        ("dir/inside", "../inside", false),
+    ] {
+        symlink(to, fixture.upper(at)).unwrap();
+        let marks = named(&mut fixture.changes(&[]), at).marks();
+        assert_eq!(!marks.is_empty(), escapes, "{at}: {marks:?}");
+    }
+}
+
+#[test]
+fn a_named_pipe_is_not_committable() {
+    let fixture = Fixture::new(|_| {});
+    nix::unistd::mkfifo(&fixture.upper("pipe"), nix::sys::stat::Mode::S_IRWXU).unwrap();
+    fixture.write("file", "x");
+    let mut changes = fixture.changes(&[]);
+    assert_eq!(
+        named(&mut changes, "pipe").refusal,
+        Some(Refusal::Unsupported)
+    );
+    fixture.apply(&changes);
+    assert!(!fixture.project("pipe").exists());
+    assert_eq!(fixture.read("file"), "x");
+}
+
+#[test]
+fn a_mode_000_directory_is_not_committable() {
+    if is_root() {
+        return;
+    }
+    let fixture = Fixture::new(|project| {
+        fs::create_dir(project.join("out")).unwrap();
+        fs::write(project.join("out/kept"), "kept").unwrap();
+    });
+    fixture.write("out/new", "x");
+    mode(&fixture.upper("out"), 0);
+    let mut changes = fixture.changes(&[]);
+    mode(&fixture.upper("out"), 0o700);
+    let refusal = named(&mut changes, "out").refusal.clone();
+    assert!(matches!(refusal, Some(Refusal::Unreadable(_))));
+    fixture.apply(&changes);
+    assert_eq!(fixture.read("out/kept"), "kept");
+    assert!(!fixture.project("out/new").exists());
+}
+
+#[test]
+fn an_unreadable_file_is_not_committable() {
+    if is_root() {
+        return;
+    }
+    let fixture = Fixture::new(|project| fs::write(project.join("a"), "a").unwrap());
+    fixture.write("a", "changed");
+    mode(&fixture.upper("a"), 0);
+    let changes = fixture.changes(&[]);
+    assert!(changes.listing(LISTED).contains("cannot be committed"));
+    fixture.apply(&changes);
+    assert_eq!(fixture.read("a"), "a");
+}
+
+#[test]
+fn an_unreadable_replacing_directory_removes_nothing() {
+    let fixture = Fixture::new(|project| {
+        fs::create_dir_all(project.join("build/deep")).unwrap();
+        fs::write(project.join("build/deep/old"), "old").unwrap();
+    });
+    fixture.write("build/deep/old", "new");
+    fixture.write("build/other", "new");
+    let mut changes = ChangeSet::read(&fixture.files(), &[]).unwrap();
+    replacing(&mut changes, "build");
+    named(&mut changes, "build/deep/old").refusal = Some(Refusal::Unreadable("no".into()));
+    changes.refuse(&[]);
+    fixture.compare(&mut changes);
+    assert!(named(&mut changes, "build").refusal.is_some());
+    assert!(named(&mut changes, "build/other").refusal.is_some());
+    fixture.apply(&changes);
+    assert_eq!(fixture.read("build/deep/old"), "old");
+    assert!(!fixture.project("build/other").exists());
+}
+
+#[test]
+fn an_entry_beneath_a_denied_path_is_refused() {
+    let fixture = Fixture::new(|_| {});
+    fixture.write("secrets/keys", "x");
+    fixture.write("open", "x");
+    let changes = fixture.changes(&["secrets"]);
+    let refused: Vec<_> = changes.refused().map(|entry| entry.path.clone()).collect();
+    assert_eq!(refused, ["secrets", "secrets/keys"].map(PathBuf::from));
+    fixture.apply(&changes);
+    assert!(!fixture.project("secrets").exists());
+    assert_eq!(fixture.read("open"), "x");
+}
+
+#[test]
+fn removing_a_directory_holding_a_denied_path_is_refused() {
+    let lay_out = |project: &Path| {
+        fs::create_dir(project.join("etc")).unwrap();
+        fs::write(project.join("etc/secret"), "secret").unwrap();
+    };
+    let deleted = Fixture::new(lay_out);
+    deleted.delete("etc");
+    let a_file = Fixture::new(lay_out);
+    a_file.write("etc", "now a file");
+    for fixture in [deleted, a_file] {
+        let changes = fixture.changes(&["etc/secret"]);
+        assert_eq!(changes.refused().count(), 1);
+        fixture.apply(&changes);
+        assert_eq!(fixture.read("etc/secret"), "secret");
+    }
+    let replaced = Fixture::new(lay_out);
+    replaced.write("etc/new", "x");
+    let mut changes = ChangeSet::read(&replaced.files(), &[]).unwrap();
+    replacing(&mut changes, "etc");
+    changes.refuse(&["etc/secret".into()]);
+    replaced.compare(&mut changes);
+    assert_eq!(changes.refused().count(), 2);
+    replaced.apply(&changes);
+    assert_eq!(replaced.read("etc/secret"), "secret");
+    assert!(!replaced.project("etc/new").exists());
+}
+
+#[test]
+fn a_long_summary_keeps_its_marked_entries() {
+    let fixture = Fixture::new(|_| {});
+    for number in 0..50 {
+        fixture.write(&format!("file{number:02}"), "x");
+    }
+    symlink("/etc/passwd", fixture.upper("z")).unwrap();
+    let changes = fixture.changes(&[]);
+    let text = changes.listing(LISTED);
+    assert_eq!(text.lines().count(), LISTED + 1);
+    assert!(text.contains("z -> /etc/passwd  (points outside the project)"));
+    assert!(text.contains("and 11 more"), "{text}");
+    assert_eq!(changes.listing(usize::MAX).lines().count(), 51);
+}
+
+#[test]
+fn names_cannot_write_to_the_terminal() {
+    assert_eq!(shown(Path::new("a b/ü")), "a b/ü");
+    assert_eq!(shown(Path::new("a\u{1b}[2J")), "\"a\\u{1b}[2J\"");
+    assert_eq!(shown(Path::new("")), ".");
+}
+
+#[test]
+fn a_concurrent_edit_conflicts() {
+    let fixture = Fixture::new(|project| fs::write(project.join("main.c"), "a").unwrap());
+    fixture.write("main.c", "theirs");
+    let changes = fixture.changes(&[]);
+    fs::write(fixture.project("main.c"), "mine").unwrap();
+    assert_eq!(fixture.conflicts(&changes), ["main.c"]);
+}
+
+#[test]
+fn an_untouched_neighbour_does_not_conflict() {
+    let fixture = Fixture::new(|project| {
+        fs::create_dir(project.join("src")).unwrap();
+        fs::write(project.join("src/a.c"), "a").unwrap();
+        fs::write(project.join("src/b.c"), "b").unwrap();
+    });
+    fixture.write("src/b.c", "changed");
+    fixture.write("src/c.c", "new");
+    let changes = fixture.changes(&[]);
+    fs::write(fixture.project("src/a.c"), "mine").unwrap();
+    fs::write(fixture.project("src/d.c"), "mine").unwrap();
+    fixture.apply(&changes);
+    assert_eq!(fixture.read("src/a.c"), "mine");
+    assert_eq!(fixture.read("src/b.c"), "changed");
+    assert_eq!(fixture.read("src/c.c"), "new");
+}
+
+#[test]
+fn an_edit_beneath_a_deleted_directory_conflicts() {
+    let fixture = Fixture::new(|project| {
+        fs::create_dir(project.join("docs")).unwrap();
+        fs::write(project.join("docs/intro.md"), "a").unwrap();
+    });
+    fixture.delete("docs");
+    let changes = fixture.changes(&[]);
+    fs::write(fixture.project("docs/intro.md"), "mine").unwrap();
+    assert_eq!(fixture.conflicts(&changes), ["docs/intro.md"]);
+}
+
+#[test]
+fn a_copied_up_entry_whose_real_path_is_gone_conflicts() {
+    let fixture = Fixture::new(|project| fs::write(project.join("notes.md"), "a").unwrap());
+    fixture.write("notes.md", "theirs");
+    let mut changes = fixture.changes(&[]);
+    named(&mut changes, "notes.md").copied = true;
+    fs::remove_file(fixture.project("notes.md")).unwrap();
+    fixture.compare(&mut changes);
+    assert_eq!(fixture.conflicts(&changes), ["notes.md"]);
+}
+
+#[test]
+fn a_moved_entry_does_not_conflict_where_nothing_was() {
+    let fixture = Fixture::new(|project| fs::write(project.join("old"), "a").unwrap());
+    fixture.write("new/name", "a");
+    let mut changes = fixture.changes(&[]);
+    named(&mut changes, "new/name").copied = true;
+    fixture.compare(&mut changes);
+    fs::write(fixture.project("beside"), "later").unwrap();
+    assert_eq!(fixture.conflicts(&changes), [""; 0]);
+}
+
+#[test]
+fn a_symlink_becomes_a_directory() {
+    let fixture = Fixture::new(|project| {
+        fs::create_dir(project.join("real")).unwrap();
+        symlink("real", project.join("alias")).unwrap();
+    });
+    fixture.write("alias/child", "x");
+    let mut changes = ChangeSet::read(&fixture.files(), &[]).unwrap();
+    replacing(&mut changes, "alias");
+    fixture.compare(&mut changes);
+    assert_eq!(
+        named(&mut changes, "alias/child").difference,
+        Some(Difference::Added)
+    );
+    assert_eq!(fixture.conflicts(&changes), [""; 0]);
+    fixture.apply(&changes);
+    assert_eq!(fixture.read("alias/child"), "x");
+    assert_eq!(fs::read_dir(fixture.project("real")).unwrap().count(), 0);
+}
+
+#[test]
+fn a_symlinked_parent_conflicts() {
+    let fixture = Fixture::new(|project| fs::create_dir(project.join("out")).unwrap());
+    fixture.write("out/log", "theirs");
+    let changes = fixture.changes(&[]);
+    let outside = tempfile::tempdir().unwrap();
+    fs::remove_dir(fixture.project("out")).unwrap();
+    symlink(outside.path(), fixture.project("out")).unwrap();
+    assert!(fixture.conflicts(&changes).contains(&"out/log".to_owned()));
+    assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn an_unreadable_real_entry_beneath_a_deletion_conflicts() {
+    if is_root() {
+        return;
+    }
+    let fixture = Fixture::new(|project| {
+        fs::create_dir_all(project.join("docs/closed")).unwrap();
+        mode(&project.join("docs/closed"), 0);
+    });
+    fixture.delete("docs");
+    let changes = fixture.changes(&[]);
+    assert_eq!(fixture.conflicts(&changes), ["docs/closed"]);
+    mode(&fixture.project("docs/closed"), 0o700);
+}
+
+#[test]
+fn a_replaced_project_is_refused() {
+    let fixture = Fixture::new(|_| {});
+    let project = fixture.baseline.project.clone();
+    fs::rename(&project, project.with_file_name("moved")).unwrap();
+    fs::create_dir(&project).unwrap();
+    let error = open_project(&fixture.baseline).unwrap_err().to_string();
+    assert!(error.contains("another directory"), "{error}");
+}
+
+#[test]
+fn an_opaque_directory_replaces_the_original() {
+    let fixture = Fixture::new(|project| {
+        fs::create_dir_all(project.join("build/deep")).unwrap();
+        fs::write(project.join("build/deep/old"), "old").unwrap();
+        fs::write(project.join("build/same"), "same").unwrap();
+    });
+    fixture.write("build/same", "same");
+    let mut changes = ChangeSet::read(&fixture.files(), &[]).unwrap();
+    replacing(&mut changes, "build");
+    fixture.compare(&mut changes);
+    assert!(changes.listing(LISTED).contains("build/  (replaced)"));
+    fixture.apply(&changes);
+    let left: Vec<_> = fs::read_dir(fixture.project("build"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["same"]);
+    assert_eq!(fixture.read("build/same"), "same");
+}
+
+#[test]
+fn a_file_becomes_a_directory() {
+    let fixture = Fixture::new(|project| fs::write(project.join("a"), "a").unwrap());
+    fixture.write("a/inner", "x");
+    let mut changes = ChangeSet::read(&fixture.files(), &[]).unwrap();
+    replacing(&mut changes, "a");
+    fixture.compare(&mut changes);
+    fixture.apply(&changes);
+    assert_eq!(fixture.read("a/inner"), "x");
+}
+
+#[test]
+fn a_directory_becomes_a_file() {
+    let fixture = Fixture::new(|project| {
+        fs::create_dir(project.join("a")).unwrap();
+        fs::write(project.join("a/inner"), "x").unwrap();
+    });
+    fixture.write("a", "now a file");
+    fixture.apply(&fixture.changes(&[]));
+    assert_eq!(fixture.read("a"), "now a file");
+}
+
+#[test]
+fn a_deleted_directory_is_removed_without_following_links() {
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("kept"), "kept").unwrap();
+    let fixture = Fixture::new(|project| {
+        fs::create_dir_all(project.join("docs/closed")).unwrap();
+        fs::write(project.join("docs/closed/file"), "x").unwrap();
+        symlink(outside.path(), project.join("docs/link")).unwrap();
+        mode(&project.join("docs/closed"), 0o500);
+    });
+    fixture.delete("docs");
+    fixture.apply(&fixture.changes(&[]));
+    assert!(!fixture.project("docs").exists());
+    assert_eq!(
+        fs::read_to_string(outside.path().join("kept")).unwrap(),
+        "kept"
+    );
+}
+
+#[test]
+fn a_directory_that_ends_unwritable_still_gets_its_files() {
+    let fixture = Fixture::new(|_| {});
+    fixture.write("closed/file", "x");
+    mode(&fixture.upper("closed"), 0o500);
+    let changes = fixture.changes(&[]);
+    fixture.apply(&changes);
+    assert_eq!(fixture.read("closed/file"), "x");
+    let meta = fs::metadata(fixture.project("closed")).unwrap();
+    assert_eq!(meta.permissions().mode() & 0o777, 0o500);
+    mode(&fixture.project("closed"), 0o700);
+    mode(&fixture.upper("closed"), 0o700);
+}
+
+#[test]
+fn a_setuid_bit_is_not_committed() {
+    let fixture = Fixture::new(|_| {});
+    fixture.write("tool", "x");
+    mode(&fixture.upper("tool"), 0o4755);
+    fixture.apply(&fixture.changes(&[]));
+    let meta = fs::metadata(fixture.project("tool")).unwrap();
+    assert_eq!(meta.permissions().mode() & 0o7777, 0o755);
+}
+
+#[test]
+fn the_modification_time_is_kept() {
+    let fixture = Fixture::new(|_| {});
+    fixture.write("old", "x");
+    let time = std::time::UNIX_EPOCH + std::time::Duration::new(1_000_000_000, 5);
+    File::options()
+        .write(true)
+        .open(fixture.upper("old"))
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+    fixture.apply(&fixture.changes(&[]));
+    let meta = fs::metadata(fixture.project("old")).unwrap();
+    assert_eq!(meta.modified().unwrap(), time);
+}
+
+#[test]
+fn a_commit_removes_nothing_it_did_not_make() {
+    let fixture = Fixture::new(|project| {
+        fs::write(project.join(".bailey-commit-notes"), "mine").unwrap();
+    });
+    fixture.write("a", "x");
+    let changes = fixture.changes(&[]);
+    fixture.apply(&changes);
+    super::commit::sweep(
+        &open_project(&fixture.baseline).unwrap(),
+        &changes,
+        "layer-1",
+    );
+    assert_eq!(fixture.read(".bailey-commit-notes"), "mine");
+}
+
+#[test]
+fn a_directory_keeps_its_setgid_bit() {
+    let fixture = Fixture::new(|project| {
+        fs::create_dir(project.join("shared")).unwrap();
+        mode(&project.join("shared"), 0o2775);
+        mode(project, 0o2775);
+    });
+    fixture.write("shared/file", "x");
+    fixture.write("new/file", "x");
+    mode(&fixture.upper("shared"), 0o750);
+    mode(&fixture.upper("new"), 0o755);
+    mode(&fixture.upper(""), 0o775);
+    fixture.apply(&fixture.changes(&[]));
+    for (dir, expected) in [("shared", 0o2750), ("new", 0o2755)] {
+        let meta = fs::metadata(fixture.project(dir)).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o7777, expected, "{dir}");
+    }
+}
+
+#[test]
+fn a_directory_closed_again_still_gets_its_files() {
+    let fixture = Fixture::new(|project| {
+        fs::create_dir(project.join("vendor")).unwrap();
+        fs::write(project.join("vendor/x"), "old").unwrap();
+        mode(&project.join("vendor"), 0o555);
+    });
+    fixture.write("vendor/x", "new");
+    mode(&fixture.upper("vendor"), 0o555);
+    fixture.apply(&fixture.changes(&[]));
+    assert_eq!(fixture.read("vendor/x"), "new");
+    let meta = fs::metadata(fixture.project("vendor")).unwrap();
+    assert_eq!(meta.permissions().mode() & 0o777, 0o555);
+    mode(&fixture.project("vendor"), 0o700);
+    mode(&fixture.upper("vendor"), 0o700);
+}
+
+#[test]
+fn a_destination_that_differs_by_a_slash_is_a_change() {
+    let fixture = Fixture::new(|project| symlink("dir", project.join("link")).unwrap());
+    symlink("dir/", fixture.upper("link")).unwrap();
+    fixture.apply(&fixture.changes(&[]));
+    let to = fs::read_link(fixture.project("link")).unwrap();
+    assert_eq!(to.as_os_str(), "dir/");
+}
+
+#[test]
+fn what_replaces_a_directory_says_so() {
+    let fixture = Fixture::new(|project| {
+        for dir in ["docs", "mods"] {
+            fs::create_dir(project.join(dir)).unwrap();
+            fs::write(project.join(dir).join("inner"), "x").unwrap();
+        }
+    });
+    fixture.write("docs", "now a file");
+    symlink("src", fixture.upper("mods")).unwrap();
+    let changes = fixture.changes(&[]);
+    let listing = changes.listing(0);
+    assert_eq!(
+        listing.matches("replaces a directory").count(),
+        2,
+        "{listing}"
+    );
+    assert!(
+        changes
+            .differing()
+            .all(|entry| Listed::from(entry).replaced)
+    );
+}
+
+#[test]
+fn a_path_too_long_to_keep_is_left_out() {
+    let fixture = Fixture::new(|_| {});
+    fixture.write("a", "x");
+    let mut dir = fixture.files();
+    for _ in 0..16 {
+        let name = std::ffi::CString::new("d".repeat(250)).unwrap();
+        assert_eq!(
+            unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o700) },
+            0
+        );
+        dir = tree::open_within(&dir, Path::new(name.to_str().unwrap()), libc::O_DIRECTORY)
+            .unwrap()
+            .into();
+    }
+    let changes = fixture.changes(&[]);
+    let left: Vec<_> = changes.refused().map(Entry::marks).collect();
+    assert_eq!(
+        left,
+        [["cannot be committed: its path is too long to keep"]]
+    );
+}
+
+/// A policy that overlays a directory of a scratch root, and a world with a
+/// private home beside it.
+fn overlaid(rules: &[(&str, Access)]) -> (tempfile::TempDir, Policy, PathBuf, World) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let project = root.join("proj");
+    fs::create_dir_all(project.join("inner")).unwrap();
+    let mut policy = Policy {
+        home: Some(root.join("private")),
+        ..Policy::default()
+    };
+    for (path, access) in rules {
+        policy.filesystem.push(FsRule {
+            path: root.join(path),
+            access: *access,
+            at: None,
+        });
+    }
+    let policy = with_implied_grant(&policy, &project);
+    let world = World::derive(Path::new("/bin/true"), &policy, true);
+    (dir, policy, project, world)
+}
+
+const HOST: Host = Host {
+    isolate: true,
+    nested: false,
+    userns: true,
+};
+
+#[test]
+fn an_overlay_that_could_not_hold_is_refused() {
+    type Change = fn(&mut Policy, &Path);
+    let cases: [(&str, Change); 8] = [
+        ("self_fuse", |policy, _| policy.self_fuse = true),
+        ("private home", |policy, root| {
+            policy.home = Some(root.join("proj/home"));
+        }),
+        ("denies", |policy, root| policy.denied.push(root.into())),
+        ("read-only", |policy, root| {
+            policy.read_only.push(root.join("proj"));
+        }),
+        ("/data", |policy, root| {
+            policy.filesystem.push(FsRule {
+                path: root.join("proj/inner"),
+                access: Access::READ,
+                at: Some("/data".into()),
+            });
+        }),
+        ("/elsewhere", |policy, root| {
+            policy.filesystem.push(FsRule {
+                path: root.into(),
+                access: Access::READ,
+                at: Some("/elsewhere".into()),
+            });
+        }),
+        ("FUSE mount", |policy, root| {
+            policy.fuse.push(FuseMount {
+                command: "true".into(),
+                at: root.join("proj/mnt"),
+            });
+        }),
+        ("socket relay", |policy, root| {
+            policy.sockets.push(SocketRelay {
+                host: "/run/x".into(),
+                at: root.join("proj/socket"),
+                service: None,
+            });
+        }),
+    ];
+    for (expected, change) in cases {
+        let (_dir, mut policy, project, _) = overlaid(&[]);
+        change(&mut policy, project.parent().unwrap());
+        let world = World::derive(Path::new("/bin/true"), &policy, true);
+        let refusal = check(&policy, &project, &world, HOST, None).unwrap_err();
+        assert!(refusal.contains(expected), "{expected}: {refusal}");
+        assert!(refusal.contains(project.to_str().unwrap()), "{refusal}");
+    }
+}
+
+#[test]
+fn an_overlay_without_what_it_needs_is_refused() {
+    let (_dir, policy, project, world) = overlaid(&[]);
+    for (expected, host) in [
+        (
+            "--no-isolate",
+            Host {
+                isolate: false,
+                ..HOST
+            },
+        ),
+        (
+            "inside a bailey",
+            Host {
+                nested: true,
+                ..HOST
+            },
+        ),
+        (
+            "user namespaces",
+            Host {
+                userns: false,
+                ..HOST
+            },
+        ),
+    ] {
+        let refusal = check(&policy, &project, &world, host, None).unwrap_err();
+        assert!(refusal.contains(expected), "{refusal}");
+    }
+    let refused =
+        |path: &Path, store: Option<&Path>| check(&policy, path, &world, HOST, store).unwrap_err();
+    assert!(refused(Path::new("/"), None).contains("whole filesystem"));
+    assert!(refused(Path::new("/etc/passwd"), None).contains("a directory"));
+    let home = crate::backend::world::real_home().unwrap();
+    if home.is_dir() && home.parent().is_some_and(|above| above != Path::new("/")) {
+        assert!(refused(&resolved(&home), None).contains("home"));
+    }
+    assert!(refused(&project, Some(&project.join("store"))).contains("kept layers"));
+    assert!(refused(&project, project.parent()).contains("kept layers"));
+    assert_eq!(check(&policy, &project, &world, HOST, None), Ok(()));
+}
+
+#[test]
+fn an_overlay_read_only_by_another_name_is_refused() {
+    let (_dir, mut policy, project, world) = overlaid(&[]);
+    policy.filesystem[0].at = Some("/work".into());
+    policy.read_only.push("/work".into());
+    let refusal = check(&policy, &project, &world, HOST, None).unwrap_err();
+    assert!(refusal.contains("read-only"), "{refusal}");
+}
+
+#[test]
+fn a_scratch_directory_that_is_not_mounted_covers_nothing() {
+    let (_dir, mut policy, project, mut world) = overlaid(&[]);
+    policy.resources.tmp_dir = Some(project.join("inner"));
+    world.private_tmp = true;
+    let refused = check(&policy, &project, &world, HOST, None).unwrap_err();
+    assert!(refused.contains("`/tmp`"), "{refused}");
+    world.private_tmp = false;
+    assert_eq!(check(&policy, &project, &world, HOST, None), Ok(()));
+}
+
+#[test]
+fn implied_grant_makes_a_read_grant_writable() {
+    let (_dir, policy, project, _) = overlaid(&[("proj", Access::READ)]);
+    let rule = policy.filesystem.iter().find(|rule| rule.path == project);
+    assert_eq!(rule.unwrap().access, Access::READ | Access::WRITE);
+    assert_eq!(policy.filesystem.len(), 1);
+}
+
+#[test]
+fn implied_grant_adds_no_execute() {
+    let (_dir, policy, project, _) = overlaid(&[]);
+    let rule = policy.filesystem.iter().find(|rule| rule.path == project);
+    assert!(!rule.unwrap().access.contains(Access::EXECUTE));
+}
+
+#[test]
+fn implied_grant_follows_a_relocated_parent() {
+    let mut policy = Policy::default();
+    policy.filesystem.push(FsRule {
+        path: "/work".into(),
+        access: Access::READ,
+        at: Some("/shown".into()),
+    });
+    let policy = with_implied_grant(&policy, Path::new("/work/proj"));
+    assert_eq!(
+        visible(&policy, Path::new("/work/proj")),
+        Path::new("/shown/proj")
+    );
+}
+
+#[test]
+fn a_read_grant_on_the_project_is_announced() {
+    let grants = |path: &str, access| {
+        let mut policy = Policy::default();
+        policy.filesystem.push(FsRule {
+            path: path.into(),
+            access,
+            at: None,
+        });
+        policy
+    };
+    let project = Path::new("/work/proj");
+    for path in ["/work/proj", "/work"] {
+        let granted = overridden(&grants(path, Access::READ), project).unwrap();
+        assert_eq!(granted, Path::new(path));
+        let note = override_note(project, &granted);
+        assert!(note.contains(path) && note.contains("commit"), "{note}");
+        let writable = grants(path, Access::READ | Access::WRITE);
+        assert_eq!(overridden(&writable, project), None);
+    }
+    let beneath = grants("/work/proj/vendor", Access::READ);
+    assert_eq!(overridden(&beneath, project), None);
+}
+
+#[test]
+fn a_record_keeps_names_that_are_not_text() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = PathBuf::from(std::ffi::OsStr::from_bytes(b"a\xffb"));
+    for path in [path, "plain".into()] {
+        let text = serde_json::to_string(&RawPath(path.clone())).unwrap();
+        assert_eq!(serde_json::from_str::<RawPath>(&text).unwrap().0, path);
+    }
+}
+
+#[test]
+fn a_baseline_is_later_than_what_was_written_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    for round in 0..20 {
+        let path = dir.path().join(round.to_string());
+        fs::write(&path, "x").unwrap();
+        let baseline = Baseline::of(dir.path()).unwrap();
+        let project = open_directory(dir.path()).unwrap();
+        let name = PathBuf::from(round.to_string());
+        let node = tree::Node::find(&project, &name).unwrap().unwrap();
+        assert!(!node.changed_since(baseline.started));
+        fs::write(&path, "y").unwrap();
+        let node = tree::Node::find(&project, &name).unwrap().unwrap();
+        assert!(node.changed_since(baseline.started));
+    }
+}
+
+#[test]
+fn a_file_that_did_not_differ_is_left_to_the_user() {
+    let fixture = Fixture::new(|project| {
+        fs::write(project.join("same"), "a").unwrap();
+        fs::write(project.join("gone"), "a").unwrap();
+    });
+    fixture.write("same", "a");
+    fixture.write("gone", "a");
+    mode(&fixture.upper("same"), 0o644);
+    fixture.write("new", "x");
+    let mut changes = fixture.changes(&[]);
+    for path in ["same", "gone"] {
+        named(&mut changes, path).difference = None;
+    }
+    fs::write(fixture.project("same"), "later").unwrap();
+    fs::remove_file(fixture.project("gone")).unwrap();
+    fixture.apply(&changes);
+    assert_eq!(fixture.read("same"), "later");
+    assert_eq!(fixture.read("new"), "x");
+    assert!(!fixture.project("gone").exists());
+}
+
+#[test]
+fn everything_in_a_replacing_directory_is_written() {
+    let fixture = Fixture::new(|project| {
+        fs::create_dir(project.join("dir")).unwrap();
+        fs::write(project.join("dir/same"), "a").unwrap();
+        fs::write(project.join("dir/other"), "a").unwrap();
+    });
+    fixture.write("dir/same", "a");
+    let mut changes = ChangeSet::read(&fixture.files(), &[]).unwrap();
+    replacing(&mut changes, "dir");
+    fixture.compare(&mut changes);
+    fixture.apply(&changes);
+    assert_eq!(fixture.read("dir/same"), "a");
+    assert!(!fixture.project("dir/other").exists());
+}
+
+#[test]
+fn a_sticky_bit_is_committed() {
+    let fixture = Fixture::new(|project| {
+        fs::create_dir(project.join("cleared")).unwrap();
+        mode(&project.join("cleared"), 0o1777);
+    });
+    for (path, bits) in [("shared", 0o1777), ("cleared", 0o777)] {
+        fs::create_dir(fixture.upper(path)).unwrap();
+        mode(&fixture.upper(path), bits);
+    }
+    fixture.apply(&fixture.changes(&[]));
+    for (path, bits) in [("shared", 0o1777), ("cleared", 0o777)] {
+        let meta = fs::metadata(fixture.project(path)).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o7777, bits, "{path}");
+    }
+}
+
+#[test]
+fn a_commit_that_fails_puts_directories_back() {
+    let fixture = Fixture::new(|project| {
+        for dir in ["closed", "replaced"] {
+            fs::create_dir(project.join(dir)).unwrap();
+            fs::write(project.join(dir).join("old"), "a").unwrap();
+        }
+        mode(&project.join("closed"), 0o555);
+    });
+    fixture.write("closed/new", "x");
+    mode(&fixture.upper("closed"), 0o555);
+    fixture.write("replaced", "x");
+    let changes = fixture.changes(&[]);
+    let project = open_project(&fixture.baseline).unwrap();
+    let files = fixture.files();
+    fs::remove_file(fixture.upper("replaced")).unwrap();
+    let mut applied = Vec::new();
+    let stopped = apply(&project, &changes, &files, "x", &mut applied).unwrap_err();
+    assert_eq!(stopped.path, Path::new("replaced"));
+    assert_eq!(applied, [Path::new("closed/new")]);
+    assert_eq!(fixture.read("replaced/old"), "a");
+    let closed = fs::metadata(fixture.project("closed")).unwrap();
+    assert_eq!(closed.permissions().mode() & 0o777, 0o555);
+    mode(&fixture.project("closed"), 0o755);
+    mode(&fixture.upper("closed"), 0o755);
+}
+
+#[test]
+fn a_denied_entry_that_cannot_be_read_stays_unreadable() {
+    if is_root() {
+        return;
+    }
+    let fixture = Fixture::new(|_| {});
+    fixture.write("denied", "x");
+    mode(&fixture.upper("denied"), 0o000);
+    let mut changes = fixture.changes(&["denied"]);
+    assert!(named(&mut changes, "denied").is_unreadable());
+}
+
+#[test]
+fn a_replaced_directory_is_never_left_out_of_the_listing() {
+    let fixture = Fixture::new(|project| {
+        fs::create_dir(project.join("zzz")).unwrap();
+        fs::write(project.join("zzz/data"), "a").unwrap();
+    });
+    for number in 0..=LISTED {
+        fixture.write(&format!("a{number}"), "x");
+    }
+    fs::create_dir(fixture.upper("zzz")).unwrap();
+    let mut changes = ChangeSet::read(&fixture.files(), &[]).unwrap();
+    replacing(&mut changes, "zzz");
+    fixture.compare(&mut changes);
+    let text = changes.listing(LISTED);
+    assert!(text.contains("zzz/  (replaced)"), "{text}");
+}
+
+#[test]
+fn a_file_moved_beneath_a_replaced_symlink_is_new() {
+    let fixture = Fixture::new(|project| {
+        fs::create_dir(project.join("d")).unwrap();
+        symlink("d", project.join("alias")).unwrap();
+        fs::write(project.join("a"), "a").unwrap();
+    });
+    fixture.write("alias/x/a", "a");
+    let mut changes = ChangeSet::read(&fixture.files(), &[]).unwrap();
+    replacing(&mut changes, "alias");
+    named(&mut changes, "alias/x/a").copied = true;
+    fixture.compare(&mut changes);
+    fixture.apply(&changes);
+    assert_eq!(fixture.read("alias/x/a"), "a");
+}
+
+#[test]
+fn a_huge_hole_costs_nothing_to_compare() {
+    let image = |path: &Path, last: &[u8]| {
+        use std::os::unix::fs::FileExt;
+
+        let file = File::create(path).unwrap();
+        file.set_len(1 << 40).unwrap();
+        file.write_all_at(last, (1 << 39) + 5).unwrap();
+        mode(path, 0o644);
+    };
+    let fixture = Fixture::new(|project| {
+        image(&project.join("same"), b"end");
+        image(&project.join("other"), b"end");
+    });
+    image(&fixture.upper("same"), b"end");
+    image(&fixture.upper("other"), b"and");
+    let changes = fixture.changes(&[]);
+    assert_eq!(
+        listed(&changes),
+        [("other".to_owned(), Difference::Modified)]
+    );
+}
+
+#[test]
+fn a_name_that_ends_in_a_space_is_quoted() {
+    assert_eq!(shown(Path::new("trailing ")), "\"trailing \"");
+    assert_eq!(shown(Path::new("in between")), "in between");
+}
+
+#[test]
+fn an_unchanged_directory_beside_the_changes_is_left_to_the_user() {
+    let fixture = Fixture::new(|project| {
+        fs::create_dir(project.join("cache")).unwrap();
+        fs::write(project.join("cache/a"), "a").unwrap();
+    });
+    fixture.write("cache/a", "a");
+    fixture.write("result", "x");
+    let changes = fixture.changes(&[]);
+    fs::remove_dir_all(fixture.project("cache")).unwrap();
+    fs::write(fixture.project("cache"), "later").unwrap();
+    fixture.apply(&changes);
+    assert_eq!(fixture.read("cache"), "later");
+    assert_eq!(fixture.read("result"), "x");
+}
+
+#[test]
+fn only_the_temporaries_of_a_commit_are_swept() {
+    let fixture = Fixture::new(|_| {});
+    fixture.write("a", "x");
+    let changes = fixture.changes(&[]);
+    let project = open_project(&fixture.baseline).unwrap();
+    let own = ".bailey-commit-x-0123456789abcdef";
+    let kept = [
+        ".bailey-commit-x-notes",
+        ".bailey-commit-y-0123456789abcdef",
+    ];
+    for name in kept.iter().chain([&own]) {
+        fs::write(fixture.project(name), "").unwrap();
+    }
+    commit::sweep(&project, &changes, "x");
+    assert!(!fixture.project(own).exists());
+    assert!(kept.iter().all(|name| fixture.project(name).exists()));
+}
+
+#[test]
+fn a_layer_is_never_named_like_an_option() {
+    for project in ["/-demo", "/---", "/"] {
+        assert!(!store::new_id(Path::new(project)).starts_with('-'));
+    }
+}
+
+#[test]
+fn a_directory_that_a_file_replaces_leaves_no_temporary() {
+    let fixture = Fixture::new(|project| {
+        fs::create_dir(project.join("a")).unwrap();
+        fs::write(project.join("a/b"), "old").unwrap();
+    });
+    fixture.write("a", "new");
+    let changes = fixture.changes(&[]);
+    fixture.apply(&changes);
+    assert_eq!(fixture.read("a"), "new");
+    assert_eq!(fs::read_dir(fixture.project("")).unwrap().count(), 1);
+}
+
+#[test]
+fn the_mode_a_user_gives_the_project_is_not_a_change() {
+    let fixture = Fixture::new(|_| {});
+    fixture.write("a", "x");
+    let mode = fs::metadata(fixture.project("")).unwrap().mode() & 0o777;
+    let given = fs::Permissions::from_mode(mode ^ 0o011);
+    fs::set_permissions(fixture.project(""), given).unwrap();
+    let changes = fixture.changes(&[]);
+    fixture.apply(&changes);
+    assert_eq!(fixture.read("a"), "x");
+    let kept = fs::metadata(fixture.project("")).unwrap().mode() & 0o777;
+    assert_eq!(kept, mode ^ 0o011);
+}
+
+#[test]
+fn a_replaced_directory_left_aside_is_swept() {
+    let fixture = Fixture::new(|project| fs::create_dir(project.join("a")).unwrap());
+    fixture.write("a", "new");
+    let changes = fixture.changes(&[]);
+    fixture.apply(&changes);
+    let aside = fixture.project(".bailey-commit-x-0123456789abcdef");
+    fs::create_dir_all(aside.join("inner")).unwrap();
+    let project = open_project(&fixture.baseline).unwrap();
+    commit::sweep(&project, &fixture.changes(&[]), "x");
+    assert!(!aside.exists());
+}

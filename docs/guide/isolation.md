@@ -57,7 +57,10 @@ Inside the pre-exec child:
    unshared it, so that child is PID 1 of the new namespace. The intermediate
    process waits for it and exits with its status.
 4. Make the mount tree private, mount a tmpfs as the new root, and bind-mount each
-   granted path into it.
+   granted path into it. A [workspace overlay](/guide/workspace) goes in next,
+   over any bind that would carry its directory. Its layer is a tmpfs that is
+   detached again before the program starts, so no path leads to it. Denied paths
+   are covered after that.
 5. Mount a fresh `/proc`.
 6. `pivot_root` into the new root and detach the old one.
 

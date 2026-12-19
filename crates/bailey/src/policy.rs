@@ -470,6 +470,53 @@ pub struct ResourceLimits {
     /// than by memory. It still masks the host's `/tmp`: a bind over `/tmp`
     /// covers whatever was there, exactly as the tmpfs did.
     pub tmp_dir: Option<std::path::PathBuf>,
+    /// The most a run may write into its workspace overlay, in bytes.
+    pub disk_bytes: Option<u64>,
+}
+
+/// What becomes of a workspace's changes once the run is over.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OnExit {
+    /// Ask on the terminal, and keep them where there is none to ask on.
+    #[default]
+    Ask,
+    /// Apply them to the real directory when the target exits with status 0,
+    /// and keep them otherwise.
+    Commit,
+    /// Drop them after the summary.
+    Discard,
+    /// Keep them for `bailey changes`.
+    Keep,
+}
+
+impl OnExit {
+    /// The name a config spells it by.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Commit => "commit",
+            Self::Discard => "discard",
+            Self::Keep => "keep",
+        }
+    }
+}
+
+/// The project directory a run works on copy-on-write.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Workspace {
+    /// The directory the target's writes are kept away from, when there is
+    /// one.
+    pub overlay: Option<PathBuf>,
+    /// What set the directory.
+    pub overlay_source: Option<String>,
+    /// What becomes of the changes.
+    pub on_exit: OnExit,
+    /// What set the exit action, or `None` for the default.
+    pub on_exit_source: Option<String>,
+    /// What set the cap in [`ResourceLimits::disk_bytes`], or `None` for the
+    /// default.
+    pub disk_source: Option<String>,
 }
 
 /// Which environment variables reach the target.
@@ -969,6 +1016,9 @@ pub struct Policy {
     pub forwards: Vec<PortForward>,
     /// HTTP-level policy the built-in egress broker enforces.
     pub http: HttpPolicy,
+    /// The project directory worked on copy-on-write, and what becomes of the
+    /// changes.
+    pub workspace: Workspace,
 }
 
 impl Policy {

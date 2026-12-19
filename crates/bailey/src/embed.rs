@@ -954,6 +954,10 @@ fn needs_isolation(policy: &Policy) -> Option<&'static str> {
             "rules for a private network",
         ),
         (policy.http != Default::default(), "rules on HTTP requests"),
+        (
+            policy.workspace.overlay.is_some(),
+            "a copy-on-write workspace",
+        ),
     ]
     .into_iter()
     .find_map(|(asked, what)| asked.then_some(what))

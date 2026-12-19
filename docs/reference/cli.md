@@ -9,6 +9,7 @@ Commands:
   audit    Run a target under audit, recording its access and reconciling it
   ps       List the runs that are live, by name
   kill     End a live run by name, with every process in it
+  changes  Review, commit or drop the workspace changes that runs kept
   show     Resolve and print the effective policy for a target
   profile  Inspect bundled profiles and generate profiles from audit traces
   trust    Accept a discovered config file, or list what has been accepted
@@ -50,6 +51,8 @@ exit status.
 | `--egress-proxy <ADDR:PORT\|builtin>` | Restrict egress to a broker: one on the host at ADDR:PORT, or `builtin` for bailey's own broker, with the `--http-*` flags as its rules |
 | `--no-isolate` | Run without namespace isolation, leaving Landlock and seccomp |
 | `--isolate` | Accepted and redundant: isolation is the default |
+| `--overlay <PATH>` | Work on this directory copy-on-write, in place of the one the policy names. See [a copy-on-write workspace](/guide/workspace) |
+| `--dry-run` | List what the target would change and drop it. Uses the overlay the policy names, or the working directory |
 | `--quiet` | Do not print what the run enforced |
 | `--json` | Print what the run enforced as JSON |
 | `--timeout <DURATION>` | End the run once this long has passed since the target was executed, and exit with 124. Seconds, or a number followed by `s`, `m` or `h`. See [timeouts](/guide/enforcement#timeouts) |
@@ -132,6 +135,8 @@ the same policy without being invoked through bailey.
 | `--no-proxy-net` | Share the host's network namespace, with Landlock's TCP rules as the only restriction |
 | `--egress-proxy <ADDR:PORT\|builtin>` | Restrict egress to a broker: one on the host at ADDR:PORT, or `builtin` for bailey's own broker, with the `--http-*` flags as its rules |
 | `--no-isolate` | Run without namespace isolation, leaving Landlock and seccomp |
+| `--overlay <PATH>` | Work on this directory copy-on-write, in place of the one the policy names. See [a copy-on-write workspace](/guide/workspace) |
+| `--dry-run` | List what the target would change and drop it. Uses the overlay the policy names, or the working directory |
 
 Network options have the same behavior as for `bailey run`. Online TCP forwards
 need the private namespace, which automatic mode arranges where the host can;
@@ -259,6 +264,34 @@ its own terms. The signal is a name such as `TERM` or `SIGTERM`, or a number.
 
 A run that is still starting is refused. So is a name no live run holds.
 
+## `bailey changes`
+
+```
+bailey changes list
+bailey changes show [ID]
+bailey changes diff [ID]
+bailey changes commit [ID]
+bailey changes discard [ID]
+```
+
+Works on the layers that runs with a
+[copy-on-write workspace](/guide/workspace) kept.
+
+| Command | Description |
+| --- | --- |
+| `list` | List every kept layer, newest first |
+| `show` | List every path the layer changes, and where it is stored |
+| `diff` | Compare its files with the project, using the system `diff` |
+| `commit` | Write it to the project and drop it. Refused, with nothing written, where a path it touches changed since the run started |
+| `discard` | Delete it |
+
+`ID` is a name from `list`. Without it, the newest layer made from the current
+directory is used. When there is none, the layers are listed and the command
+fails.
+
+A layer listed as `partial` is one whose commit began and did not complete. It
+can be shown, compared and discarded, and it cannot be committed.
+
 ## `bailey show`
 
 ```
@@ -266,7 +299,8 @@ bailey show [OPTIONS] <TARGET>
 ```
 
 Prints the profile base, every config file that was found in precedence order,
-and the merged policy, including the hooks it will run outside the sandbox and
+and the merged policy, including the workspace overlay with what set each part of
+it, the hooks it will run outside the sandbox and
 the network decision a run with the same invocation would make, refusal
 included. The network flags are accepted so the decision shown is the one a
 run would make. Exits 0.
@@ -338,8 +372,8 @@ A shell with no integration is refused rather than given untested code. See
 
 Reports what this host can enforce and what each gap costs: the Landlock ABI and
 which policy elements it covers, user namespaces, cgroup delegation, kernel BTF,
-whether the private network mode is available, with what automatic mode
-will do as a result, and which audit observer is available: whether the helper
+whether a workspace overlay works, whether the private network mode is available,
+with what automatic mode will do as a result, and which audit observer is available: whether the helper
 can actually load its programs, and whether the seccomp fallback is possible.
 See [knowing what was enforced](/guide/diagnostics).
 
@@ -390,6 +424,7 @@ are named on stderr when a trace touches them.
 | --- | --- |
 | `BAILEY_CGROUP_ROOT` | Cgroup to create runs in, when the search finds the wrong one |
 | `XDG_CONFIG_HOME` | Location of the global config, `$XDG_CONFIG_HOME/bailey/config.toml` |
+| `XDG_STATE_HOME` | Location of kept workspace changes, `$XDG_STATE_HOME/bailey/changes` |
 | `XDG_DATA_HOME` | Location of the trust store, `$XDG_DATA_HOME/bailey/trusted.toml`, and of private homes |
 | `HOME` | Used for `~` expansion in config, and for the global config fallback |
 
@@ -416,6 +451,10 @@ reads as 137.
 A run ended by `--timeout` exits with 124, as `timeout(1)` does. A target can
 exit with 124 on its own, so the summary says which of the two it was, and the
 JSON summary carries `timed_out`.
+
+A run whose workspace changes could not be committed, or not be kept, exits with
+1 when the target's own status was 0. The `exit_code` in the JSON summary stays
+the target's.
 
 Bailey's own failures exit non-zero with a message on stderr prefixed
 `bailey:`.

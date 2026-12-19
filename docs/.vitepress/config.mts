@@ -52,6 +52,7 @@ export default defineConfig({
           text: 'Using bailey',
           items: [
             { text: 'A confined shell', link: '/guide/shell' },
+            { text: 'A copy-on-write workspace', link: '/guide/workspace' },
             { text: 'Shell integration', link: '/guide/hook' },
             { text: 'Configuration', link: '/guide/configuration' },
             { text: 'Trusting a config', link: '/guide/trusting-a-config' },

@@ -5,6 +5,7 @@ use std::fmt;
 
 use crate::backend::enforce::Exit;
 use crate::strings::quoted as json_string;
+use crate::workspace;
 
 /// A restriction a host may be unable to enforce.
 ///
@@ -98,6 +99,7 @@ pub enum Entry {
 pub struct RunReport {
     entries: Vec<Entry>,
     announce: bool,
+    pub(crate) workspace: Option<workspace::Outcome>,
 }
 
 impl RunReport {
@@ -158,7 +160,7 @@ impl RunReport {
     pub(crate) fn note(&mut self, note: impl Into<String>) {
         let note = note.into();
         if self.announce {
-            eprintln!("bailey: {note}");
+            tell!("bailey: {note}");
         }
         self.push(Entry::Note(note));
     }
@@ -180,9 +182,9 @@ impl RunReport {
     /// Print what the run enforced, without an exit status.
     pub(crate) fn print_established(&self) {
         let enforced: Vec<String> = self.enforced_layers().collect();
-        eprintln!("bailey: enforced: {}", enforced.join(", "));
+        tell!("bailey: enforced: {}", enforced.join(", "));
         for (layer, reason) in self.degraded_layers() {
-            eprintln!("bailey: not enforced, {layer}: {reason}");
+            tell!("bailey: not enforced, {layer}: {reason}");
         }
     }
 
@@ -190,7 +192,7 @@ impl RunReport {
     pub fn print(&self, exit: Exit) {
         self.print_established();
         if let Some(line) = exit.said() {
-            eprintln!("{line}");
+            tell!("{line}");
         }
     }
 
@@ -213,8 +215,18 @@ impl RunReport {
         let signal = exit
             .signal
             .map_or_else(|| "null".to_owned(), |signal| signal.to_string());
+        let workspace = self.workspace.as_ref().map_or_else(String::new, |outcome| {
+            format!(
+                ",\"kept\":{},\"workspace\":{}",
+                outcome
+                    .kept
+                    .as_deref()
+                    .map_or_else(|| "null".to_owned(), json_string),
+                serde_json::to_string(outcome).unwrap_or_else(|_| "null".to_owned())
+            )
+        });
         format!(
-            "{{\"applied\":[{}],\"skipped\":[{}],\"exit_code\":{},\"signal\":{signal},\"timed_out\":{}}}",
+            "{{\"applied\":[{}],\"skipped\":[{}],\"exit_code\":{},\"signal\":{signal},\"timed_out\":{}{workspace}}}",
             applied.join(","),
             skipped.join(","),
             exit.code,

@@ -58,6 +58,7 @@ use crate::embed::SyscallGroup;
 use crate::event::Usage;
 use crate::policy::{self, Egress, FsRule, Policy, PortForward, ResourceLimits};
 use crate::registry::{self, Claim, Process, Running};
+use crate::workspace;
 
 /// Landlock ABI the backend targets. Best-effort compatibility degrades this
 /// gracefully on older kernels.
@@ -119,6 +120,11 @@ impl Exit {
             signal,
             timed_out: None,
         }
+    }
+
+    /// Whether the target ended on its own with status 0.
+    pub(crate) fn is_success(&self) -> bool {
+        self.code == 0 && self.signal.is_none() && self.timed_out.is_none()
     }
 
     fn after_timeout(timeout: Duration) -> Self {
@@ -324,7 +330,7 @@ pub enum Summary {
 
 impl Backend for EnforceBackend {
     fn run(&self, policy: &Policy, target: &Target) -> Result<i32, BackendError> {
-        Ok(self.spawn(policy, target)?.wait()?.exit.code)
+        Ok(self.spawn(policy, target)?.wait()?.code())
     }
 }
 
@@ -503,7 +509,59 @@ impl EnforceBackend {
         }
 
         let isolated = self.isolate && userns;
+        let overlaid_policy;
+        let mut overridden = None;
+        let (policy, overlay) = match &policy.workspace.overlay {
+            Some(project) => {
+                let project = project.canonicalize().map_err(|error| {
+                    BackendError::Command(format!(
+                        "the workspace overlay on `{}`: {error}",
+                        project.display()
+                    ))
+                })?;
+                overridden = workspace::overridden(policy, &project);
+                overlaid_policy = workspace::with_implied_grant(policy, &project);
+                (&overlaid_policy, Some(project))
+            }
+            None => (policy, None),
+        };
         let world = World::derive(&target.program, policy, isolated);
+        if let Some(exposure) = workspace::exposure(policy, isolated, nested) {
+            report.note(exposure);
+        }
+        let mut session = None;
+        let mut implicit_write = self.implicit_write.clone();
+        if let Some(project) = &overlay {
+            let host = workspace::Host {
+                isolate: self.isolate,
+                nested,
+                userns,
+            };
+            let denied: Vec<PathBuf> = policy
+                .denied
+                .iter()
+                .chain(&policy.read_only)
+                .map(|path| to_host_path(policy, path))
+                .collect();
+            session = Some(workspace::Session::begin(
+                policy,
+                project,
+                &target.program,
+                &denied,
+                &world,
+                host,
+            )?);
+            if let Some(note) = workspace::group_note(project) {
+                report.note(note);
+            }
+            if let Some(granted) = overridden {
+                report.note(format!(
+                    "warning: {}",
+                    workspace::override_note(project, &granted)
+                ));
+            }
+            implicit_write.push(project.clone());
+        }
         world
             .prepare(nested, &mut report)
             .map_err(BackendError::Io)?;
@@ -712,13 +770,20 @@ impl EnforceBackend {
         let isolation = if self.isolate {
             if userns {
                 report.applied("namespace isolation");
+                if let Some(project) = &overlay {
+                    report.applied(&format!("workspace overlay on {}", project.display()));
+                }
                 let plan = build_isolation_plan(
                     policy,
                     mode,
                     &world,
-                    &self.implicit_write,
+                    &implicit_write,
+                    session.as_ref(),
                     ca_bundle_file.as_deref(),
-                    &registry::reserved(),
+                    &registry::reserved()
+                        .into_iter()
+                        .chain(workspace::store::state_dir())
+                        .collect::<Vec<_>>(),
                 )?;
                 staging.dirs.push(plan.staging.clone());
                 // The bind source has to exist before it is bound at /tmp. It
@@ -749,7 +814,7 @@ impl EnforceBackend {
 
         if isolation.is_none() {
             report_unenforceable_denials(policy, nested, &mut report);
-            report_widened_grants(policy, &self.implicit_write, nested, &mut report);
+            report_widened_grants(policy, &implicit_write, nested, &mut report);
         }
 
         // The trust bundle an intercepted run sees: under isolation the
@@ -810,6 +875,7 @@ impl EnforceBackend {
         // address-space fallback is what answers a memory limit no cgroup
         // could carry.
         let mut via_cgroup = ResourceLimits {
+            disk_bytes: None,
             file_bytes: None,
             open_files: None,
             address_space_bytes: None,
@@ -1073,7 +1139,7 @@ impl EnforceBackend {
         }
 
         let started = match handoff {
-            Some((ours, childs)) => start_isolated(ours, childs, confine),
+            Some((ours, childs)) => start_isolated(ours, childs, session.is_some(), confine),
             None => start_plain(&mut command, confine),
         };
         drop(setup_error_write);
@@ -1126,6 +1192,7 @@ impl EnforceBackend {
             summary: self.summary,
             timeout: self.timeout,
             deadline,
+            workspace: session,
             outcome: None,
         })
     }
@@ -1140,6 +1207,8 @@ struct Started {
     child: PidFd,
     child_pid: u32,
     init: Option<PidFd>,
+    /// The root of the layer a workspace overlay writes into.
+    layer: Option<OwnedFd>,
 }
 
 /// Write a started run's processes into its record. A run that has already
@@ -1183,6 +1252,7 @@ fn record_processes(
 fn start_isolated(
     ours: UnixStream,
     childs: UnixStream,
+    has_layer: bool,
     mut confine: impl FnMut() -> io::Result<()>,
 ) -> io::Result<Started> {
     let waiter = match unsafe { libc::fork() } {
@@ -1196,6 +1266,11 @@ fn start_isolated(
     drop(childs);
     let started = (|| {
         let child = PidFd::open(waiter)?;
+        let layer = has_layer
+            .then(|| fdpass::recv_fds(&ours, 1, "workspace layer"))
+            .transpose()?
+            .and_then(|fds| fds.into_iter().next())
+            .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
         let mut handles = fdpass::recv_fds(&ours, 2, "process handles")?
             .into_iter()
             .map(|fd| PidFd::from(unsafe { OwnedFd::from_raw_fd(fd) }));
@@ -1210,6 +1285,7 @@ fn start_isolated(
             child,
             child_pid: waiter,
             init: Some(init),
+            layer,
         })
     })();
     drop(ours);
@@ -1233,6 +1309,7 @@ fn start_plain(
         child: PidFd::of_child(&mut child)?,
         child_pid: pid,
         init: None,
+        layer: None,
     })
 }
 
@@ -1483,6 +1560,20 @@ pub struct Outcome {
     pub usage: Usage,
     /// How far the timeout reached, when it was what ended the run.
     pub timeout_reach: Option<Reach>,
+    /// Whether changes to a copy-on-write workspace were asked to be
+    /// committed or kept, and that was not completed.
+    pub unsettled: bool,
+}
+
+impl Outcome {
+    /// The status bailey exits with: the target's, or 1 when that is 0 and
+    /// the workspace was not settled as asked.
+    pub fn code(&self) -> i32 {
+        match self.exit.code {
+            0 if self.unsettled => 1,
+            code => code,
+        }
+    }
 }
 
 /// How far ending a run reached.
@@ -1510,6 +1601,7 @@ pub struct RunHandle {
     summary: Summary,
     timeout: Option<Duration>,
     deadline: Option<Instant>,
+    workspace: Option<workspace::Session>,
     outcome: Option<Outcome>,
 }
 
@@ -1531,6 +1623,7 @@ impl RunHandle {
                 child,
                 child_pid: pid,
                 init: None,
+                layer: None,
             },
             cgroup_kill: cgroup.kill_file(),
             setup: Some(Setup {
@@ -1544,6 +1637,7 @@ impl RunHandle {
             summary: Summary::Quiet,
             timeout: None,
             deadline: None,
+            workspace: None,
             outcome: None,
         }
     }
@@ -1649,6 +1743,9 @@ impl RunHandle {
             setup.cgroup.wait_empty();
         }
         drop(setup);
+        if let (Some(session), Some(layer)) = (self.workspace.take(), self.started.layer.take()) {
+            self.report.workspace = Some(session.settle(layer, &exit, self.summary));
+        }
         match self.summary {
             Summary::Text => self.report.print(exit),
             Summary::Json => println!("{}", self.report.to_json(exit)),
@@ -1658,6 +1755,11 @@ impl RunHandle {
             exit,
             usage,
             timeout_reach,
+            unsettled: self
+                .report
+                .workspace
+                .as_ref()
+                .is_some_and(|outcome| !outcome.fulfilled),
         };
         Ok(self.outcome.insert(outcome).clone())
     }
@@ -2182,7 +2284,7 @@ fn generated_file_names(dir: &Path) -> Option<Vec<&'static str>> {
 }
 
 /// The host path behind one the target sees, following a relocated grant.
-fn to_host_path(policy: &Policy, path: &Path) -> PathBuf {
+pub(crate) fn to_host_path(policy: &Policy, path: &Path) -> PathBuf {
     for rule in &policy.filesystem {
         if let Some(at) = &rule.at
             && let Ok(rest) = path.strip_prefix(at)
@@ -2222,8 +2324,9 @@ fn build_isolation_plan(
     mode: NetworkMode,
     world: &World,
     implicit_write: &[PathBuf],
+    workspace: Option<&workspace::Session>,
     ca_bundle: Option<&Path>,
-    registries: &[PathBuf],
+    reserved: &[PathBuf],
 ) -> Result<IsolationPlan, BackendError> {
     sweep_stale_staging();
 
@@ -2268,7 +2371,18 @@ fn build_isolation_plan(
     // beneath one arrives through it, but only at the root's landing spot: a
     // grant relocated anywhere else, such as a generated `resolv.conf`
     // staged under a granted `/run`, still needs a bind of its own.
-    let mut roots: Vec<(PathBuf, PathBuf)> = Vec::new();
+    //
+    // The project of an overlay is such a directory that is never bound. What
+    // the policy grants beneath it arrives through the overlay.
+    let overlay = workspace.map(|session| BindMount {
+        source: session.baseline.project.clone(),
+        at: workspace::visible(policy, &session.baseline.project),
+        is_dir: true,
+    });
+    let mut roots: Vec<(PathBuf, PathBuf)> = overlay
+        .iter()
+        .map(|overlay| (overlay.source.clone(), overlay.at.clone()))
+        .collect();
     for path in paths {
         let at = relocation
             .get(&path)
@@ -2335,10 +2449,13 @@ fn build_isolation_plan(
         // deny was written to withhold. A relocated grant beneath a bound
         // directory shows the same host path in both places, so every bind
         // that carries it gets a cover.
-        let carriers: Vec<&BindMount> = binds
-            .iter()
-            .filter(|bind| path.starts_with(&bind.source))
-            .collect();
+        let carriers: Vec<&BindMount> = match &overlay {
+            Some(overlay) if path.starts_with(&overlay.source) => vec![overlay],
+            _ => binds
+                .iter()
+                .filter(|bind| path.starts_with(&bind.source))
+                .collect(),
+        };
         if carriers.is_empty() {
             continue;
         }
@@ -2367,8 +2484,9 @@ fn build_isolation_plan(
         .iter()
         .cloned()
         .chain(temporary.filter(|_| world.private_tmp))
+        .chain(overlay.clone())
         .collect();
-    conceal.extend(registry_covers(&shown, registries));
+    conceal.extend(reserved_covers(&shown, reserved));
 
     // The remount happens inside the reconstructed root, so an island is named
     // where the target sees it. The host spelling travels with it, because the
@@ -2460,17 +2578,25 @@ fn build_isolation_plan(
         ca_bundle_source,
         ca_bundle_overlays,
         ca_bundle_visible,
+        overlay: workspace
+            .zip(overlay)
+            .map(|(session, mount)| isolation::Overlay {
+                project: mount.source,
+                visible: mount.at,
+                identity: (session.baseline.device, session.baseline.inode),
+                cap: session.cap,
+            }),
     })
 }
 
-/// Covers for every place a bind shows a directory reserved for the registry
-/// in.
+/// Covers for every place a bind shows a directory bailey keeps for itself,
+/// such as the registry of runs or the store of kept layers.
 ///
-/// Compared by resolved path, because a grant may reach the registry through
-/// an alias such as `/var/run`. The whole reserved directory is covered, since
-/// a target could move it aside with a cover further down, and a missing one is
-/// created, since a later run may put a registry there.
-fn registry_covers(binds: &[BindMount], reserved: &[PathBuf]) -> Vec<Conceal> {
+/// Compared by resolved path, because a grant may reach the directory through
+/// an alias such as `/var/run`. The whole directory is covered, since a target
+/// could move it aside with a cover further down, and a missing one is created,
+/// since a later run may put something there.
+fn reserved_covers(binds: &[BindMount], reserved: &[PathBuf]) -> Vec<Conceal> {
     use std::os::unix::fs::DirBuilderExt;
 
     let shown = |dir: &Path| {
@@ -2479,17 +2605,20 @@ fn registry_covers(binds: &[BindMount], reserved: &[PathBuf]) -> Vec<Conceal> {
             .filter_map(|bind| bind.source.canonicalize().ok());
         sources.into_iter().any(|source| dir.starts_with(source))
     };
-    let registries: Vec<PathBuf> = reserved
+    let reserved: Vec<PathBuf> = reserved
         .iter()
-        .filter_map(|registry| {
-            if registry
-                .parent()?
-                .canonicalize()
-                .is_ok_and(|dir| shown(&dir))
-            {
-                let _ = std::fs::DirBuilder::new().mode(0o700).create(registry);
+        .filter_map(|dir| {
+            let nearest = dir
+                .ancestors()
+                .skip(1)
+                .find_map(|dir| dir.canonicalize().ok());
+            if nearest.is_some_and(|dir| shown(&dir)) {
+                let _ = std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(dir);
             }
-            registry.canonicalize().ok().filter(|dir| dir.is_dir())
+            dir.canonicalize().ok().filter(|dir| dir.is_dir())
         })
         .collect();
     let mut covers = Vec::new();
@@ -2497,13 +2626,13 @@ fn registry_covers(binds: &[BindMount], reserved: &[PathBuf]) -> Vec<Conceal> {
         let Ok(source) = bind.source.canonicalize() else {
             continue;
         };
-        for registry in &registries {
-            if source.starts_with(registry) {
+        for reserved in &reserved {
+            if source.starts_with(reserved) {
                 covers.push(Conceal {
                     path: bind.at.clone(),
                     is_dir: bind.is_dir,
                 });
-            } else if let Ok(relative) = registry.strip_prefix(&source) {
+            } else if let Ok(relative) = reserved.strip_prefix(&source) {
                 covers.push(Conceal {
                     path: bind.at.join(relative),
                     is_dir: true,
@@ -3980,8 +4109,16 @@ mod tests {
     /// since only a run holds the guard that removes it.
     fn plan_for(policy: &Policy, implicit: &[PathBuf]) -> IsolationPlan {
         let world = World::derive(Path::new("/bin/true"), policy, true);
-        let plan = build_isolation_plan(policy, NetworkMode::Isolated, &world, implicit, None, &[])
-            .unwrap();
+        let plan = build_isolation_plan(
+            policy,
+            NetworkMode::Isolated,
+            &world,
+            implicit,
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
         let _ = std::fs::remove_dir(&plan.staging);
         plan
     }
@@ -4832,8 +4969,15 @@ mod tests {
             at: None,
         });
         let world = World::derive(Path::new("/bin/true"), &policy, true);
-        let err = match build_isolation_plan(&policy, NetworkMode::Isolated, &world, &[], None, &[])
-        {
+        let err = match build_isolation_plan(
+            &policy,
+            NetworkMode::Isolated,
+            &world,
+            &[],
+            None,
+            None,
+            &[],
+        ) {
             Err(err) => err,
             Ok(_) => {
                 if unsafe { libc::geteuid() } == 0 {
@@ -5011,6 +5155,7 @@ mod tests {
             &world,
             &[],
             None,
+            None,
             &[registry.clone(), missing],
         )
         .unwrap();
@@ -5071,7 +5216,8 @@ mod tests {
         let world = World::derive(Path::new("/bin/true"), &policy, true);
 
         let plan =
-            build_isolation_plan(&policy, NetworkMode::Isolated, &world, &[], None, &[]).unwrap();
+            build_isolation_plan(&policy, NetworkMode::Isolated, &world, &[], None, None, &[])
+                .unwrap();
         let meta = std::fs::metadata(&plan.staging)
             .expect("the staging directory exists once the plan is built");
         assert_eq!(
@@ -5104,7 +5250,8 @@ mod tests {
 
         // A concurrent run stages beside this one, never at its name.
         let other =
-            build_isolation_plan(&policy, NetworkMode::Isolated, &world, &[], None, &[]).unwrap();
+            build_isolation_plan(&policy, NetworkMode::Isolated, &world, &[], None, None, &[])
+                .unwrap();
         assert_ne!(plan.staging, other.staging, "the name is fresh per run");
 
         let _ = std::fs::remove_dir(&plan.staging);

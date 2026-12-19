@@ -49,6 +49,27 @@ project can write your project's `bailey.toml`, and a policy a program can edit 
 not a policy. Editing the file revokes it, so the widened version does not apply
 until you have read it.
 
+## Reviewing what it did
+
+The policy above keeps the agent inside the project, and the agent can still ruin
+the project. Let it work on a [copy-on-write](/guide/workspace) view instead:
+
+```toml
+[workspace]
+overlay = "."
+
+[resources]
+memory = "4GiB"
+disk = "2GiB"
+```
+
+When the agent exits, you see what it changed and commit, drop or keep it. Your
+files change only when you agree. A commit that meets a file you edited
+meanwhile is refused and names it.
+
+`.git` is part of the project, so commits the agent makes are part of the changes.
+To keep history out of its hands, add `read_only = ["./.git"]` to `[filesystem]`.
+
 ## What this does not protect against yet
 
 Be honest about the boundary, because an agent is the workload most likely to walk

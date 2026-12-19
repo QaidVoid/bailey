@@ -66,6 +66,8 @@ pub struct Capabilities {
     pub landlock_abi: Option<u32>,
     /// Whether unprivileged user namespaces can actually be created here.
     pub unprivileged_userns: bool,
+    /// Whether a copy-on-write workspace works, or what stands in its way.
+    pub workspace_overlay: Result<(), String>,
     /// Whether kernel BTF is available, which the audit programs need.
     pub btf: bool,
     /// The controllers a cgroup for a run would carry, which resource limits
@@ -97,6 +99,7 @@ pub fn probe(deep: bool) -> Capabilities {
     Capabilities {
         landlock_abi: landlock_abi(),
         unprivileged_userns: isolation::available(),
+        workspace_overlay: isolation::probe_overlay(),
         btf: Path::new("/sys/kernel/btf/vmlinux").exists(),
         cgroup_delegated: cgroup_delegated(),
         helper: if deep {
@@ -827,6 +830,7 @@ mod tests {
         let with = |abi| Capabilities {
             landlock_abi: abi,
             unprivileged_userns: false,
+            workspace_overlay: Ok(()),
             btf: false,
             cgroup_delegated: Vec::new(),
             helper: HelperStatus::Missing,

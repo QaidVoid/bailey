@@ -28,7 +28,7 @@ use serde::Deserialize;
 use crate::hooks::Hooks;
 use crate::policy::{
     Access, DenyRule, Destination, DeviceRule, Egress, EgressRule, EnvPolicy, FsRule, FuseMount,
-    NetworkPolicy, Policy, PortForward, ResourceLimits, SocketRelay,
+    NetworkPolicy, OnExit, Policy, PortForward, ResourceLimits, SocketRelay, Workspace,
 };
 use crate::trust::{Rejected, Store};
 
@@ -214,6 +214,8 @@ struct RawLayer {
     #[serde(default)]
     device: Vec<RawDevice>,
     resources: Option<RawResources>,
+    #[serde(default)]
+    workspace: RawWorkspace,
     hooks: Option<RawHooks>,
     env: Option<RawEnv>,
     home: Option<String>,
@@ -434,6 +436,14 @@ struct RawResources {
     tmp_size: Option<String>,
     shm_size: Option<String>,
     tmp_dir: Option<String>,
+    disk: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawWorkspace {
+    overlay: Option<String>,
+    on_exit: Option<OnExit>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -481,6 +491,7 @@ struct Accumulator {
     publish_ports: Vec<u16>,
     devices: BTreeMap<PathBuf, Access>,
     resources: ResourceLimits,
+    workspace: Workspace,
     /// The layer that set the address-space fallback, so the error that
     /// refuses a fallback without a memory limit can name where the key came
     /// from.
@@ -882,6 +893,34 @@ fn apply_layer(acc: &mut Accumulator, layer: &Layer) -> Result<(), ConfigError> 
         if let Some(dir) = &resources.tmp_dir {
             acc.resources.tmp_dir = Some(std::path::PathBuf::from(dir));
         }
+        if let Some(size) = &resources.disk {
+            let bytes = size_value(size, &layer.path)?;
+            if bytes == 0 {
+                return Err(ConfigError::Invalid {
+                    path: layer.path.clone(),
+                    reason: "`disk = 0` would leave a workspace overlay no \
+                             room for a single write; name a size, or remove \
+                             the key"
+                        .to_owned(),
+                });
+            }
+            acc.resources.disk_bytes = Some(bytes);
+            acc.workspace.disk_source = Some(layer.path.display().to_string());
+        }
+    }
+
+    if let Some(overlay) = &layer.raw.workspace.overlay {
+        let path =
+            resolve_named_path(overlay, &layer.base).map_err(|reason| ConfigError::Invalid {
+                path: layer.path.clone(),
+                reason: format!("workspace.overlay: {reason}"),
+            })?;
+        acc.workspace.overlay = Some(path);
+        acc.workspace.overlay_source = Some(layer.path.display().to_string());
+    }
+    if let Some(on_exit) = layer.raw.workspace.on_exit {
+        acc.workspace.on_exit = on_exit;
+        acc.workspace.on_exit_source = Some(layer.path.display().to_string());
     }
 
     if let Some(env) = &layer.raw.env {
@@ -1237,6 +1276,7 @@ fn finalize(mut acc: Accumulator) -> Result<Resolved, ConfigError> {
             sockets: acc.sockets,
             forwards: acc.forwards,
             http,
+            workspace: acc.workspace,
         },
         hooks: acc.hooks,
     })
@@ -2075,27 +2115,24 @@ fn resolve_path(raw: &str, base: &Path) -> Option<PathBuf> {
 /// dropped in expansion would leave the run narrower than the command line
 /// says, which is the kind of silence this tool exists to refuse.
 pub fn expand_flag_path(raw: &str) -> Result<PathBuf, String> {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    resolve_named_path(raw, &cwd)
+}
+
+/// Resolve a path that has to name something, against `base`.
+fn resolve_named_path(raw: &str, base: &Path) -> Result<PathBuf, String> {
     let (expanded, had_unset) = expand_variables_tracked(raw);
     if expanded.trim().is_empty() {
         return Err(format!(
-            "`{raw}` expands to nothing, and an unset ${{VAR}} in a quick grant is an error"
+            "`{raw}` expands to nothing, and this must name a real path"
         ));
     }
     if had_unset {
         return Err(format!(
-            "`{raw}` names a variable that is not set, and a quick grant must name a real path"
+            "`{raw}` names a variable that is not set, and this must name a real path"
         ));
     }
-    let expanded = expand_tilde(&expanded);
-    let joined = if expanded.is_absolute() {
-        expanded
-    } else {
-        match std::env::current_dir() {
-            Ok(cwd) => cwd.join(expanded),
-            Err(_) => expanded,
-        }
-    };
-    Ok(normalize_lexical(&joined))
+    Ok(normalize_lexical(&base.join(expand_tilde(&expanded))))
 }
 
 /// Collapse `.` and `..` components without touching the filesystem, so that
@@ -2307,6 +2344,98 @@ mod tests {
             .map(|rule| rule.path.clone())
             .collect();
         assert_eq!(paths, vec![PathBuf::from("/a"), PathBuf::from("/b")]);
+    }
+
+    #[test]
+    fn workspace_overlay_resolves_against_the_layer() {
+        let layers = [layer("/work/proj", "[workspace]\noverlay = \"./\"")];
+        let workspace = merge(&layers).unwrap().policy.workspace;
+        assert_eq!(workspace.overlay, Some(PathBuf::from("/work/proj")));
+        assert_eq!(
+            workspace.overlay_source.as_deref(),
+            Some("/work/proj/bailey.toml")
+        );
+        assert_eq!(workspace.on_exit, OnExit::Ask);
+        assert_eq!(workspace.on_exit_source, None);
+    }
+
+    #[test]
+    fn workspace_scalars_follow_the_nearest_layer() {
+        let layers = [
+            layer(
+                "/work",
+                "[workspace]\noverlay = \"a\"\non_exit = \"commit\"",
+            ),
+            layer("/work/near", "[workspace]\noverlay = \"b\""),
+        ];
+        let workspace = merge(&layers).unwrap().policy.workspace;
+        assert_eq!(workspace.overlay, Some(PathBuf::from("/work/near/b")));
+        assert_eq!(
+            workspace.overlay_source.as_deref(),
+            Some("/work/near/bailey.toml")
+        );
+        assert_eq!(workspace.on_exit, OnExit::Commit);
+        assert_eq!(
+            workspace.on_exit_source.as_deref(),
+            Some("/work/bailey.toml")
+        );
+    }
+
+    #[test]
+    fn workspace_rejects_an_unknown_on_exit() {
+        let error = parse_layer(
+            "/work/bailey.toml",
+            "[workspace]\non_exit = \"merge\"",
+            Path::new("/work"),
+            Origin::Global,
+        )
+        .err()
+        .expect("an unknown action must be refused")
+        .to_string();
+        for part in ["/work/bailey.toml", "ask", "commit", "discard", "keep"] {
+            assert!(error.contains(part), "`{part}` is missing from: {error}");
+        }
+    }
+
+    #[test]
+    fn workspace_rejects_a_path_that_names_nothing() {
+        for overlay in ["", "${BAILEY_TEST_UNSET_VAR}/proj"] {
+            let text = format!("[workspace]\noverlay = \"{overlay}\"");
+            let error = merge(&[layer("/base", &text)]).unwrap_err().to_string();
+            assert!(error.contains("workspace.overlay"), "{error}");
+        }
+    }
+
+    #[test]
+    fn disk_parses_like_memory() {
+        for size in ["512", "64MiB", "2g"] {
+            let text = format!("[resources]\ndisk = \"{size}\"\nmemory = \"{size}\"");
+            let resources = merge(&[layer("/base", &text)]).unwrap().policy.resources;
+            assert!(resources.disk_bytes.is_some());
+            assert_eq!(resources.disk_bytes, resources.memory_bytes);
+        }
+    }
+
+    #[test]
+    fn disk_follows_the_nearest_layer() {
+        let layers = [
+            layer("/far", "[resources]\ndisk = \"1GiB\""),
+            layer("/near", "[resources]\ndisk = \"64MiB\""),
+        ];
+        let policy = merge(&layers).unwrap().policy;
+        assert_eq!(policy.resources.disk_bytes, Some(64 << 20));
+        assert_eq!(
+            policy.workspace.disk_source.as_deref(),
+            Some("/near/bailey.toml")
+        );
+    }
+
+    #[test]
+    fn disk_rejects_zero() {
+        let error = merge(&[layer("/base", "[resources]\ndisk = \"0\"")])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("disk"), "{error}");
     }
 
     /// Resource keys follow the nearest layer that sets them, exactly as the

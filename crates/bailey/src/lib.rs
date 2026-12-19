@@ -11,6 +11,15 @@
 //! A program that confines others itself, such as a service supervisor, builds
 //! on [`embed`].
 
+/// Write a line to standard error, which may be closed: that must not cost the
+/// user the changes that are being settled, or the status of the target.
+macro_rules! tell {
+    ($($said:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($said)*);
+    }};
+}
+
 pub mod backend;
 /// The wire protocol between bailey and the `bailey-broker` helper.
 pub mod broker;
@@ -26,6 +35,7 @@ pub mod reconcile;
 pub mod registry;
 pub mod strings;
 pub mod trust;
+pub mod workspace;
 
 /// Serialization for the tests that mutate the process environment.
 ///

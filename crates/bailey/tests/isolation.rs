@@ -162,12 +162,6 @@ fn ungranted_path_is_absent_under_isolation() {
     );
 }
 
-/// The kernel hands every orphaned process to PID 1 and reaps nothing itself,
-/// so the target must not hold the namespace's init role: a target that leaks
-/// a grandchild would otherwise leave an immortal zombie pinning a host PID
-/// until the run ended, and enough leaked zombies drain the kernel's PID
-/// space until `fork` fails on the whole host. The supervisor takes the role
-/// instead and reaps what reparents to it.
 /// PID 1 is a copy of bailey, whose memory and environment are the caller's.
 #[test]
 fn the_init_shows_the_target_nothing_of_the_caller() {
@@ -197,6 +191,12 @@ fn the_init_shows_the_target_nothing_of_the_caller() {
     assert_eq!(stdout, "own\n", "{stderr}");
 }
 
+/// The kernel hands every orphaned process to PID 1 and reaps nothing itself,
+/// so the target must not hold the namespace's init role: a target that leaks
+/// a grandchild would otherwise leave an immortal zombie pinning a host PID
+/// until the run ended, and enough leaked zombies drain the kernel's PID
+/// space until `fork` fails on the whole host. The supervisor takes the role
+/// instead and reaps what reparents to it.
 #[test]
 fn orphans_a_target_leaves_are_reaped() {
     if !isolation_active() {

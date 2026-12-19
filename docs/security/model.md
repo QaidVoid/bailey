@@ -47,6 +47,7 @@ sandbox helps.
 | --- | --- | --- |
 | Cannot read or write ungranted paths | Landlock | Enforced |
 | Cannot see ungranted paths | Mount namespace, `pivot_root` | Enforced unless `--no-isolate` |
+| Cannot change the project before you agree | Overlay mount with its writes in memory | Enforced on Linux 6.6+ for a run with a [workspace overlay](/guide/workspace). Such a run is refused where it cannot be. Other writable grants still reach the real files |
 | Cannot see or signal host processes | PID namespace | Enforced unless `--no-isolate` |
 | Cannot open ungranted TCP connections | Landlock network rules, plus the seccomp refusal of MPTCP and SMC sockets | Enforced on Linux 6.7+; the seccomp part needs seccomp filters |
 | Cannot reach a destination the policy does not name, TCP or UDP | nftables in the private network namespace, from addresses resolved before the target starts | Enforced where the private namespace runs; needs `nft` in a trusted location. Under a broker the broker is the boundary instead |

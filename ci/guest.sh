@@ -16,11 +16,10 @@
 # need a root caller, run as root. Two properties of a virtme guest need
 # preparing first, and both were learned by booting one:
 #
-#   The shared tree is writable, but a fresh /tmp entry lands in an upper
-#   directory only root may write, so bailey's namespace probe, which
-#   creates a directory under /tmp, fails for an ordinary user until /tmp
-#   is made world-writable again. Without this, doctor reports user
-#   namespaces unavailable no matter what the kernel provides.
+#   The guest's /tmp is on an overlay whose upper directory only root may
+#   write, so bailey's namespace probe fails there for an ordinary user, and
+#   an overlay takes no whiteouts and, before Linux 6.6, no user extended
+#   attributes. An ext4 image of its own replaces it.
 #
 #   The user-mode network interface vng creates stays down, so it is
 #   addressed by hand: 10.0.2.15 with 10.0.2.2 as its route, the addresses
@@ -44,6 +43,9 @@ gid=$(stat -c '%g' "$repo")
 ip link set eth0 up 2>/dev/null || true
 ip addr add 10.0.2.15/24 dev eth0 2>/dev/null || true
 ip route add default via 10.0.2.2 2>/dev/null || true
+truncate -s 2G /run/bailey-tmp.ext4
+mkfs.ext4 -q /run/bailey-tmp.ext4
+mount -o loop /run/bailey-tmp.ext4 /tmp
 chmod 1777 /tmp
 
 # The entry decides whether this guest gets a delegated cgroup. The one

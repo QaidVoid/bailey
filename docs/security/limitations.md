@@ -218,6 +218,88 @@ does not yet express it.
 Grant read where a target genuinely needs to read. A path granted for the sake
 of one file inside it exposes the metadata of everything else in it.
 
+## Workspace overlay
+
+### The project looks slightly different through it
+
+Renaming a directory that exists in the real project fails with `EXDEV`, hard
+links to a file split once it is written, a filesystem mounted inside the project
+is empty, and a file another user owns cannot be changed even where its
+directory is yours. Nor can one of yours whose group is not your primary one: the
+sandbox has no number for that group, so the kernel cannot copy the file, and the
+target sees "Value too large for defined data type". What a target sees when the real project changes during the
+run is undefined.
+
+### Another name for the project goes around it
+
+The overlay covers a path. A writable bind mount of the project elsewhere on the
+host, granted by that other path, reaches the real files, and so does a hard link
+to one of them. A second path through the policy itself is refused.
+
+### The layer is memory, and ends with bailey
+
+Without an enforced `memory` limit, `disk` is all that bounds what the layer
+takes. If bailey is killed or interrupted before the run ends, the changes are
+lost. The project is untouched by that.
+
+The overlay is mounted on the project's directory. If you move or remove that
+directory during the run, the overlay goes with it, and with a writable grant on
+a directory above, the target then writes to whatever you put in its place.
+Bailey warns about this once the run ends.
+
+A process outside the sandbox that the target can reach over a granted socket may
+be handed a descriptor into the overlay. It can then still write to the layer
+while bailey reads it.
+
+### A commit is atomic per file, not as a whole
+
+Each file is replaced in one step. A commit that stops, or is killed, leaves the
+project part written. A record of it is made first, so `bailey changes show` names
+every path it was to change. When it was the commit at the end of a run that was
+killed, the contents that were not yet written are lost.
+
+A commit checks the project and then writes. An edit that lands between the check
+of a file and its replacement is overwritten, and one that lands in a directory
+the commit removes goes with it. Do not edit the project while a commit runs.
+
+### Conflicts rely on the clock
+
+A path counts as changed when the kernel stamped its change time after the run
+started. If the clock was set back in between, an edit can look older than the run
+and be overwritten. So can a file that moved in with its directory: when you
+rename another directory into the place of one the target changed, the files in it
+keep their old change times.
+
+A file with hard links carries no record of where it came from. If you deleted
+such a file while the target changed it, the commit creates it again.
+
+### Committed files are new files
+
+A commit writes a new file and puts it in place of the old one. It keeps the
+permission bits, without setuid and setgid, and the modification time. Hard links,
+extended attributes and ACLs of the old file are not carried over. Symlinks are
+committed as the target wrote them, and those that lead out of the project are
+marked in the list.
+
+### A denied path that did not exist can be created in the layer
+
+A `deny` covers what exists when the run starts, and so does `read_only`. A target
+can create such a path that did not exist, in the layer. The path is marked in the list, and no commit
+writes it.
+
+### Kept layers are exposed without isolation
+
+Every isolated run covers the store of kept layers, whatever its policy grants.
+`--no-isolate` has nothing to cover it with, and a `self_fuse` target may mount and
+can take the cover down. Where such a run's grants reach the store, it says so
+before it starts.
+
+### `bailey changes diff` prints what the target wrote
+
+File names are quoted where they hold control characters. The contents of the
+files are printed by `diff` as they are, so a file made for it can send escape
+sequences to your terminal. Pipe the output through `cat -v` when that matters.
+
 ## Environment
 
 ### A deny does not cover another name for the same file

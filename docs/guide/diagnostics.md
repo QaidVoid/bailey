@@ -15,6 +15,7 @@ bailey doctor
 kernel:
   landlock: ABI 7
   user namespaces: yes
+  workspace overlay: available
   cgroup delegation: no
     resource limits will be skipped
     systemd is not init; there is no user manager to ask
@@ -27,6 +28,15 @@ audit:
 Each answer is followed by what it costs. "Landlock: yes" would not tell you
 whether network policy is enforced, which needs ABI 4; the indented lines are the
 part you can act on.
+
+The workspace overlay line is the result of a try: `doctor` mounts a small one in
+memory, deletes a file and replaces a directory in it. Where a step fails, it is
+named, and runs with a [workspace overlay](/guide/workspace) are refused:
+
+```
+  workspace overlay: unavailable (...)
+    runs that name an overlay are refused
+```
 
 Where limits would otherwise be skipped, `doctor` asks the systemd user manager
 for a delegated scope the same way a run would, and says where the delegation

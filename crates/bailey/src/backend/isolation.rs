@@ -9,7 +9,8 @@
 use std::ffi::{CString, OsString};
 use std::fs;
 use std::io::{self, Read};
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -143,6 +144,20 @@ pub struct IsolationPlan {
     /// The overlay path the CA variables name: the first one the root
     /// carries.
     pub ca_bundle_visible: Option<PathBuf>,
+    /// The project directory to mount copy-on-write.
+    pub overlay: Option<Overlay>,
+}
+
+/// A project directory to mount copy-on-write.
+pub struct Overlay {
+    /// The project on the host.
+    pub project: PathBuf,
+    /// Where the target sees it.
+    pub visible: PathBuf,
+    /// The device and inode the project had when the run was planned.
+    pub identity: (u64, u64),
+    /// The most the target may write into it, in bytes.
+    pub cap: u64,
 }
 
 /// Whether namespace isolation actually works on this host.
@@ -239,21 +254,7 @@ pub(crate) fn create_guard_namespace(limit: u32) -> io::Result<()> {
 }
 
 fn probe() -> io::Result<()> {
-    let uid = unsafe { libc::getuid() };
-    let gid = unsafe { libc::getgid() };
-    capture_host_identity();
-    unshare(CloneFlags::CLONE_NEWUSER).map_err(errno)?;
-    write_identity_map(uid, gid)?;
-    unshare(CloneFlags::CLONE_NEWNS).map_err(errno)?;
-    mount(
-        None::<&str>,
-        "/",
-        None::<&str>,
-        MsFlags::MS_REC | MsFlags::MS_PRIVATE,
-        None::<&str>,
-    )
-    .map_err(errno)?;
-
+    enter_private_mounts()?;
     let dir = PathBuf::from(format!("/tmp/.bailey-probe.{}", unsafe { libc::getpid() }));
     fs::create_dir_all(&dir)?;
     let mounted = mount(
@@ -267,6 +268,112 @@ fn probe() -> io::Result<()> {
     let _ = umount2(&dir, MntFlags::MNT_DETACH);
     let _ = fs::remove_dir(&dir);
     mounted
+}
+
+/// Enter a user and a mount namespace whose mounts stay in it.
+fn enter_private_mounts() -> io::Result<()> {
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    capture_host_identity();
+    unshare(CloneFlags::CLONE_NEWUSER).map_err(errno)?;
+    write_identity_map(uid, gid)?;
+    unshare(CloneFlags::CLONE_NEWNS).map_err(errno)?;
+    mount(
+        None::<&str>,
+        "/",
+        None::<&str>,
+        MsFlags::MS_REC | MsFlags::MS_PRIVATE,
+        None::<&str>,
+    )
+    .map_err(errno)
+}
+
+/// Whether a workspace overlay records what a target does in it, on this
+/// host.
+///
+/// A real one is mounted in memory, in a throwaway child. An overlay that
+/// mounts and cannot record a deletion or a replaced directory is of no use,
+/// so both are tried. The error names the step that failed.
+pub fn probe_overlay() -> Result<(), String> {
+    let (mut answer, tell) = io::pipe().map_err(|error| error.to_string())?;
+    match unsafe { libc::fork() } {
+        -1 => Err(io::Error::last_os_error().to_string()),
+        0 => {
+            if let Err(reason) = try_overlay() {
+                let _ = io::Write::write_all(&mut &tell, reason.as_bytes());
+            }
+            unsafe { libc::_exit(0) }
+        }
+        child => {
+            drop(tell);
+            let mut reason = String::new();
+            let read = answer.read_to_string(&mut reason);
+            let ended = reap(child as u32);
+            match (read, ended) {
+                (Ok(0), Ok(status)) if status.success() => Ok(()),
+                (Ok(0), _) => Err("the attempt ended early".to_owned()),
+                (Err(error), _) => Err(error.to_string()),
+                _ => Err(reason),
+            }
+        }
+    }
+}
+
+fn try_overlay() -> Result<(), String> {
+    let step = |what: &'static str| move |error: io::Error| format!("{what}: {error}");
+    enter_private_mounts().map_err(step("a mount namespace"))?;
+    let at = Path::new("/tmp");
+    mount_tmpfs(at, 1 << 20, "mode=0700").map_err(step("a tmpfs"))?;
+    let root = open_directory(at).map_err(step("a tmpfs"))?;
+    check_user_attributes(root.as_fd()).map_err(|error| error.to_string())?;
+
+    let dir = |name: &str| {
+        let path = at.join(name);
+        fs::create_dir(&path)?;
+        open_directory(&path)
+    };
+    let merged = at.join("merged");
+    let (lower, upper, work) = (|| {
+        let layers = (dir("lower")?, dir("upper")?, dir("work")?);
+        fs::create_dir(&merged)?;
+        fs::write(at.join("lower/file"), "")?;
+        fs::create_dir(at.join("lower/dir"))?;
+        fs::write(at.join("lower/dir/inner"), "")?;
+        Ok(layers)
+    })()
+    .map_err(step("the directories to overlay"))?;
+    mount_overlay(&merged, lower.as_fd(), upper.as_fd(), work.as_fd())
+        .map_err(step("mounting an overlay"))?;
+
+    (|| {
+        fs::remove_file(merged.join("file"))?;
+        let whiteout = fs::symlink_metadata(at.join("upper/file"))?;
+        match whiteout.file_type().is_char_device() && whiteout.rdev() == 0 {
+            true => Ok(()),
+            false => Err(io::Error::other("it left no whiteout")),
+        }
+    })()
+    .map_err(step("deleting a file"))?;
+    (|| {
+        fs::remove_file(merged.join("dir/inner"))?;
+        fs::remove_dir(merged.join("dir"))?;
+        fs::create_dir(merged.join("dir"))?;
+        let replaced = open_directory(&at.join("upper/dir"))?;
+        let mut value = [0u8; 1];
+        let read = unsafe {
+            libc::fgetxattr(
+                replaced.as_raw_fd(),
+                c"user.overlay.opaque".as_ptr(),
+                value.as_mut_ptr().cast(),
+                value.len(),
+            )
+        };
+        match read == 1 && value == *b"y" {
+            true => Ok(()),
+            false => Err(io::Error::other("it was not marked as replaced")),
+        }
+    })()
+    .map_err(step("replacing a directory"))
 }
 
 /// Enter the isolation namespaces and reconstruct the root.
@@ -329,7 +436,7 @@ pub fn enter(plan: &IsolationPlan, create_guard: bool, handoff: RawFd) -> io::Re
             // Child: PID 1 in the new PID namespace. It reconstructs the root
             // and returns so the caller can apply the remaining confinement
             // and start the target as its child.
-            setup_root(plan)
+            setup_root(plan, handoff)
         }
         pid => {
             // Parent: reap the sandbox's init and exit with its status.
@@ -450,7 +557,7 @@ fn status_code(status: libc::c_int) -> i32 {
     1
 }
 
-fn setup_root(plan: &IsolationPlan) -> io::Result<()> {
+fn setup_root(plan: &IsolationPlan, handoff: RawFd) -> io::Result<()> {
     // Make the whole tree private so our mount changes do not propagate.
     mount(
         None::<&str>,
@@ -593,6 +700,15 @@ fn setup_root(plan: &IsolationPlan) -> io::Result<()> {
         .map_err(errno)?;
     }
 
+    // After the binds, so that it covers the project inside a granted parent,
+    // and before the covers and the read-only remounts, which have to apply to
+    // what the target sees.
+    if let Some(overlay) = &plan.overlay {
+        let layer = mount_workspace(&new_root, overlay)
+            .map_err(|error| io::Error::other(format!("the workspace overlay: {error}")))?;
+        send_fds(handoff, &[layer.as_raw_fd()])?;
+    }
+
     conceal_all(&new_root, &plan.conceal)?;
     if let Some(source) = &plan.ca_bundle_source {
         let landed = mount_ca_bundle(&new_root, source, &plan.ca_bundle_overlays)?;
@@ -631,6 +747,111 @@ fn setup_root(plan: &IsolationPlan) -> io::Result<()> {
         chdir("/").map_err(errno)?;
     }
     Ok(())
+}
+
+/// The bytes of a layer's cap for each entry it may hold. An empty file takes
+/// about as much memory, which the size of the filesystem leaves out.
+const BYTES_PER_ENTRY: u64 = 1024;
+
+/// Mount `overlay` in the staged root, and return the root of the layer its
+/// changes go to, which no path in the sandbox leads to.
+fn mount_workspace(new_root: &Path, overlay: &Overlay) -> io::Result<OwnedFd> {
+    let scratch = new_root.join(".bailey-layer");
+    let entries = (overlay.cap / BYTES_PER_ENTRY).max(1024);
+    mount_tmpfs(
+        &scratch,
+        overlay.cap,
+        &format!("mode=0700,nr_inodes={entries}"),
+    )?;
+    let layer = open_directory(&scratch)?;
+    check_user_attributes(layer.as_fd())?;
+
+    let lower = open_directory(&overlay.project)?;
+    let meta = fs::File::from(lower.try_clone()?).metadata()?;
+    if (meta.dev(), meta.ino()) != overlay.identity {
+        return Err(io::Error::other(format!(
+            "`{}` was replaced while the run was set up",
+            overlay.project.display()
+        )));
+    }
+    for (name, mode) in [("upper", meta.mode() & 0o1777), ("work", 0o700)] {
+        let dir = scratch.join(name);
+        fs::create_dir(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(mode))?;
+    }
+    let upper = open_directory(&scratch.join("upper"))?;
+    let work = open_directory(&scratch.join("work"))?;
+
+    let relative = overlay
+        .visible
+        .strip_prefix("/")
+        .unwrap_or(&overlay.visible);
+    let (target, _held) = make_beneath(new_root, relative, true)?;
+    mount_overlay(&target, lower.as_fd(), upper.as_fd(), work.as_fd())?;
+
+    umount2(&scratch, MntFlags::MNT_DETACH).map_err(errno)?;
+    fs::remove_dir(&scratch)?;
+    Ok(layer)
+}
+
+/// Mount an overlay of `lower` on `target`, with its changes in `upper`.
+///
+/// It keeps the `noexec` of the mount the lower directory is on, which an
+/// overlay does not take over by itself.
+fn mount_overlay(
+    target: &Path,
+    lower: BorrowedFd<'_>,
+    upper: BorrowedFd<'_>,
+    work: BorrowedFd<'_>,
+) -> io::Result<()> {
+    let mut flags = MsFlags::MS_NOSUID | MsFlags::MS_NODEV;
+    if nix::sys::statvfs::fstatvfs(lower)
+        .map_err(errno)?
+        .flags()
+        .contains(nix::sys::statvfs::FsFlags::ST_NOEXEC)
+    {
+        flags |= MsFlags::MS_NOEXEC;
+    }
+    let options = format!(
+        "lowerdir=/proc/self/fd/{},upperdir=/proc/self/fd/{},workdir=/proc/self/fd/{},userxattr",
+        lower.as_raw_fd(),
+        upper.as_raw_fd(),
+        work.as_raw_fd()
+    );
+    mount(
+        Some("overlay"),
+        target,
+        Some("overlay"),
+        flags,
+        Some(options.as_str()),
+    )
+    .map_err(errno)
+}
+
+/// Fail unless the filesystem of `dir` keeps the extended attributes an
+/// overlay mounted by a user records its state in.
+fn check_user_attributes(dir: BorrowedFd<'_>) -> io::Result<()> {
+    let name = c"user.bailey";
+    let set =
+        unsafe { libc::fsetxattr(dir.as_raw_fd(), name.as_ptr(), [1u8].as_ptr().cast(), 1, 0) };
+    if set != 0 {
+        return Err(io::Error::other(format!(
+            "tmpfs does not hold user extended attributes here, which needs Linux 6.6 or later: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    match unsafe { libc::fremovexattr(dir.as_raw_fd(), name.as_ptr()) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+fn open_directory(path: &Path) -> io::Result<OwnedFd> {
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+        .map(OwnedFd::from)
 }
 
 /// Mount a fresh tmpfs, creating the mountpoint first.
@@ -898,6 +1119,35 @@ fn mount_ca_bundle(new_root: &Path, source: &Path, overlays: &[PathBuf]) -> io::
     Ok(landed)
 }
 
+/// Open `path` beneath `dir`, close-on-exec, with the lookup held to the
+/// `RESOLVE_` flags in `resolve`.
+pub(crate) fn openat2(
+    dir: BorrowedFd<'_>,
+    path: &Path,
+    flags: libc::c_int,
+    resolve: u64,
+) -> io::Result<OwnedFd> {
+    let path = CString::new(path.as_os_str().as_encoded_bytes())?;
+    let how = OpenHow {
+        flags: (flags | libc::O_CLOEXEC) as u64,
+        mode: 0,
+        resolve,
+    };
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            dir.as_raw_fd(),
+            path.as_ptr(),
+            &how as *const OpenHow,
+            std::mem::size_of::<OpenHow>(),
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+}
+
 /// `struct open_how`, the argument `openat2` takes.
 #[repr(C)]
 struct OpenHow {
@@ -909,8 +1159,14 @@ struct OpenHow {
 /// `RESOLVE_IN_ROOT`: absolute links and `..` stay beneath the starting
 /// directory, so nothing resolved this way can leave the sandbox root.
 const RESOLVE_IN_ROOT: u64 = 0x10;
+/// `RESOLVE_BENEATH`: a lookup that would leave the starting directory fails.
+pub(crate) const RESOLVE_BENEATH: u64 = 0x08;
+/// `RESOLVE_NO_SYMLINKS`: no symlink is followed.
+pub(crate) const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+/// `RESOLVE_NO_XDEV`: no mount is crossed.
+pub(crate) const RESOLVE_NO_XDEV: u64 = 0x01;
 /// `RESOLVE_NO_MAGICLINKS`: `/proc/<pid>/fd` style links are refused.
-const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+pub(crate) const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
 
 /// `relative` with the links in its parent directories resolved inside
 /// `root`, and its final component kept as named.
@@ -928,8 +1184,6 @@ fn parent_in_root(root: &Path, relative: &Path) -> io::Result<PathBuf> {
     }
     let root_c = CString::new(root.as_os_str().as_encoded_bytes())
         .map_err(|_| io::Error::other("the sandbox root holds a nul"))?;
-    let parent_c = CString::new(parent.as_os_str().as_encoded_bytes())
-        .map_err(|_| io::Error::other("a read-only path holds a nul"))?;
     let root_fd = unsafe {
         libc::open(
             root_c.as_ptr(),
@@ -940,28 +1194,20 @@ fn parent_in_root(root: &Path, relative: &Path) -> io::Result<PathBuf> {
         return Err(io::Error::last_os_error());
     }
     let root_fd = unsafe { OwnedFd::from_raw_fd(root_fd) };
-    let how = OpenHow {
-        flags: (libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64,
-        mode: 0,
-        resolve: RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS,
+    let fd = match openat2(
+        root_fd.as_fd(),
+        parent,
+        libc::O_PATH | libc::O_DIRECTORY,
+        RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS,
+    ) {
+        Ok(fd) => fd,
+        Err(error) => {
+            return match error.raw_os_error() {
+                Some(libc::ENOENT) | Some(libc::ENOTDIR) => Ok(relative.to_path_buf()),
+                _ => Err(error),
+            };
+        }
     };
-    let fd = unsafe {
-        libc::syscall(
-            libc::SYS_openat2,
-            root_fd.as_raw_fd(),
-            parent_c.as_ptr(),
-            &how as *const OpenHow,
-            std::mem::size_of::<OpenHow>(),
-        )
-    };
-    if fd < 0 {
-        let error = io::Error::last_os_error();
-        return match error.raw_os_error() {
-            Some(libc::ENOENT) | Some(libc::ENOTDIR) => Ok(relative.to_path_buf()),
-            _ => Err(error),
-        };
-    }
-    let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
     let landed = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))?;
     let inside = landed
         .strip_prefix(root)

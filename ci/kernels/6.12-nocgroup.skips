@@ -52,3 +52,4 @@ run_handle::killing_a_run_in_a_cgroup_ends_every_process_in_it # no delegated cg
 ? shell::brokered_shell_children_reach_only_the_selected_egress_proxy # this pasta cannot map the host loopback for a broker
 skip_log::the_skip_log_receives_distinct_variant_keys[first] # the canary runs, so both keys are expected
 skip_log::the_skip_log_receives_distinct_variant_keys[second] # the canary runs, so both keys are expected
+workspace::refused_when_tmpfs_lacks_user_attributes # this kernel's tmpfs holds user attributes

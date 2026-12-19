@@ -56,6 +56,13 @@ covers your whole home directory.
 ```
 :::
 
+## Trying something without keeping it
+
+`bailey shell --overlay .` starts the shell on a copy-on-write view of the
+directory. When you exit, it lists what changed and asks whether to commit, drop
+or keep it. `bailey shell --dry-run` lists it and drops it. See
+[a copy-on-write workspace](/guide/workspace).
+
 ## Choosing network access
 
 The shell uses the same network options as `bailey run`. With an egress
@@ -208,6 +215,8 @@ authority. This is a tool for scoping work, not a jail.
 | `--no-proxy-net` | Share the host's network namespace, with Landlock's TCP rules as the only restriction |
 | `--egress-proxy <ADDR:PORT>` | Restrict egress to a host broker |
 | `--no-isolate` | Landlock and seccomp only, without the rebuilt world |
+| `--overlay <PATH>` | Work on this directory copy-on-write |
+| `--dry-run` | List what changed when the shell exits, and drop it |
 
 The shell's exit status is bailey's, so `bailey shell` composes in a script the
 way a shell does.

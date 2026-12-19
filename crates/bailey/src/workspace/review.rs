@@ -1,0 +1,151 @@
+//! Looking at kept layers.
+
+use std::fs::File;
+use std::io;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::Path;
+use std::process::Command;
+
+use super::commit::open_project;
+use super::layer::{Entry, Kind, shown, size};
+use super::store::{self, Layer, State};
+use super::tree::{Node, open_within};
+
+/// Print one line for each of `layers`.
+pub(crate) fn list(layers: &[Layer]) {
+    if layers.is_empty() {
+        println!("no changes are kept");
+        return;
+    }
+    let width = layers.iter().map(|layer| layer.id.len()).max().unwrap_or(0);
+    println!(
+        "{:<width$}  {:<7}  {:>8}  {:<38}  PROJECT",
+        "ID", "STATE", "AGE", "CHANGES"
+    );
+    for layer in layers {
+        println!(
+            "{:<width$}  {:<7}  {:>8}  {:<38}  {}",
+            layer.id,
+            match layer.record.state {
+                State::Kept => "kept",
+                State::Partial { .. } => "partial",
+            },
+            crate::cli::rough_duration(store::now().saturating_sub(layer.record.kept).as_secs()),
+            layer.record.changes.counts(),
+            shown(&layer.record.baseline.project)
+        );
+    }
+}
+
+/// Print everything `layer` changes.
+pub(crate) fn show(layer: &Layer) {
+    let record = &layer.record;
+    println!("project: {}", shown(&record.baseline.project));
+    println!("made by: {}", shown(&record.target));
+    println!("stored:  {}", shown(&layer.path));
+    println!("size:    {} of {}", size(record.size), size(record.cap));
+    println!("changes: {}", record.changes.counts());
+    print!("{}", record.changes.listing(usize::MAX));
+    let State::Partial { applied, failure } = &record.state else {
+        return;
+    };
+    match failure {
+        Some(failure) => {
+            println!("a commit of this stopped part way at {failure}");
+            println!("written before that: {}", applied.len());
+            for path in applied {
+                println!("  {}", shown(&path.0));
+            }
+        }
+        None => println!(
+            "bailey was killed while it committed this, so any of the paths above may have been \
+             written"
+        ),
+    }
+    if layer.files().is_none() {
+        println!("the contents were lost with it");
+    }
+}
+
+/// Print how the files of `layer` differ from the project, with `program` as
+/// the `diff` to compare them with.
+pub(crate) fn diff(layer: &Layer, program: &Path) -> io::Result<()> {
+    let files = layer.files().ok_or_else(|| {
+        io::Error::other(format!(
+            "the contents of `{}` were lost when its commit was killed; `bailey changes show {}` \
+             lists the paths",
+            layer.id, layer.id
+        ))
+    })?;
+    let project = open_project(&layer.record.baseline)?;
+    for entry in layer.record.changes.differing() {
+        let real = match Node::find(&project, &entry.path) {
+            Ok(real) => real,
+            Err(error) => {
+                println!("{entry}: the project cannot be read: {error}");
+                continue;
+            }
+        };
+        if matches!(
+            entry.kind,
+            Kind::File(_) | Kind::Directory { replaces: false }
+        ) && let Some(real) = &real
+            && entry.carried(real.meta.mode()) != entry.permissions()
+        {
+            println!(
+                "mode of {} changes from {:03o} to {:03o}",
+                shown(&entry.path),
+                entry.carried(real.meta.mode()),
+                entry.permissions()
+            );
+        }
+        if !matches!(entry.kind, Kind::File(_)) || entry.is_unreadable() {
+            println!("{entry}");
+            continue;
+        }
+        let old = match real {
+            Some(real) if real.meta.is_file() => {
+                Some(open_within(&project, &entry.path, libc::O_RDONLY)?)
+            }
+            _ => None,
+        };
+        let new = open_within(&files, &entry.path, libc::O_RDONLY)?;
+        if !compare(program, entry, old, new)? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Print how `new` differs from `old`. Returns whether anything still reads what
+/// is printed.
+fn compare(program: &Path, entry: &Entry, old: Option<OwnedFd>, new: OwnedFd) -> io::Result<bool> {
+    let name = shown(&entry.path);
+    let (label, old) = match old {
+        Some(old) => (format!("a/{name}"), old),
+        None => ("/dev/null".to_owned(), File::open("/dev/null")?.into()),
+    };
+    let passed = [old.as_raw_fd(), new.as_raw_fd()];
+    let mut command = Command::new(program);
+    command
+        .args(["-u", "--label", &label, "--label", &format!("b/{name}")])
+        .args(passed.map(|fd| format!("/dev/fd/{fd}")));
+    unsafe {
+        command.pre_exec(move || {
+            for fd in passed {
+                if libc::fcntl(fd, libc::F_SETFD, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    let ended = command.status()?;
+    match ended.signal() {
+        None => Ok(true),
+        Some(libc::SIGPIPE) => Ok(false),
+        Some(_) => Err(io::Error::other(format!("`diff` failed on {name}"))),
+    }
+}

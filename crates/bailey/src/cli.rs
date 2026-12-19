@@ -18,20 +18,20 @@ use nix::sys::signal::Signal;
 use crate::backend::pidfd::{Bounded, PidFd, SETUP_LIMIT, wait_readable};
 use crate::backend::world::{self, World};
 use crate::backend::{
-    Backend, Target, audit::AuditBackend, audit::ObserverChoice, enforce::EnforceBackend,
-    enforce::Exit, enforce::Reach, enforce::Summary, enforce::describe_duration, forward,
-    isolation, network,
+    Target, audit::AuditBackend, audit::ObserverChoice, enforce::EnforceBackend, enforce::Exit,
+    enforce::Reach, enforce::Summary, enforce::describe_duration, forward, isolation, network,
 };
 use crate::backend::{cgroup, probe};
 use crate::config::{self, Resolved};
 use crate::event::{Observer, Trace};
 use crate::hook::{self, Shell};
 use crate::hooks::{self, Hooks};
-use crate::policy::{Access, Egress, Policy, PortForward};
+use crate::policy::{Access, Egress, OnExit, Policy, PortForward, Workspace};
 use crate::profiles;
 use crate::reconcile::{self, Finding, Risk};
 use crate::registry::{self, Claim, Live};
 use crate::trust;
+use crate::workspace::{self, review, store};
 
 /// Layered, deny-by-default sandbox for running untrusted programs on Linux.
 #[derive(Debug, Parser)]
@@ -64,6 +64,8 @@ enum Command {
         #[arg(long, value_name = "SIG", value_parser = parse_signal)]
         signal: Option<Signal>,
     },
+    /// Review, commit or drop the workspace changes that runs kept.
+    Changes(ChangesArgs),
     /// Resolve and print the effective policy for a target.
     Show(ShowArgs),
     /// Inspect bundled profiles and generate profiles from audit traces.
@@ -420,6 +422,39 @@ fn parse_signal(value: &str) -> Result<Signal, String> {
     named.map_err(|_| "no signal has that name or number".into())
 }
 
+/// Working on a project copy-on-write, over whatever the policy says.
+#[derive(Debug, Default, clap::Args)]
+struct WorkspaceArgs {
+    /// Work on this directory copy-on-write: what the target changes in it is
+    /// kept apart from the real files until you commit it.
+    #[arg(long, value_name = "PATH")]
+    overlay: Option<String>,
+    /// Summarise what the target would change and drop it. Applies to the
+    /// configured overlay, or to the working directory where there is none.
+    #[arg(long)]
+    dry_run: bool,
+}
+
+impl WorkspaceArgs {
+    fn apply(&self, workspace: &mut Workspace) -> anyhow::Result<()> {
+        if let Some(raw) = &self.overlay {
+            let path = config::expand_flag_path(raw)
+                .map_err(|reason| anyhow::anyhow!("--overlay: {reason}"))?;
+            workspace.overlay = Some(path);
+            workspace.overlay_source = Some("--overlay".to_owned());
+        }
+        if self.dry_run {
+            workspace.on_exit = OnExit::Discard;
+            workspace.on_exit_source = Some("--dry-run".to_owned());
+            if workspace.overlay.is_none() {
+                workspace.overlay = Some(std::env::current_dir()?);
+                workspace.overlay_source = Some("--dry-run".to_owned());
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, clap::Args)]
 struct RunArgs {
     /// Name the run, for `bailey ps` and `bailey kill`. Refused when a live
@@ -459,6 +494,8 @@ struct RunArgs {
     timeout: Option<Duration>,
     #[command(flatten)]
     network: NetworkArgs,
+    #[command(flatten)]
+    workspace: WorkspaceArgs,
     /// The target executable, followed by its own arguments.
     #[arg(required = true, num_args = 1.., trailing_var_arg = true, allow_hyphen_values = true)]
     command: Vec<String>,
@@ -522,6 +559,8 @@ struct ShellArgs {
     no_isolate: bool,
     #[command(flatten)]
     network: NetworkArgs,
+    #[command(flatten)]
+    workspace: WorkspaceArgs,
 }
 
 #[derive(Debug, clap::Args)]
@@ -560,6 +599,88 @@ struct AuditArgs {
     /// The target executable, followed by its own arguments.
     #[arg(required = true, num_args = 1.., trailing_var_arg = true, allow_hyphen_values = true)]
     command: Vec<String>,
+}
+
+#[derive(Debug, clap::Args)]
+struct ChangesArgs {
+    #[command(subcommand)]
+    command: ChangesCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum ChangesCommand {
+    /// List the kept layers.
+    List,
+    /// Show every path a layer changes, and where it is stored.
+    Show(LayerArg),
+    /// Show how the files of a layer differ from the project.
+    Diff(LayerArg),
+    /// Write a layer's changes to the project, unless it changed too.
+    Commit(LayerArg),
+    /// Delete a layer.
+    Discard(LayerArg),
+}
+
+#[derive(Debug, clap::Args)]
+struct LayerArg {
+    /// The layer, as `bailey changes list` names it. Defaults to the newest
+    /// one of the current directory.
+    id: Option<String>,
+}
+
+impl LayerArg {
+    fn find(self) -> anyhow::Result<store::Layer> {
+        if let Some(id) = self.id {
+            return Ok(store::find(&id)?);
+        }
+        let here = std::env::current_dir()?;
+        let mut layers = store::list()?;
+        let newest = layers
+            .iter()
+            .position(|layer| layer.record.baseline.project == here);
+        if let Some(newest) = newest {
+            return Ok(layers.swap_remove(newest));
+        }
+        review::list(&layers);
+        anyhow::bail!("no kept layer is for this directory; name one")
+    }
+}
+
+/// End this process when whatever reads its output leaves, as a pager does.
+fn end_with_the_reader() {
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+}
+
+fn cmd_changes(args: ChangesArgs) -> anyhow::Result<i32> {
+    if !matches!(
+        args.command,
+        ChangesCommand::Commit(_) | ChangesCommand::Discard(_)
+    ) {
+        end_with_the_reader();
+    }
+    match args.command {
+        ChangesCommand::List => review::list(&store::list()?),
+        ChangesCommand::Show(layer) => review::show(&layer.find()?),
+        ChangesCommand::Diff(layer) => review::diff(&layer.find()?, &resolve_helper("diff")?)?,
+        ChangesCommand::Commit(layer) => {
+            let layer = layer.find()?;
+            workspace::commit_kept(&layer.id).map_err(|refused| anyhow::anyhow!("{refused}"))?;
+            for entry in layer.record.changes.refused() {
+                eprintln!("bailey: left out: {entry}");
+            }
+            eprintln!(
+                "bailey: committed `{}` to {}",
+                layer.id,
+                workspace::layer::shown(&layer.record.baseline.project)
+            );
+        }
+        ChangesCommand::Discard(layer) => {
+            let layer = layer.find()?;
+            workspace::discard_kept(&layer.id)?;
+            eprintln!("bailey: discarded `{}`", layer.id);
+        }
+    }
+    Ok(0)
 }
 
 #[derive(Debug, clap::Args)]
@@ -692,6 +813,7 @@ fn dispatch(command: Command) -> anyhow::Result<i32> {
         Command::Audit(args) => cmd_audit(args),
         Command::Ps { json } => cmd_ps(json),
         Command::Kill { name, signal } => cmd_kill(&name, signal),
+        Command::Changes(args) => cmd_changes(args),
         Command::Show(args) => cmd_show(args),
         Command::Profile(args) => cmd_profile(args),
         Command::Trust(args) => cmd_trust(args),
@@ -802,6 +924,15 @@ fn cmd_doctor() -> anyhow::Result<i32> {
             "    runs carry no user namespace to hold the kernel limit, so the \
              filter alone refuses namespace creation"
         );
+    }
+
+    match &caps.workspace_overlay {
+        Ok(()) => println!("  workspace overlay: available"),
+        Err(reason) => {
+            degraded = true;
+            println!("  workspace overlay: unavailable ({reason})");
+            println!("    runs that name an overlay are refused");
+        }
     }
 
     // The same decision a run makes from these facts, stated before anything
@@ -3037,6 +3168,7 @@ fn cmd_run(args: RunArgs) -> anyhow::Result<i32> {
         args.config.as_deref(),
         &args.quick_grants,
     )?;
+    args.workspace.apply(&mut resolved.policy.workspace)?;
     report_untrusted(&program, args.config.as_deref());
     warn_if_target_denied(&resolved.policy, &program);
     let claim = register(args.name.as_deref(), &program, &args.command)?;
@@ -3087,11 +3219,11 @@ fn cmd_run(args: RunArgs) -> anyhow::Result<i32> {
         keep_in_init: Vec::new(),
         claim,
     };
-    let code = backend.run(&resolved.policy, &target)?;
-    if let Err(err) = resolved.hooks.run_post_exit(code) {
+    let outcome = backend.spawn(&resolved.policy, &target)?.wait()?;
+    if let Err(err) = resolved.hooks.run_post_exit(outcome.exit.code) {
         eprintln!("bailey: post-exit hook failed: {err}");
     }
-    Ok(code)
+    Ok(outcome.code())
 }
 
 /// Run a shell under the policy for the directory it was launched from.
@@ -3114,6 +3246,7 @@ fn cmd_shell(args: ShellArgs) -> anyhow::Result<i32> {
         args.config.as_deref(),
         &args.quick_grants,
     )?;
+    args.workspace.apply(&mut resolved.policy.workspace)?;
     report_untrusted(&shell, args.config.as_deref());
     report_nesting();
     warn_if_home_granted(&dir);
@@ -3173,11 +3306,11 @@ fn cmd_shell(args: ShellArgs) -> anyhow::Result<i32> {
         keep_in_init: Vec::new(),
         claim,
     };
-    let code = backend.run(&resolved.policy, &target)?;
-    if let Err(err) = resolved.hooks.run_post_exit(code) {
+    let outcome = backend.spawn(&resolved.policy, &target)?.wait()?;
+    if let Err(err) = resolved.hooks.run_post_exit(outcome.exit.code) {
         eprintln!("bailey: post-exit hook failed: {err}");
     }
-    Ok(code)
+    Ok(outcome.code())
 }
 
 /// The directory for the combined CA bundle, when this run intercepts.
@@ -3323,6 +3456,14 @@ fn cmd_audit(args: AuditArgs) -> anyhow::Result<i32> {
         args.config.as_deref(),
         &QuickGrants::default(),
     )?;
+    if let Some(project) = &resolved.policy.workspace.overlay {
+        anyhow::bail!(
+            "the policy names a workspace overlay on `{}`, which needs isolation; an audit \
+             runs without it, so the target would write the real directory. Audit with a \
+             config that names no overlay, or enforce with `bailey run`.",
+            project.display()
+        );
+    }
     report_untrusted(&program, args.config.as_deref());
     let target_dir = target_dir(&program);
     let target = Target {
@@ -3561,7 +3702,7 @@ fn cmd_ps(json: bool) -> anyhow::Result<i32> {
 }
 
 /// A number of seconds in its two largest units.
-fn rough_duration(secs: u64) -> String {
+pub(crate) fn rough_duration(secs: u64) -> String {
     match secs {
         0..60 => format!("{secs}s"),
         60..3600 => format!("{}m{:02}s", secs / 60, secs % 60),
@@ -4432,6 +4573,7 @@ fn print_policy_to(
     }
 
     writeln!(out, "resources: {:?}", policy.resources).expect("writing the policy report");
+    print_workspace(out, policy);
 
     print_hooks(out, &resolved.hooks);
 
@@ -4453,6 +4595,50 @@ fn print_policy_to(
             "base"
         };
         writeln!(out, "  {name}={value}  ({origin})").expect("writing the policy report");
+    }
+}
+
+/// Print the workspace overlay of a policy, with what set each part of it.
+fn print_workspace(out: &mut impl io::Write, policy: &Policy) {
+    let workspace = &policy.workspace;
+    let Some(overlay) = &workspace.overlay else {
+        return;
+    };
+    let source = |source: &Option<String>| match source {
+        Some(source) => format!("set by {source}"),
+        None => "the default".to_owned(),
+    };
+    let project = overlay.canonicalize().unwrap_or_else(|_| overlay.clone());
+    let cap = policy
+        .resources
+        .disk_bytes
+        .unwrap_or(workspace::DEFAULT_DISK_BYTES);
+    let mut lines = vec![
+        format!(
+            "overlay: {} ({})",
+            overlay.display(),
+            source(&workspace.overlay_source)
+        ),
+        format!(
+            "on_exit: {} ({})",
+            workspace.on_exit.name(),
+            source(&workspace.on_exit_source)
+        ),
+        format!(
+            "disk: {} ({})",
+            workspace::layer::size(cap),
+            source(&workspace.disk_source)
+        ),
+    ];
+    if let Some(granted) = workspace::overridden(policy, &project) {
+        lines.push(format!(
+            "note: {}",
+            workspace::override_note(&project, &granted)
+        ));
+    }
+    writeln!(out, "workspace:").expect("writing the policy report");
+    for line in lines {
+        writeln!(out, "  {line}").expect("writing the policy report");
     }
 }
 
@@ -4608,6 +4794,45 @@ fn access_flags(access: Access) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn workspace(overlay: Option<&str>, dry_run: bool, configured: Option<&str>) -> Workspace {
+        let mut workspace = Workspace {
+            overlay: configured.map(PathBuf::from),
+            overlay_source: configured.map(|_| "bailey.toml".to_owned()),
+            on_exit: OnExit::Commit,
+            ..Workspace::default()
+        };
+        let args = WorkspaceArgs {
+            overlay: overlay.map(str::to_owned),
+            dry_run,
+        };
+        args.apply(&mut workspace).unwrap();
+        workspace
+    }
+
+    #[test]
+    fn dry_run_without_config_overlays_the_working_directory() {
+        let workspace = workspace(None, true, None);
+        assert_eq!(workspace.overlay, std::env::current_dir().ok());
+        assert_eq!(workspace.on_exit, OnExit::Discard);
+        assert_eq!(workspace.on_exit_source.as_deref(), Some("--dry-run"));
+    }
+
+    #[test]
+    fn dry_run_keeps_a_configured_path() {
+        let workspace = workspace(None, true, Some("/work"));
+        assert_eq!(workspace.overlay, Some("/work".into()));
+        assert_eq!(workspace.overlay_source.as_deref(), Some("bailey.toml"));
+        assert_eq!(workspace.on_exit, OnExit::Discard);
+    }
+
+    #[test]
+    fn overlay_flag_replaces_the_configured_path() {
+        let workspace = workspace(Some("/other"), false, Some("/work"));
+        assert_eq!(workspace.overlay, Some("/other".into()));
+        assert_eq!(workspace.overlay_source.as_deref(), Some("--overlay"));
+        assert_eq!(workspace.on_exit, OnExit::Commit);
+    }
 
     /// pasta forwards every bound port in both directions unless told not to,
     /// and a forwarded host port shows up in the namespace's own `/proc/net`

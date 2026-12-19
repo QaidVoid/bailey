@@ -410,7 +410,7 @@ fn connect_beneath(policy: &Policy, dir: &Path) -> bool {
 /// A home of `/` is not usable: the private home would be mounted at the sandbox
 /// root and the world grant on it would make the whole hierarchy writable. An
 /// unset or relative `HOME` falls back to the password database.
-fn real_home() -> Option<PathBuf> {
+pub(crate) fn real_home() -> Option<PathBuf> {
     if let Some(home) = std::env::var_os("HOME")
         && let Some(path) = home_from(Some(home.as_os_str()))
     {

@@ -53,6 +53,7 @@ fn doctor_reports_every_mechanism_with_its_consequence() {
     for mechanism in [
         "landlock",
         "user namespaces",
+        "workspace overlay",
         "cgroup delegation",
         "kernel BTF",
         "helper",
