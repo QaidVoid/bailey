@@ -240,14 +240,14 @@ fn a_record_names_the_runs_processes() {
 }
 
 #[test]
-fn the_sandbox_holds_no_descriptor_of_the_registry() {
+fn the_target_reaches_no_descriptor_of_the_registry() {
     if !isolated() {
         return;
     }
     let user = User::new();
     let output = user
         .bailey("run")
-        .args(["sh", "-c", "ls -l /proc/1/fd"])
+        .args(["sh", "-c", "ls -l /proc/[0-9]*/fd"])
         .output()
         .unwrap();
     let listing = String::from_utf8_lossy(&output.stdout);

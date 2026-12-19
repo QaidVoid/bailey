@@ -5,6 +5,7 @@
 mod common;
 
 use std::fs;
+use std::io::{PipeReader, PipeWriter};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -359,24 +360,52 @@ fn pid_one_keeps_only_the_descriptors_it_is_told_to() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let kept = fs::File::create(dir.path().join("kept")).unwrap();
-    let _other = fs::File::create(dir.path().join("other")).unwrap();
     let listing = dir.path().join("listing");
+    let (kept, kept_writer) = std::io::pipe().unwrap();
+    let (other, other_writer) = std::io::pipe().unwrap();
+    let name = |writer: &PipeWriter| {
+        let link = format!("/proc/self/fd/{}", writer.as_raw_fd());
+        fs::read_link(link).unwrap().display().to_string()
+    };
+    let names = [name(&kept_writer), name(&other_writer)];
     let mut backend = backend(true);
-    backend.keep_in_init = vec![kept.as_raw_fd()];
-    let script = format!(
-        "{{ ls -l /proc/1/fd; echo TARGET; ls -l /proc/self/fd; }} > {}",
-        listing.display()
-    );
+    backend.keep_in_init = vec![kept_writer.as_raw_fd()];
+    let script = format!("ls -l /proc/self/fd > {}; sleep 60", listing.display());
     let mut run = backend
         .spawn(&policy(Some(dir.path())), &shell(&script))
         .unwrap();
-    assert_eq!(run.wait().unwrap().exit.code, 0);
-    let listing = fs::read_to_string(listing).unwrap();
-    let (init, target) = listing.split_once("TARGET").unwrap();
-    assert!(init.contains("/kept"), "{init}");
-    assert!(!init.contains("/other"), "{init}");
-    assert!(!target.contains("/kept"), "{target}");
+    drop((kept_writer, other_writer));
+
+    let limit = Duration::from_secs(10);
+    assert!(
+        closed_within(&other, limit),
+        "an unnamed descriptor is held"
+    );
+    assert!(!closed_within(&kept, Duration::ZERO), "a named one is not");
+    let deadline = Instant::now() + limit;
+    while !fs::read_to_string(&listing).is_ok_and(|listing| listing.contains(" -> ")) {
+        assert!(Instant::now() < deadline, "the target listed nothing");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let listing = fs::read_to_string(&listing).unwrap();
+    assert!(
+        !names.iter().any(|name| listing.contains(name)),
+        "{listing}"
+    );
+
+    run.kill().unwrap();
+    run.wait().unwrap();
+    assert!(closed_within(&kept, limit), "the init outlived its run");
+}
+
+/// Whether every process holding the other end of `pipe` lets go of it in time.
+fn closed_within(pipe: &PipeReader, limit: Duration) -> bool {
+    let mut poll = libc::pollfd {
+        fd: pipe.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    unsafe { libc::poll(&mut poll, 1, limit.as_millis() as i32) == 1 }
 }
 
 /// A process whose name is `comm` and whose command line mentions `needle`.

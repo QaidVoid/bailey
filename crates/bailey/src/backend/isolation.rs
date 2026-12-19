@@ -355,6 +355,10 @@ pub fn enter(plan: &IsolationPlan, create_guard: bool, handoff: RawFd) -> io::Re
 /// the target's own exit code, or `128 + signal` when the target died by
 /// signal.
 ///
+/// This process still holds the caller's environment and memory, so it is made
+/// unreadable before the target exists. Executing the target undoes that for
+/// the target alone.
+///
 /// Once the target has been executed, handles to this process and to the
 /// target go to the supervising process through `handoff`.
 ///
@@ -376,6 +380,9 @@ pub fn run_as_init(
     }
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
+    }
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+        return Err(io::Error::last_os_error());
     }
     let pid = command.spawn()?.id();
     hand_over(unsafe { OwnedFd::from_raw_fd(handoff) }, pid)?;

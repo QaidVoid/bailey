@@ -168,6 +168,35 @@ fn ungranted_path_is_absent_under_isolation() {
 /// until the run ended, and enough leaked zombies drain the kernel's PID
 /// space until `fork` fails on the whole host. The supervisor takes the role
 /// instead and reaps what reparents to it.
+/// PID 1 is a copy of bailey, whose memory and environment are the caller's.
+#[test]
+fn the_init_shows_the_target_nothing_of_the_caller() {
+    if !isolation_active() {
+        return common::skip("namespace isolation is unavailable");
+    }
+    let output = Command::new(bailey())
+        .env("CALLERS_SECRET", "hunter2")
+        .args([
+            "run",
+            "--quiet",
+            "--allow-read",
+            "/proc",
+            "--",
+            "/bin/sh",
+            "-c",
+        ])
+        .arg(
+            "for file in environ maps mem auxv fd/0; do \
+             head -c 1 /proc/1/$file > /dev/null 2>&1 && echo \"$file\"; done; \
+             ls /proc/1/fd; head -c 1 /proc/self/environ > /dev/null && echo own",
+        )
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stdout, "own\n", "{stderr}");
+}
+
 #[test]
 fn orphans_a_target_leaves_are_reaped() {
     if !isolation_active() {
