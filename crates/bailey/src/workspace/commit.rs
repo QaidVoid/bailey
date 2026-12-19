@@ -39,7 +39,7 @@ impl std::fmt::Display for Conflict {
 }
 
 /// Open the project, failing when its path names another directory now.
-pub(super) fn open_project(baseline: &Baseline) -> io::Result<File> {
+pub(crate) fn open_project(baseline: &Baseline) -> io::Result<File> {
     let project = open_directory(&baseline.project)?;
     let meta = project.metadata()?;
     if (meta.dev(), meta.ino()) != (baseline.device, baseline.inode) {
@@ -442,13 +442,13 @@ static ARRIVED: AtomicI32 = AtomicI32::new(0);
 /// A handler is used rather than a mask, since a mask covers one thread. One
 /// commit of the process holds them at a time, so each puts back what was there
 /// before any of them.
-pub(super) struct DeferredSignals {
+pub(crate) struct DeferredSignals {
     before: Vec<(libc::c_int, libc::sigaction)>,
     _held: MutexGuard<'static, ()>,
 }
 
 impl DeferredSignals {
-    pub(super) fn hold() -> Self {
+    pub(crate) fn hold() -> Self {
         extern "C" fn arrived(signal: libc::c_int) {
             ARRIVED.store(signal, Ordering::SeqCst);
         }

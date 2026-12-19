@@ -16,6 +16,7 @@ kernel:
   landlock: ABI 7
   user namespaces: yes
   workspace overlay: available
+  environments: available, with up to 63 user namespaces inside
   cgroup delegation: no
     resource limits will be skipped
     systemd is not init; there is no user manager to ask
@@ -37,6 +38,10 @@ named, and runs with a [workspace overlay](/guide/workspace) are refused:
   workspace overlay: unavailable (...)
     runs that name an overlay are refused
 ```
+
+The environments line is a try as well. It keeps a small layer where the
+[environments](/guide/agent-environments) are stored, and creates a user namespace
+from within one.
 
 Where limits would otherwise be skipped, `doctor` asks the systemd user manager
 for a delegated scope the same way a run would, and says where the delegation

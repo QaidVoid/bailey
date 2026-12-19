@@ -62,6 +62,24 @@ sandbox helps.
 | Cannot read your environment variables | Built environment | Enforced; only named variables cross |
 | Cannot supply its own policy | Trust store | Enforced; a discovered config applies only once accepted |
 
+
+### In an environment
+
+An [environment](/guide/agent-environments) gives up some of this so that programs
+in it can build sandboxes. Landlock forbids every mount, so no Landlock rule holds,
+and the refusal of new namespaces is lifted up to a count.
+
+| Property | Mechanism | Status |
+| --- | --- | --- |
+| Cannot write the host | Read-only mounts made outside every namespace the target can create | Enforced for every grant. The project's writes go to a layer |
+| Cannot uncover a denied path | Mounts locked by the kernel | Enforced |
+| Cannot see or signal host processes | PID namespace | Enforced |
+| Cannot reach the process that holds the environment | It holds no capability, is not dumpable, and ignores signals from inside | Enforced |
+| Cannot reach a destination the policy does not name | The same network namespace and rules as a run | Enforced |
+| Cannot type into your terminal, or use your keyrings, `io_uring`, `bpf` or `perf` | seccomp, which every nested sandbox inherits | Enforced |
+| Cannot attack kernel code that needs a user namespace | None | Not enforced. The number of namespaces is bounded |
+| Cannot execute, or connect to a socket in, what it may read | None | Not enforced, and said on entry |
+
 ## Where the guarantees end
 
 **Non-TCP traffic in the host's namespace.** Allowing egress prefers the

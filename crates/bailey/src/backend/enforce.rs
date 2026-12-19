@@ -55,6 +55,7 @@ use crate::backend::{Backend, BackendError, Target, random_suffix};
 /// stack a second one.
 const AUDIT_LISTENER_MARKER: &str = "BAILEY_AUDIT_LISTENER";
 use crate::embed::SyscallGroup;
+use crate::environment;
 use crate::event::Usage;
 use crate::policy::{self, Egress, FsRule, Policy, PortForward, ResourceLimits};
 use crate::registry::{self, Claim, Process, Running};
@@ -346,6 +347,29 @@ impl EnforceBackend {
     /// The run is waited on as a child of this process, so the process must
     /// not ignore `SIGCHLD` or reap children it did not start.
     pub fn spawn(&self, policy: &Policy, target: &Target) -> Result<RunHandle, BackendError> {
+        self.start(policy, target, None)
+    }
+
+    /// Establish the world of an environment, held by a PID 1 that starts no
+    /// target. `target` is the program its world is made for.
+    ///
+    /// Sessions join it later and confine themselves, so neither Landlock nor
+    /// the limits of a process apply here.
+    pub(crate) fn hold(
+        &self,
+        policy: &Policy,
+        target: &Target,
+        place: &environment::Place,
+    ) -> Result<RunHandle, BackendError> {
+        self.start(policy, target, Some(place))
+    }
+
+    fn start(
+        &self,
+        policy: &Policy,
+        target: &Target,
+        environment: Option<&environment::Place>,
+    ) -> Result<RunHandle, BackendError> {
         if self.audit_listener.is_some() && self.isolate {
             return Err(BackendError::Command(
                 "the fallback observer cannot run under namespace isolation: the \
@@ -530,8 +554,19 @@ impl EnforceBackend {
             report.note(exposure);
         }
         let mut session = None;
+        let mut mount = None;
         let mut implicit_write = self.implicit_write.clone();
-        if let Some(project) = &overlay {
+        if let (Some(project), Some(place)) = (&overlay, environment) {
+            mount = Some(isolation::Overlay {
+                project: project.clone(),
+                visible: workspace::visible(policy, project),
+                identity: place.identity,
+                layer: isolation::Layer::Disk {
+                    upper: place.upper.clone(),
+                    work: place.work.clone(),
+                },
+            });
+        } else if let Some(project) = &overlay {
             let host = workspace::Host {
                 isolate: self.isolate,
                 nested,
@@ -562,6 +597,7 @@ impl EnforceBackend {
             }
             implicit_write.push(project.clone());
         }
+        mount = mount.or_else(|| session.as_ref().map(|session| session.mount(policy)));
         world
             .prepare(nested, &mut report)
             .map_err(BackendError::Io)?;
@@ -763,7 +799,7 @@ impl EnforceBackend {
             mode == NetworkMode::Isolated,
         );
         plan.add_world_grants(&world);
-        if !keep_mount {
+        if !keep_mount && environment.is_none() {
             plan.report_gaps(&mut report);
         }
 
@@ -773,18 +809,19 @@ impl EnforceBackend {
                 if let Some(project) = &overlay {
                     report.applied(&format!("workspace overlay on {}", project.display()));
                 }
-                let plan = build_isolation_plan(
+                let mut plan = build_isolation_plan(
                     policy,
                     mode,
                     &world,
                     &implicit_write,
-                    session.as_ref(),
+                    mount.take(),
                     ca_bundle_file.as_deref(),
                     &registry::reserved()
                         .into_iter()
                         .chain(workspace::store::state_dir())
                         .collect::<Vec<_>>(),
                 )?;
+                plan.read_only_binds = environment.is_some();
                 staging.dirs.push(plan.staging.clone());
                 // The bind source has to exist before it is bound at /tmp. It
                 // is created empty, which is what /tmp starts as anyway.
@@ -812,6 +849,13 @@ impl EnforceBackend {
             None
         };
 
+        if isolation.is_none() && environment.is_some() {
+            return Err(BackendError::Command(
+                "an environment needs unprivileged user namespaces, which this host does not \
+                 provide"
+                    .into(),
+            ));
+        }
         if isolation.is_none() {
             report_unenforceable_denials(policy, nested, &mut report);
             report_widened_grants(policy, &implicit_write, nested, &mut report);
@@ -934,6 +978,12 @@ impl EnforceBackend {
         }
         let stop_before_exec = self.stop_before_exec;
         let create_guard = creates_guard(self.guard_in_place);
+        let namespaces = if environment.is_some() {
+            environment::NAMESPACES
+        } else {
+            1
+        };
+        let held = environment.map(|place| (place.lock, place.entry));
         let audit_listener = self.audit_listener;
         let file_bytes = policy.resources.file_bytes;
         let open_files = policy.resources.open_files;
@@ -977,6 +1027,7 @@ impl EnforceBackend {
             .keep_in_init
             .iter()
             .copied()
+            .chain(held.into_iter().flat_map(|(lock, entry)| [lock, entry]))
             .chain([setup_error_fd])
             .chain(handoff_fd)
             .chain(forward_fd)
@@ -991,7 +1042,7 @@ impl EnforceBackend {
                 // inherited across fork and exec, so every process the target
                 // goes on to start carries it too, and lowering it here cannot
                 // be undone by a target that has no privilege to raise it.
-                if let Some(bytes) = file_bytes {
+                if let Some(bytes) = file_bytes.filter(|_| held.is_none()) {
                     set_file_size_limit(bytes)?;
                 }
                 // A process may raise its own soft limit as far as the hard
@@ -1020,7 +1071,7 @@ impl EnforceBackend {
                     std::fs::write(procs, "0")?;
                 }
                 if let (Some(isolation), Some(handoff)) = (&isolation, handoff_fd) {
-                    isolation::enter(isolation, create_guard, handoff)
+                    isolation::enter(isolation, create_guard.then_some(namespaces), handoff)
                         .map_err(|error| io::Error::other(format!("enter: {error}")))?;
                 } else if network_only {
                     network::enter_isolated(create_guard)?;
@@ -1028,7 +1079,7 @@ impl EnforceBackend {
                 // After the namespaces, where the count starts at this process:
                 // set before them it would charge the fork isolation makes to
                 // reach PID 1 against the policy's number.
-                if let Some(max) = pids_via_rlimit {
+                if let Some(max) = pids_via_rlimit.filter(|_| held.is_none()) {
                     set_process_limit(max)?;
                 }
                 // Inside the namespace now and before any policy: the forward
@@ -1037,6 +1088,24 @@ impl EnforceBackend {
                 // closed here at exec.
                 if let Some(fd) = forward_fd {
                     forward::arm(fd, &forward_ports)?;
+                }
+                if let (Some(isolation), Some(handoff), Some((lock, entry))) =
+                    (&isolation, handoff_fd, held)
+                {
+                    drop_capabilities(true)?;
+                    return Err(environment::holder::execute(
+                        &environment::holder::Holding {
+                            staging: isolation.staging.clone(),
+                            handoff,
+                            errors: setup_error_fd,
+                            lock,
+                            entry,
+                        },
+                    ));
+                }
+                if let Some(isolation) = &isolation {
+                    isolation::switch_root(&isolation.staging, &isolation.cwd)
+                        .map_err(|error| io::Error::other(format!("enter: {error}")))?;
                 }
                 // Landlock and self-serve mounts cannot be combined: this
                 // kernel refuses a new filesystem to any process under a
@@ -1193,6 +1262,7 @@ impl EnforceBackend {
             timeout: self.timeout,
             deadline,
             workspace: session,
+            variables: policy.env.clone(),
             outcome: None,
         })
     }
@@ -1345,7 +1415,7 @@ fn close_on_exec_now(kept: &[RawFd]) -> io::Result<()> {
 
 /// Tell the supervising process why the setup failed: a zero byte and the
 /// error number for a system error, the message for any other.
-fn send_setup_error(fd: RawFd, error: &io::Error) {
+pub(crate) fn send_setup_error(fd: RawFd, error: &io::Error) {
     let bytes = match error.raw_os_error() {
         Some(errno) => [&[0], errno.to_ne_bytes().as_slice()].concat(),
         None => error.to_string().into_bytes(),
@@ -1355,7 +1425,7 @@ fn send_setup_error(fd: RawFd, error: &io::Error) {
 
 /// The error a failed start reports: what the child sent, or `fallback` when
 /// it sent nothing.
-fn setup_failure(sent: OwnedFd, fallback: io::Error) -> BackendError {
+pub(crate) fn setup_failure(sent: OwnedFd, fallback: io::Error) -> BackendError {
     let mut bytes = Vec::new();
     let _ = io::Read::read_to_end(&mut std::fs::File::from(sent), &mut bytes);
     match bytes.as_slice() {
@@ -1602,6 +1672,7 @@ pub struct RunHandle {
     timeout: Option<Duration>,
     deadline: Option<Instant>,
     workspace: Option<workspace::Session>,
+    variables: crate::policy::EnvPolicy,
     outcome: Option<Outcome>,
 }
 
@@ -1638,6 +1709,7 @@ impl RunHandle {
             timeout: None,
             deadline: None,
             workspace: None,
+            variables: Default::default(),
             outcome: None,
         }
     }
@@ -1655,6 +1727,22 @@ impl RunHandle {
     /// A pidfd for the target.
     pub fn pidfd(&self) -> BorrowedFd<'_> {
         self.started.target.as_fd()
+    }
+
+    /// The variables the target was given beyond what the caller's environment
+    /// decides.
+    pub(crate) fn variables(&self) -> &crate::policy::EnvPolicy {
+        &self.variables
+    }
+
+    /// PID 1 of the sandbox, under isolation.
+    pub(crate) fn init(&self) -> Option<&PidFd> {
+        self.started.init.as_ref()
+    }
+
+    /// The file a process joins the run's own cgroup through, when it has one.
+    pub(crate) fn cgroup_procs(&self) -> Option<PathBuf> {
+        self.setup.as_ref()?.cgroup.procs_path()
     }
 
     /// The id of the cgroup the target belongs to, when it has one of its own.
@@ -2324,7 +2412,7 @@ fn build_isolation_plan(
     mode: NetworkMode,
     world: &World,
     implicit_write: &[PathBuf],
-    workspace: Option<&workspace::Session>,
+    workspace: Option<isolation::Overlay>,
     ca_bundle: Option<&Path>,
     reserved: &[PathBuf],
 ) -> Result<IsolationPlan, BackendError> {
@@ -2374,9 +2462,9 @@ fn build_isolation_plan(
     //
     // The project of an overlay is such a directory that is never bound. What
     // the policy grants beneath it arrives through the overlay.
-    let overlay = workspace.map(|session| BindMount {
-        source: session.baseline.project.clone(),
-        at: workspace::visible(policy, &session.baseline.project),
+    let overlay = workspace.as_ref().map(|mount| BindMount {
+        source: mount.project.clone(),
+        at: mount.visible.clone(),
         is_dir: true,
     });
     let mut roots: Vec<(PathBuf, PathBuf)> = overlay
@@ -2578,14 +2666,8 @@ fn build_isolation_plan(
         ca_bundle_source,
         ca_bundle_overlays,
         ca_bundle_visible,
-        overlay: workspace
-            .zip(overlay)
-            .map(|(session, mount)| isolation::Overlay {
-                project: mount.source,
-                visible: mount.at,
-                identity: (session.baseline.device, session.baseline.inode),
-                cap: session.cap,
-            }),
+        overlay: workspace,
+        read_only_binds: false,
     })
 }
 
@@ -2968,14 +3050,6 @@ pub(crate) fn set_no_new_privs() -> io::Result<()> {
     Ok(())
 }
 
-/// Caps the size of any single file the target writes.
-///
-/// Both the soft and hard limit are set. Leaving the hard limit alone would
-/// leave the soft one advisory, since a process may raise its own soft limit
-/// up to the hard one, and the target is exactly the party being restrained.
-///
-/// Exceeding it raises SIGXFSZ, and a write past the limit fails with EFBIG
-/// for a process that handles or ignores the signal.
 /// Drop every capability, so the target cannot act on the namespace it is in.
 ///
 /// With `keep_mount`, `CAP_SYS_ADMIN` survives instead. This is what
@@ -2985,7 +3059,7 @@ pub(crate) fn set_no_new_privs() -> io::Result<()> {
 /// A run without a user namespace of its own cannot trim its bounding set. It
 /// has no capability to begin with, and `no_new_privs` keeps it from gaining
 /// one.
-fn drop_capabilities(keep_mount: bool) -> io::Result<()> {
+pub(crate) fn drop_capabilities(keep_mount: bool) -> io::Result<()> {
     let kept: &[Capability] = if keep_mount {
         &[Capability::SysAdmin]
     } else {
@@ -3019,7 +3093,7 @@ pub(crate) fn set_no_core_dumps() -> io::Result<()> {
 ///
 /// The soft and hard limit are both set, since a process may raise its own
 /// soft limit as far as the hard one.
-fn set_process_limit(max: u64) -> io::Result<()> {
+pub(crate) fn set_process_limit(max: u64) -> io::Result<()> {
     let limit = libc::rlimit {
         rlim_cur: max as libc::rlim_t,
         rlim_max: max as libc::rlim_t,
@@ -3030,6 +3104,14 @@ fn set_process_limit(max: u64) -> io::Result<()> {
     Ok(())
 }
 
+/// Caps the size of any single file the target writes.
+///
+/// Both the soft and hard limit are set. Leaving the hard limit alone would
+/// leave the soft one advisory, since a process may raise its own soft limit
+/// up to the hard one, and the target is exactly the party being restrained.
+///
+/// Exceeding it raises SIGXFSZ, and a write past the limit fails with EFBIG
+/// for a process that handles or ignores the signal.
 pub(crate) fn set_file_size_limit(bytes: u64) -> io::Result<()> {
     let limit = libc::rlimit {
         rlim_cur: bytes as libc::rlim_t,
@@ -3298,6 +3380,51 @@ pub(crate) fn build_seccomp_filter(
     // here is what leaves a namespace a target does build holding nothing it
     // could not already reach.
 
+    let filter = SeccompFilter::new(
+        rules,
+        SeccompAction::Allow,
+        SeccompAction::Errno(libc::EPERM as u32),
+        target_arch()?,
+    )?;
+    Ok(prepend_seccomp_guards(filter.try_into()?))
+}
+
+/// The filter of everything that runs in an environment.
+///
+/// A program there may build sandboxes, so namespaces and mounts are left to
+/// the kernel's own checks. What is refused reaches past every namespace: the
+/// caller's terminal and keyrings, and large kernel surfaces no sandbox needs.
+pub(crate) fn environment_seccomp_program() -> anyhow::Result<seccompiler::BpfProgram> {
+    use seccompiler::{
+        SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter, SeccompRule,
+    };
+
+    let mut rules: BTreeMap<libc::c_long, Vec<SeccompRule>> = [
+        libc::SYS_keyctl,
+        libc::SYS_add_key,
+        libc::SYS_request_key,
+        libc::SYS_io_uring_setup,
+        libc::SYS_io_uring_enter,
+        libc::SYS_io_uring_register,
+        libc::SYS_userfaultfd,
+        libc::SYS_bpf,
+        libc::SYS_perf_event_open,
+    ]
+    .into_iter()
+    .map(|nr| (nr, Vec::new()))
+    .collect();
+    let injections = TERMINAL_INJECTION_IOCTLS
+        .iter()
+        .map(|&(_, request)| {
+            Ok(SeccompRule::new(vec![SeccompCondition::new(
+                1,
+                SeccompCmpArgLen::Dword,
+                SeccompCmpOp::Eq,
+                request,
+            )?])?)
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    rules.insert(libc::SYS_ioctl, injections);
     let filter = SeccompFilter::new(
         rules,
         SeccompAction::Allow,
@@ -3960,6 +4087,7 @@ fn limits_skip_reason(failure: Option<&str>, scope_failure: Option<&str>) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::skip;
 
     /// A listener handover cannot be combined with namespace isolation. The
     /// guard runs before any setup, so the refusal costs nothing and leaves
@@ -3984,7 +4112,6 @@ mod tests {
     }
     use crate::policy::{Access, DeviceRule, Egress, FsRule, PortForward, ResourceLimits};
     use std::collections::BTreeSet;
-    use std::io::Write as _;
 
     /// The skip reason is the one place a user learns what an older kernel
     /// costs a connect-list policy, so it must say both the requirement and
@@ -4042,26 +4169,6 @@ mod tests {
             "no writable delegated cgroup; systemd user scope: \
              org.freedesktop.systemd1.ScopeNotRunning: refused"
         );
-    }
-
-    /// Report a unit test as skipped and record the skip where CI asks for
-    /// it, mirroring `tests/common/mod.rs`: the same printed line, the same
-    /// log line, with the thread's module path as the test's name.
-    fn skip(reason: &str) {
-        eprintln!("skipping: {reason}");
-        let Some(path) = std::env::var_os("BAILEY_TEST_SKIP_LOG") else {
-            return;
-        };
-        let Ok(mut log) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-        else {
-            return;
-        };
-        let name = std::thread::current();
-        let test = name.name().unwrap_or("unknown");
-        let _ = writeln!(log, "{}::{}\t{}", env!("CARGO_CRATE_NAME"), test, reason);
     }
 
     /// The fallback is opt-in twice over: it needs both `address_space` set

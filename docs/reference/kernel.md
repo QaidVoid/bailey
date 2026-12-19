@@ -14,6 +14,7 @@ reports what it could not enforce.
 | Landlock ABI 6 | Scoping abstract sockets and signals | 6.12 | Host abstract sockets and signals are reachable |
 | Unprivileged user namespaces | The isolation layer, and a denied egress | long-standing, often disabled | Falls back to Landlock and seccomp, warned; egress is restricted by TCP port only |
 | `user.` extended attributes on tmpfs | The [workspace overlay](/guide/workspace), with unprivileged user namespaces | 6.6 | A run that names an overlay is refused |
+| Overlayfs mounted without privileges, on a filesystem with `user.` extended attributes | [Environments](/guide/agent-environments), with unprivileged user namespaces | 5.12 | An environment is not started |
 | cgroup v2 with delegation | Resource limits | long-standing | Limits skipped, warned |
 | seccomp filters | Syscall denylist | long-standing | Run fails to establish |
 | seccomp user notification with `SECCOMP_USER_NOTIF_FLAG_CONTINUE` | The fallback audit observer | 5.5 | Audit needs the privileged helper; without it, `bailey audit` refuses |

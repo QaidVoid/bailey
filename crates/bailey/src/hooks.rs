@@ -7,7 +7,7 @@
 use std::process::Command;
 
 /// Commands run at defined points in a sandbox run.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Hooks {
     /// Commands run before the target starts. A failure aborts the run.
     pub pre_launch: Vec<String>,

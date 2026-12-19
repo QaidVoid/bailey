@@ -1,0 +1,174 @@
+//! Measuring and deleting the storage of an environment.
+
+use std::collections::HashSet;
+use std::ffi::{CString, OsStr, OsString};
+use std::fs::{self, File};
+use std::io;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::Path;
+
+use crate::workspace::open_directory;
+use crate::workspace::tree::{Node, names, open_within};
+
+/// The bytes on disk of everything in `dirs`.
+///
+/// What cannot be opened, or is gone before it is, counts as nothing.
+pub(super) fn measure(dirs: &[&Path]) -> io::Result<u64> {
+    let mut seen = HashSet::new();
+    let mut bytes = 0;
+    for dir in dirs {
+        visit(dir, &mut |node| {
+            let meta = &node.meta;
+            if meta.nlink() < 2 || meta.is_dir() || seen.insert((meta.dev(), meta.ino())) {
+                bytes += meta.blocks() * 512;
+            }
+        })?;
+    }
+    Ok(bytes)
+}
+
+/// Delete `dir` and everything in it, whatever its directories allow, unless
+/// something is mounted there. Nothing being there is what was asked for.
+pub(super) fn erase(dir: &Path) -> io::Result<()> {
+    let root = match open_named(dir).and_then(|named| let_in(named, 0o700)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        root => root?,
+    };
+    let listed = names(&root)?;
+    let mut levels = vec![(OsString::new(), root, listed)];
+    while let Some((_, within, left)) = levels.last_mut() {
+        if let Some(name) = left.pop() {
+            match unlink(within, &name, 0) {
+                Err(error) if error.raw_os_error() == Some(libc::EISDIR) => {
+                    let inner =
+                        let_in(open_within(within, Path::new(&name), libc::O_PATH)?, 0o700)?;
+                    let listed = names(&inner)?;
+                    levels.push((name, inner, listed));
+                }
+                removed => removed?,
+            }
+        } else if let Some((name, ..)) = levels.pop()
+            && let Some((_, parent, _)) = levels.last()
+        {
+            unlink(parent, &name, libc::AT_REMOVEDIR)?;
+        }
+    }
+    fs::remove_dir(dir)
+}
+
+/// Remove `name` from `dir`. One that is gone already is no error.
+fn unlink(dir: &File, name: &OsStr, flags: libc::c_int) -> io::Result<()> {
+    let name = CString::new(name.as_bytes())?;
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), flags) } == 0 {
+        return Ok(());
+    }
+    match io::Error::last_os_error() {
+        error if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        error => Err(error),
+    }
+}
+
+/// Open the directory of the user's own at `dir`, letting them in first if its
+/// mode keeps them out: an agent may change the modes of the project's root and
+/// of its home.
+pub(super) fn open_own(dir: &Path) -> io::Result<File> {
+    let_in(open_named(dir)?, 0o500)
+}
+
+fn open_named(dir: &Path) -> io::Result<OwnedFd> {
+    let named = File::options()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)?;
+    Ok(named.into())
+}
+
+/// Open the directory that `named` names for reading. Its owner gets every
+/// permission first if its mode lacks one of `needed`.
+fn let_in(named: OwnedFd, needed: u32) -> io::Result<File> {
+    let named = File::from(named);
+    let mode = named.metadata()?.mode() & 0o7777;
+    if mode & needed != needed {
+        let path = format!("/proc/self/fd/{}", named.as_raw_fd());
+        fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700))?;
+    }
+    open_within(&named, Path::new(""), libc::O_DIRECTORY).map(File::from)
+}
+
+/// Visit everything beneath `dir` without following a symlink or crossing a
+/// mount, in no more than one open directory for each level.
+fn visit(dir: &Path, seen: &mut dyn FnMut(&Node)) -> io::Result<()> {
+    let root = match open_directory(dir) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Ok(()),
+        root => root?,
+    };
+    let listed = names(&root)?;
+    let mut levels: Vec<(File, Vec<OsString>)> = vec![(root, listed)];
+    while let Some((dir, left)) = levels.last_mut() {
+        let Some(name) = left.pop() else {
+            levels.pop();
+            continue;
+        };
+        let find = |dir: &File| open_within(dir, Path::new(&name), libc::O_PATH).and_then(Node::of);
+        let Ok(node) = find(dir) else {
+            continue;
+        };
+        seen(&node);
+        if !node.is_dir() {
+            continue;
+        }
+        if let Ok(inner) = node.directory()
+            && let Ok(listed) = names(&inner)
+        {
+            levels.push((inner, listed));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use super::*;
+
+    #[test]
+    fn a_file_with_two_names_counts_once() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("one"), vec![1; 1 << 20]).unwrap();
+        let before = measure(&[dir.path()]).unwrap();
+        assert!(before >= 1 << 20, "{before}");
+        fs::hard_link(dir.path().join("one"), dir.path().join("two")).unwrap();
+        assert_eq!(measure(&[dir.path()]).unwrap(), before);
+    }
+
+    #[test]
+    fn what_a_symlink_names_is_not_counted_or_deleted() {
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("big"), vec![1; 1 << 20]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        fs::create_dir(&store).unwrap();
+        symlink(outside.path(), store.join("link")).unwrap();
+        assert!(measure(&[&store]).unwrap() < 1 << 20);
+        erase(&store).unwrap();
+        assert!(!store.exists());
+        assert!(outside.path().join("big").exists());
+    }
+
+    #[test]
+    fn a_directory_closed_to_its_owner_is_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let closed = store.join("work/closed");
+        fs::create_dir_all(&closed).unwrap();
+        fs::write(closed.join("file"), "").unwrap();
+        for mode in [0o500, 0] {
+            fs::set_permissions(&closed, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        erase(&store).unwrap();
+        assert!(!store.exists());
+    }
+}

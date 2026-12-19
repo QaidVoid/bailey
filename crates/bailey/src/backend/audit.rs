@@ -277,28 +277,7 @@ fn report_envelope(envelope: &Policy, policy: &Policy) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Report a unit test as skipped and record the skip where CI asks for
-    /// it, mirroring `tests/common/mod.rs` and the other lib-side helpers:
-    /// the same printed line, the same log shape, keyed by crate and module
-    /// path.
-    fn skip(reason: &str) {
-        eprintln!("skipping: {reason}");
-        let Some(path) = std::env::var_os("BAILEY_TEST_SKIP_LOG") else {
-            return;
-        };
-        let Ok(mut log) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-        else {
-            return;
-        };
-        use std::io::Write as _;
-        let name = std::thread::current();
-        let test = name.name().unwrap_or("unknown");
-        let _ = writeln!(log, "{}::{}\t{}", env!("CARGO_CRATE_NAME"), test, reason);
-    }
+    use crate::test_support::skip;
 
     /// A trivial target that exits at once.
     fn target() -> Target {

@@ -16,9 +16,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::backend::BackendError;
 use crate::backend::enforce::{Exit, Summary, to_host_path};
+use crate::backend::isolation;
 use crate::backend::world::World;
 use crate::policy::{Access, FsRule, OnExit, Policy};
-use commit::{Conflict, DeferredSignals, Stopped, apply, conflicts, open_project};
+pub(crate) use commit::DeferredSignals;
+use commit::{Conflict, Stopped, apply, conflicts, open_project};
 use layer::{ChangeSet, Difference, Entry, Kind, LISTED, shown, size};
 use store::{Layer, Record, State};
 
@@ -26,7 +28,7 @@ mod commit;
 pub(crate) mod layer;
 pub(crate) mod review;
 pub(crate) mod store;
-mod tree;
+pub(crate) mod tree;
 
 /// The cap on a run's layer when the policy sets none, in bytes.
 pub const DEFAULT_DISK_BYTES: u64 = 1 << 30;
@@ -49,7 +51,8 @@ pub struct Baseline {
 }
 
 impl Baseline {
-    fn of(project: &Path) -> io::Result<Self> {
+    /// Note what `project` is like now.
+    pub(crate) fn of(project: &Path) -> io::Result<Self> {
         use nix::time::{ClockId, clock_gettime};
 
         let mut asked = clock_gettime(ClockId::CLOCK_REALTIME)?;
@@ -349,7 +352,7 @@ pub(crate) fn visible(policy: &Policy, project: &Path) -> PathBuf {
 }
 
 /// `path` as the kernel resolves it, up to the first part that does not exist.
-fn resolved(path: &Path) -> PathBuf {
+pub(crate) fn resolved(path: &Path) -> PathBuf {
     path.ancestors()
         .find_map(|above| {
             let rest = path.strip_prefix(above).ok()?;
@@ -357,6 +360,18 @@ fn resolved(path: &Path) -> PathBuf {
             Some(real.components().chain(rest.components()).collect())
         })
         .unwrap_or_else(|| path.to_path_buf())
+}
+
+/// The paths among `paths` that are in `project`, as seen from there.
+pub(crate) fn within<'a>(
+    project: &Path,
+    paths: impl IntoIterator<Item = &'a PathBuf>,
+) -> Vec<PathBuf> {
+    paths
+        .into_iter()
+        .flat_map(|path| [path.clone(), resolved(path)])
+        .filter_map(|path| path.strip_prefix(project).map(Path::to_path_buf).ok())
+        .collect()
 }
 
 /// A run's hold on its workspace, from before the target starts until its
@@ -401,12 +416,18 @@ impl Session {
             on_exit,
             target: target.to_path_buf(),
             terminal: terminal_modes().filter(|_| on_exit == OnExit::Ask),
-            denied: denied
-                .iter()
-                .flat_map(|path| [path.clone(), resolved(path)])
-                .filter_map(|path| path.strip_prefix(project).map(Path::to_path_buf).ok())
-                .collect(),
+            denied: within(project, denied),
         })
+    }
+
+    /// How to mount the project over a layer in memory.
+    pub(crate) fn mount(&self, policy: &Policy) -> isolation::Overlay {
+        isolation::Overlay {
+            project: self.baseline.project.clone(),
+            visible: visible(policy, &self.baseline.project),
+            identity: (self.baseline.device, self.baseline.inode),
+            layer: isolation::Layer::Memory(self.cap),
+        }
     }
 
     /// Say what the run changed, and commit, drop or keep it.
@@ -694,6 +715,24 @@ pub(crate) enum Refused {
     },
 }
 
+impl Refused {
+    /// What is to be recorded of the layer.
+    pub(crate) fn state(&self) -> State {
+        match self {
+            Self::Stopped {
+                path,
+                error,
+                applied,
+                ..
+            } => State::Partial {
+                applied: applied.iter().cloned().map(RawPath).collect(),
+                failure: Some(format!("{}: {error}", shown(path))),
+            },
+            Self::Conflicts(..) | Self::Failed(..) => State::Kept,
+        }
+    }
+}
+
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         fn list(
@@ -758,7 +797,7 @@ fn commit_live(id: &str, record: &Record, upper: &File) -> Result<(), Refused> {
     let _lock = store::lock(&record.baseline.project).map_err(failed)?;
     let _deferred = DeferredSignals::hold();
     let project = open_project(&record.baseline).map_err(failed)?;
-    refuse_conflicts(&project, record, upper)?;
+    refuse_conflicts(&project, &record.baseline, &record.changes, upper)?;
     let mut begun = record.clone();
     begun.state = begun_state();
     let layer = store::add(id, begun, None).map_err(failed)?;
@@ -786,7 +825,12 @@ pub(crate) fn commit_kept(id: &str) -> Result<(), Refused> {
     };
     let _deferred = DeferredSignals::hold();
     let project = open_project(&layer.record.baseline).map_err(failed)?;
-    refuse_conflicts(&project, &layer.record, &files)?;
+    refuse_conflicts(
+        &project,
+        &layer.record.baseline,
+        &layer.record.changes,
+        &files,
+    )?;
     layer.record.state = begun_state();
     layer.save().map_err(failed)?;
     write_project(layer, &project, &files)
@@ -812,9 +856,14 @@ fn begun_state() -> State {
     }
 }
 
-fn refuse_conflicts(project: &File, record: &Record, files: &File) -> Result<(), Refused> {
-    let path = &record.baseline.project;
-    let found = conflicts(project, &record.baseline, &record.changes, files)
+fn refuse_conflicts(
+    project: &File,
+    baseline: &Baseline,
+    changes: &ChangeSet,
+    files: &File,
+) -> Result<(), Refused> {
+    let path = &baseline.project;
+    let found = conflicts(project, baseline, changes, files)
         .map_err(|error| Refused::Failed(path.clone(), error))?;
     if found.is_empty() {
         return Ok(());
@@ -826,47 +875,45 @@ fn refuse_conflicts(project: &File, record: &Record, files: &File) -> Result<(),
 /// store once that is done. The caller holds the project's lock, and the
 /// record already says that a commit began.
 fn write_project(mut layer: Layer, project: &File, files: &File) -> Result<(), Refused> {
+    let id = layer.id.clone();
+    let Err(refused) = write_changes(&id, project, &layer.record.changes, files) else {
+        if let Err(error) = layer.remove() {
+            tell!("bailey: warning: `{id}` is committed and could not be removed: {error}");
+        }
+        return Ok(());
+    };
+    layer.record.state = refused.state();
+    if let Err(error) = layer.save() {
+        tell!("bailey: warning: the record of `{id}` could not be updated: {error}");
+    }
+    Err(refused)
+}
+
+/// Write `changes` into the project, and wait until they are on disk.
+fn write_changes(
+    id: &str,
+    project: &File,
+    changes: &ChangeSet,
+    files: &File,
+) -> Result<(), Refused> {
     let mut applied = Vec::new();
-    let ended = apply(
-        project,
-        &layer.record.changes,
-        files,
-        &layer.id,
-        &mut applied,
-    )
-    .and_then(|()| {
+    let ended = apply(project, changes, files, id, &mut applied).and_then(|()| {
         store::write_out(project).map_err(|error| Stopped {
             path: PathBuf::new(),
             error,
         })
     });
     let Err(stopped) = ended else {
-        let id = layer.id.clone();
-        if let Err(error) = layer.remove() {
-            tell!("bailey: warning: `{id}` is committed and could not be removed: {error}");
-        }
         return Ok(());
     };
-    layer.record.state = State::Partial {
-        applied: applied.iter().cloned().map(RawPath).collect(),
-        failure: Some(format!("{}: {}", shown(&stopped.path), stopped.error)),
-    };
-    if let Err(error) = layer.save() {
-        tell!(
-            "bailey: warning: the record of `{}` could not be updated: {error}",
-            layer.id
-        );
-    }
     let written: HashSet<&PathBuf> = applied.iter().collect();
-    let left = layer
-        .record
-        .changes
+    let left = changes
         .applied()
         .filter(|(entry, differs)| *differs && !written.contains(&entry.path))
         .map(|(entry, _)| entry.path.clone())
         .collect();
     Err(Refused::Stopped {
-        id: layer.id,
+        id: id.to_owned(),
         path: stopped.path,
         error: stopped.error,
         applied,
@@ -874,8 +921,46 @@ fn write_project(mut layer: Layer, project: &File, files: &File) -> Result<(), R
     })
 }
 
+/// What the layer in `upper` changes in the project of `baseline`.
+pub(crate) fn pending(
+    baseline: &Baseline,
+    upper: &File,
+    denied: &[PathBuf],
+) -> io::Result<ChangeSet> {
+    let mut changes = ChangeSet::read(upper, denied)?;
+    let project = open_project(baseline).ok();
+    changes.compare(project.as_ref(), upper, baseline)?;
+    Ok(changes)
+}
+
+/// Write `changes`, whose files are in `upper`, into the project of
+/// `baseline`. `begin` runs once nothing conflicts, before the first write,
+/// and is given what to record until this returns. The caller holds
+/// [`DeferredSignals`] until it recorded the outcome.
+pub(crate) fn commit_pending(
+    id: &str,
+    baseline: &Baseline,
+    changes: &ChangeSet,
+    upper: &File,
+    begin: impl FnOnce(State) -> io::Result<()>,
+) -> Result<(), Refused> {
+    let failed = |error| Refused::Failed(baseline.project.clone(), error);
+    let _lock = store::lock(&baseline.project).map_err(failed)?;
+    let project = open_project(baseline).map_err(failed)?;
+    refuse_conflicts(&project, baseline, changes, upper)?;
+    begin(begun_state()).map_err(failed)?;
+    write_changes(id, &project, changes, upper)
+}
+
+/// Delete what a commit called `id` left in the project when it was killed.
+pub(crate) fn sweep(id: &str, baseline: &Baseline, changes: &ChangeSet) {
+    if let Ok(project) = open_project(baseline) {
+        commit::sweep(&project, changes, id);
+    }
+}
+
 /// Open the directory at `path`, which may not be a symlink.
-fn open_directory(path: &Path) -> io::Result<File> {
+pub(crate) fn open_directory(path: &Path) -> io::Result<File> {
     File::options()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)

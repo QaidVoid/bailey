@@ -1,0 +1,521 @@
+//! Where environments are kept, and the locks and the record of each.
+
+use std::fmt;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::fd::AsFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use super::{owner, usage};
+use crate::backend::pidfd::PidFd;
+use crate::backend::random_suffix;
+use crate::hooks::Hooks;
+use crate::policy::Policy;
+use crate::registry::{self, Process, check_name, flock, names_inode};
+use crate::workspace::Baseline;
+use crate::workspace::store::{State, make_private, state_dir, sync_directory};
+
+/// The record format this build reads and writes.
+const VERSION: u32 = 1;
+
+/// What the name of an environment that is being deleted starts with.
+const REMOVED: &str = ".removed-";
+
+/// The storage an environment may use when its policy sets no limit, in bytes.
+pub(super) const DEFAULT_DISK_BYTES: u64 = 20 << 30;
+
+/// What is known about an environment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Record {
+    pub version: u32,
+    /// The project, as it was when the layer was last empty.
+    pub baseline: Baseline,
+    pub profile: String,
+    pub run: Run,
+    /// Whether an apply of the layer stopped part way.
+    pub apply: State,
+    pub usage: Option<Usage>,
+    pub launch: Option<Launch>,
+}
+
+/// Whether an environment runs, as far as its record knows.
+///
+/// Only its lock says so for certain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Run {
+    Starting,
+    Running(Holder),
+    Stopped(Reason),
+}
+
+/// What the sessions of a running environment join.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Holder {
+    pub init: Process,
+    /// The `cgroup.procs` of the environment's cgroup, when it has one.
+    pub cgroup: Option<PathBuf>,
+    /// The network every session has, as nested runs read it.
+    pub network: String,
+}
+
+impl Holder {
+    /// A handle to the holder, unless it is gone.
+    pub(super) fn open(&self) -> Option<PidFd> {
+        let init = PidFd::open(self.init.pid).ok()?;
+        (Process::of(&init).ok()? == self.init).then_some(init)
+    }
+}
+
+/// Why an environment is not running.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Reason {
+    Created,
+    Ended,
+    Stopped,
+    Abandoned,
+    Failed,
+    OverCap,
+}
+
+impl fmt::Display for Reason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Created => "never started",
+            Self::Ended => "its last process ended",
+            Self::Stopped => "it was stopped",
+            Self::Abandoned => "it ended without the process that kept it",
+            Self::Failed => "it could not be started",
+            Self::OverCap => "it was over its disk cap",
+        })
+    }
+}
+
+/// How much storage an environment used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Usage {
+    pub bytes: u64,
+    /// When it was measured, since the Unix epoch.
+    pub measured: Duration,
+    /// The most it might be then.
+    pub cap: u64,
+}
+
+/// What an environment was last started with, which every session of it gets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Launch {
+    pub policy: Policy,
+    pub hooks: Hooks,
+    pub shell: PathBuf,
+}
+
+impl Record {
+    /// Record that the storage was `bytes` just now.
+    pub(super) fn measured(&mut self, bytes: u64) {
+        self.usage = Some(Usage {
+            bytes,
+            measured: now(),
+            cap: self.cap(),
+        });
+    }
+
+    pub(super) fn cap(&self) -> u64 {
+        self.launch
+            .as_ref()
+            .and_then(|launch| launch.policy.resources.disk_bytes)
+            .unwrap_or(DEFAULT_DISK_BYTES)
+    }
+
+    /// The paths of the project that the policy denies or keeps read-only.
+    pub(super) fn denied(&self) -> Vec<PathBuf> {
+        let kept = self.launch.iter().flat_map(|launch| {
+            let policy = &launch.policy;
+            policy.denied.iter().chain(&policy.read_only)
+        });
+        crate::workspace::within(&self.baseline.project, kept)
+    }
+}
+
+/// A directory in the store.
+#[derive(Debug, Clone)]
+pub(super) struct Environment {
+    pub name: String,
+    dir: PathBuf,
+}
+
+impl Environment {
+    /// Create an environment called `name` for the project of `baseline`.
+    pub(super) fn create(name: &str, baseline: Baseline, profile: String) -> anyhow::Result<Self> {
+        check_name(name).map_err(|reason| anyhow::anyhow!("`{name}` cannot be used: {reason}"))?;
+        let root = prepare()?;
+        sweep();
+        let made = Self {
+            name: name.to_owned(),
+            dir: root.join(name),
+        };
+        let incoming = Self {
+            name: name.to_owned(),
+            dir: root.join(format!(".incoming-{}", random_suffix())),
+        };
+        let written = incoming.fill(baseline, profile).and_then(|()| {
+            if made.dir.symlink_metadata().is_ok() {
+                return Err(io::ErrorKind::DirectoryNotEmpty.into());
+            }
+            fs::rename(&incoming.dir, &made.dir)
+        });
+        let Err(error) = written else {
+            return Ok(made);
+        };
+        let _ = fs::remove_dir_all(&incoming.dir);
+        if error.kind() == io::ErrorKind::DirectoryNotEmpty {
+            anyhow::bail!("an environment called `{name}` already exists");
+        }
+        anyhow::bail!("`{name}` could not be created: {error}")
+    }
+
+    fn fill(&self, baseline: Baseline, profile: String) -> io::Result<()> {
+        make_private(&self.dir)?;
+        crate::backend::isolation::keeps_user_attributes(File::open(&self.dir)?.as_fd()).map_err(
+            |error| {
+                io::Error::other(format!(
+                    "the filesystem of `{}` does not keep user extended attributes, which the \
+                     project's layer needs: {error}",
+                    self.dir.display()
+                ))
+            },
+        )?;
+        for lock in [Lock::Life, Lock::Entry, Lock::Start] {
+            self.lock_options()
+                .create_new(true)
+                .open(self.lock_path(lock))?;
+        }
+        private_dir(&self.home())?;
+        self.make_layer(&baseline)?;
+        self.write(&Record {
+            version: VERSION,
+            baseline,
+            profile,
+            run: Run::Stopped(Reason::Created),
+            apply: State::Kept,
+            usage: None,
+            launch: None,
+        })
+    }
+
+    fn make_layer(&self, baseline: &Baseline) -> io::Result<()> {
+        let mode = fs::metadata(&baseline.project)?.mode() & 0o1777;
+        private_dir(&self.upper())?;
+        fs::set_permissions(self.upper(), fs::Permissions::from_mode(mode))?;
+        private_dir(&self.work())
+    }
+
+    /// The environment called `name`.
+    pub(super) fn find(name: &str) -> anyhow::Result<Self> {
+        let unknown = || anyhow::anyhow!("no environment is called `{name}`");
+        check_name(name).map_err(|_| unknown())?;
+        let dir = root().ok_or_else(unknown)?.join(name);
+        if !dir.join("record.json").is_file() {
+            return Err(unknown());
+        }
+        Ok(Self {
+            name: name.to_owned(),
+            dir,
+        })
+    }
+
+    /// Every environment, by name.
+    pub(super) fn all() -> io::Result<Vec<Self>> {
+        let entries = match root().map(fs::read_dir) {
+            None => return Ok(Vec::new()),
+            Some(Err(error)) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Some(entries) => entries?,
+        };
+        let mut names = entries
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<io::Result<Vec<_>>>()?;
+        names.sort();
+        Ok(names
+            .iter()
+            .filter_map(|name| Self::find(name.to_str()?).ok())
+            .collect())
+    }
+
+    /// Where the project's changes are.
+    pub(super) fn upper(&self) -> PathBuf {
+        self.dir.join("upper")
+    }
+
+    /// The directory overlayfs prepares changes in.
+    pub(super) fn work(&self) -> PathBuf {
+        self.dir.join("work")
+    }
+
+    /// The home of every session.
+    pub(super) fn home(&self) -> PathBuf {
+        self.dir.join("home")
+    }
+
+    /// What was said while the environment was last started.
+    pub(super) fn log(&self) -> PathBuf {
+        self.dir.join("log")
+    }
+
+    fn lock_path(&self, lock: Lock) -> PathBuf {
+        self.dir.join(match lock {
+            Lock::Life => "lock",
+            Lock::Entry => "entry",
+            Lock::Start => "start",
+        })
+    }
+
+    fn lock_options(&self) -> OpenOptions {
+        let mut options = OpenOptions::new();
+        options
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW);
+        options
+    }
+
+    /// Open a lock without taking it.
+    pub(super) fn open(&self, lock: Lock) -> io::Result<File> {
+        self.lock_options().open(self.lock_path(lock))
+    }
+
+    /// Take `lock` for this process alone, or return `None` when it is held.
+    pub(super) fn try_take(&self, lock: Lock) -> io::Result<Option<File>> {
+        let file = self.open(lock)?;
+        if !try_flock(&file, libc::LOCK_EX)? {
+            return Ok(None);
+        }
+        self.still_there(lock, file).map(Some)
+    }
+
+    /// Take `lock` for this process alone, waiting for it.
+    pub(super) fn take(&self, lock: Lock) -> io::Result<File> {
+        let file = self.open(lock)?;
+        flock(&file, libc::LOCK_EX)?;
+        self.still_there(lock, file)
+    }
+
+    /// Take `lock` beside others that share it, waiting for it.
+    pub(super) fn share(&self, lock: Lock) -> io::Result<File> {
+        let file = self.open(lock)?;
+        flock(&file, libc::LOCK_SH)?;
+        self.still_there(lock, file)
+    }
+
+    /// Return `file` if it still is the lock of the environment by this name.
+    pub(super) fn still_there(&self, lock: Lock, file: File) -> io::Result<File> {
+        if names_inode(&self.lock_path(lock), &file)? {
+            return Ok(file);
+        }
+        Err(io::Error::other(format!(
+            "the environment `{}` was removed meanwhile",
+            self.name
+        )))
+    }
+
+    /// Hold the environment while it is stopped, and set its record right if
+    /// that still says it runs. Returns `None` while it is held elsewhere.
+    pub(super) fn hold_stopped(&self) -> anyhow::Result<Option<(File, Record)>> {
+        let Some(life) = self.try_take(Lock::Life)? else {
+            return Ok(None);
+        };
+        let mut record = self.read()?;
+        if !matches!(record.run, Run::Stopped(_)) {
+            record.run = Run::Stopped(Reason::Abandoned);
+            if let Err(error) = self.write(&record) {
+                tell!("bailey: warning: {error}");
+            }
+        }
+        Ok(Some((life, record)))
+    }
+
+    pub(super) fn read(&self) -> anyhow::Result<Record> {
+        #[derive(Deserialize)]
+        struct Versioned {
+            version: u32,
+        }
+
+        let failed = |error: &dyn fmt::Display| {
+            anyhow::anyhow!("the record of `{}` cannot be read: {error}", self.name)
+        };
+        let text = fs::read(self.dir.join("record.json")).map_err(|error| failed(&error))?;
+        let Versioned { version } =
+            serde_json::from_slice(&text).map_err(|error| failed(&error))?;
+        if version != VERSION {
+            return Err(failed(&format!(
+                "it has version {version}, and this bailey reads {VERSION}"
+            )));
+        }
+        serde_json::from_slice(&text).map_err(|error| failed(&error))
+    }
+
+    /// Replace the record. The caller holds [`Lock::Life`].
+    pub(super) fn write(&self, record: &Record) -> io::Result<()> {
+        let fresh = self.dir.join(format!(".record.{}", random_suffix()));
+        let written = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&fresh)
+            .and_then(|mut file| {
+                file.write_all(&serde_json::to_vec(record)?)?;
+                file.sync_all()
+            })
+            .and_then(|()| fs::rename(&fresh, self.dir.join("record.json")))
+            .and_then(|()| sync_directory(&self.dir));
+        written.map_err(|error| {
+            let _ = fs::remove_file(&fresh);
+            io::Error::new(
+                error.kind(),
+                format!("the record of `{}` cannot be written: {error}", self.name),
+            )
+        })
+    }
+
+    /// Drop the project's changes, so that the layer starts from the project
+    /// as it is now. The caller holds [`Lock::Life`].
+    pub(super) fn empty_layer(&self, record: &mut Record) -> io::Result<()> {
+        let project = &record.baseline.project;
+        let baseline = Baseline::of(project).map_err(|error| {
+            io::Error::new(error.kind(), format!("`{}`: {error}", project.display()))
+        })?;
+        for dir in [self.upper(), self.work()] {
+            usage::erase(&dir)?;
+        }
+        self.make_layer(&baseline)?;
+        record.baseline = baseline;
+        record.apply = State::Kept;
+        record.usage = None;
+        if let Ok(bytes) = owner::measure(self) {
+            record.measured(bytes);
+        }
+        self.write(record)
+    }
+
+    /// Delete everything the environment has. The caller holds [`Lock::Life`].
+    pub(super) fn remove(self) -> io::Result<()> {
+        let leaving = self
+            .dir
+            .with_file_name(format!("{REMOVED}{}", random_suffix()));
+        fs::rename(&self.dir, &leaving)?;
+        usage::erase(&leaving).map_err(|error| {
+            let left = leaving.display();
+            io::Error::new(
+                error.kind(),
+                format!("`{left}` could not be deleted: {error}"),
+            )
+        })?;
+        sweep();
+        Ok(())
+    }
+}
+
+/// Delete what an unfinished removal left.
+fn sweep() {
+    for entry in root()
+        .map(fs::read_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .flatten()
+    {
+        if entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(REMOVED.as_bytes())
+        {
+            let _ = usage::erase(&entry.path());
+        }
+    }
+}
+
+/// The locks of an environment.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Lock {
+    /// Held for as long as anything of the environment runs.
+    Life,
+    /// Shared by whoever is about to join, and taken by the holder to leave.
+    Entry,
+    /// Held while the environment is being started.
+    Start,
+}
+
+/// Apply `operation` to `file`, or return whether another holds it.
+pub(super) fn try_flock(file: &File, operation: i32) -> io::Result<bool> {
+    match flock(file, operation | libc::LOCK_NB) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Seconds since the Unix epoch, as a record keeps them.
+fn now() -> Duration {
+    Duration::from_secs(registry::unix_time(std::time::SystemTime::now()))
+}
+
+fn private_dir(path: &Path) -> io::Result<()> {
+    DirBuilder::new().mode(0o700).create(path)
+}
+
+/// The directory environments are in, whether or not it exists.
+pub(super) fn root() -> Option<PathBuf> {
+    state_dir().map(|state| state.join("envs"))
+}
+
+fn prepare() -> io::Result<PathBuf> {
+    let root =
+        root().ok_or_else(|| io::Error::other("neither XDG_STATE_HOME nor a home is known"))?;
+    make_private(&root)?;
+    Ok(root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_policy_survives_being_recorded() {
+        let resolved = crate::config::resolve_with_bases(
+            &[(
+                "test",
+                r#"
+[filesystem]
+read = ["/usr"]
+connect = ["/run/service.sock"]
+deny = ["/usr/share/secret"]
+[network]
+egress_allow = [{ host = "example.com", port = 443 }]
+[resources]
+memory = "1GiB"
+[env]
+set = { KEY = "value" }
+[hooks]
+pre_launch = ["true"]
+"#,
+                crate::config::Origin::Explicit,
+            )],
+            Path::new("/bin/sh"),
+            None,
+            &[],
+        )
+        .unwrap();
+        let launch = Launch {
+            policy: resolved.policy,
+            hooks: resolved.hooks,
+            shell: "/bin/sh".into(),
+        };
+        let text = serde_json::to_vec(&launch).unwrap();
+        assert_eq!(serde_json::from_slice::<Launch>(&text).unwrap(), launch);
+        assert_eq!(launch.hooks.pre_launch, ["true"]);
+    }
+}

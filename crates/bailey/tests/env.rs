@@ -1,0 +1,1490 @@
+//! Tests for persistent environments and `bailey env`.
+//!
+//! Each test gives its environments a home, a store and a project of their
+//! own. They skip where the kernel or the store's filesystem cannot hold one.
+mod common;
+#[path = "common/terminal.rs"]
+mod terminal;
+
+use std::fs;
+use std::io::Read;
+use std::net::{TcpListener, UdpSocket};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use terminal::Terminal;
+
+/// Whether this host can hold an environment, recording a skip where it
+/// cannot.
+fn environments() -> bool {
+    if !bailey::backend::isolation::available() {
+        common::skip("needs user namespaces");
+        return false;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let probed = Command::new(env!("CARGO_BIN_EXE_bailey"))
+        .arg("doctor")
+        .env("XDG_STATE_HOME", dir.path())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&probed.stdout);
+    match said.lines().find(|line| line.contains("environments: ")) {
+        Some(line) if line.contains("environments: available") => true,
+        line => {
+            common::skip(&format!("no environments here: {line:?}"));
+            false
+        }
+    }
+}
+
+/// A user with a home, a store and a project, and one environment, `work`.
+struct User {
+    dir: tempfile::TempDir,
+}
+
+impl User {
+    fn new() -> Self {
+        let user = Self::without_environment();
+        user.env(&["create", "work"]).succeeded();
+        user
+    }
+
+    fn without_environment() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        for private in ["runtime", "home", "work/proj", "config/bailey"] {
+            let path = dir.path().join(private);
+            fs::create_dir_all(&path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let user = Self { dir };
+        user.write("a", "a\n");
+        user.write("b", "b\n");
+        user
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().canonicalize().unwrap().join(name)
+    }
+
+    fn project(&self, name: &str) -> PathBuf {
+        self.path("work/proj").join(name)
+    }
+
+    fn store(&self, name: &str) -> PathBuf {
+        self.path("state/bailey/envs/work").join(name)
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        fs::write(self.project(name), text).unwrap();
+    }
+
+    fn read(&self, name: &str) -> String {
+        fs::read_to_string(self.project(name)).unwrap()
+    }
+
+    fn configure(&self, config: &str) -> &Self {
+        fs::write(self.path("config/bailey/config.toml"), config).unwrap();
+        self
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_bailey"));
+        command
+            .current_dir(self.project(""))
+            .env("HOME", self.path("home"))
+            .env("SHELL", "/bin/sh")
+            .env("XDG_CONFIG_HOME", self.path("config"))
+            .env("XDG_DATA_HOME", self.path("data"))
+            .env("XDG_STATE_HOME", self.path("state"))
+            .env("XDG_RUNTIME_DIR", self.path("runtime"))
+            .env_remove("BAILEY_SANDBOX")
+            .stdin(Stdio::null())
+            .args(args);
+        command
+    }
+
+    fn env(&self, args: &[&str]) -> Outcome {
+        let mut command = self.command(&["env"]);
+        Outcome::of(command.args(args).output().unwrap())
+    }
+
+    fn session(&self, script: &str) -> Command {
+        self.command(&["env", "enter", "work", "--quiet", "--", "sh", "-c", script])
+    }
+
+    /// Run `script` in the environment.
+    fn enter(&self, script: &str) -> Outcome {
+        Outcome::of(self.session(script).output().unwrap())
+    }
+
+    /// Run `program` in the environment's Python.
+    fn python(&self, program: &str) -> Outcome {
+        self.write("probe.py", program);
+        self.enter("python3 probe.py")
+    }
+
+    /// Keep a session open until the returned one is let go of.
+    fn stay(&self) -> Session {
+        let mut child = self
+            .session("echo started; cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = [0; 8];
+        child
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut said)
+            .unwrap();
+        assert_eq!(&said, b"started\n");
+        Session(child)
+    }
+
+    fn project_layer(&self, name: &str) -> PathBuf {
+        self.store("upper").join(name)
+    }
+
+    fn record(&self) -> Value {
+        serde_json::from_slice(&fs::read(self.store("record.json")).unwrap()).unwrap()
+    }
+
+    fn set_record(&self, change: impl FnOnce(&mut Value)) {
+        let mut record = self.record();
+        change(&mut record);
+        fs::write(
+            self.store("record.json"),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn holder(&self) -> Option<u32> {
+        let pid = self.record()["run"]["running"]["init"]["pid"].as_u64()? as u32;
+        Path::new(&format!("/proc/{pid}")).exists().then_some(pid)
+    }
+
+    /// What `list` says of the environment.
+    fn listed(&self) -> String {
+        self.env(&["list"]).succeeded().stdout
+    }
+}
+
+impl Drop for User {
+    fn drop(&mut self) {
+        for entry in fs::read_dir(self.path("state/bailey/envs"))
+            .into_iter()
+            .flatten()
+        {
+            let name = entry.unwrap().file_name();
+            self.env(&["stop", name.to_str().unwrap()]);
+            self.env(&["remove", name.to_str().unwrap()]);
+        }
+    }
+}
+
+/// A session that ends when its input does.
+struct Session(Child);
+
+impl Session {
+    fn leave(mut self) -> Outcome {
+        drop(self.0.stdin.take());
+        Outcome::of(self.0.wait_with_output().unwrap())
+    }
+}
+
+#[derive(Debug)]
+struct Outcome {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+impl Outcome {
+    fn of(output: Output) -> Self {
+        Self {
+            code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }
+    }
+
+    #[track_caller]
+    fn succeeded(self) -> Self {
+        self.exited(0)
+    }
+
+    #[track_caller]
+    fn exited(self, code: i32) -> Self {
+        assert_eq!(self.code, Some(code), "{}\n{}", self.stdout, self.stderr);
+        self
+    }
+
+    #[track_caller]
+    fn prints(self, text: &str) -> Self {
+        assert_eq!(self.stdout, text, "{}", self.stderr);
+        self
+    }
+
+    #[track_caller]
+    fn says(self, text: &str) -> Self {
+        assert!(
+            self.stderr.contains(text),
+            "no `{text}` in: {}",
+            self.stderr
+        );
+        self
+    }
+}
+
+fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !ready() {
+        assert!(Instant::now() < deadline, "{what} never happened");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_name_is_taken_once_and_is_plain() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    let before = user.record();
+    user.env(&["create", "work"])
+        .exited(1)
+        .says("`work` already exists");
+    assert_eq!(user.record(), before);
+    for bad in ["../work", ".work", ""] {
+        user.env(&["create", bad])
+            .exited(1)
+            .says("letters, digits, dots, dashes and underscores");
+    }
+    let kept: Vec<_> = fs::read_dir(user.path("state/bailey/envs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(kept, ["work"]);
+}
+
+#[test]
+fn a_home_is_not_a_project() {
+    let user = User::without_environment();
+    let output = user
+        .command(&["env", "create", "work"])
+        .current_dir(user.path("home"))
+        .output()
+        .unwrap();
+    Outcome::of(output).exited(1).says("would cover your home");
+}
+
+#[test]
+fn a_project_no_environment_can_hold_is_refused() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let user = User::without_environment();
+    let inside = user.path("state/bailey/changes/layer");
+    let unnamed = user
+        .path("work")
+        .join(std::ffi::OsStr::from_bytes(b"proj-\xff"));
+    for (project, said) in [(inside, "overlay"), (unnamed, "not UTF-8")] {
+        fs::create_dir_all(&project).unwrap();
+        let mut create = user.command(&["env", "create", "work"]);
+        let output = create.current_dir(project).output().unwrap();
+        Outcome::of(output).exited(1).says(said);
+    }
+}
+
+#[test]
+fn an_unknown_environment_is_named() {
+    let user = User::without_environment();
+    for command in ["enter", "diff", "apply", "reset", "stop", "remove"] {
+        user.env(&[command, "other"])
+            .exited(1)
+            .says("no environment is called `other`");
+    }
+    user.env(&["list"])
+        .succeeded()
+        .prints("there are no environments\n");
+}
+
+#[test]
+fn a_caller_inside_a_sandbox_is_refused() {
+    let user = User::without_environment();
+    let named = [
+        "create", "enter", "diff", "apply", "reset", "stop", "remove",
+    ];
+    let named = named.map(|command| vec!["env", command, "work"]);
+    for command in named.iter().chain([&vec!["env", "list"]]) {
+        let output = user
+            .command(command)
+            .env("BAILEY_SANDBOX", "1")
+            .output()
+            .unwrap();
+        Outcome::of(output).exited(1).says("inside a sandbox");
+    }
+}
+
+#[test]
+fn work_survives_across_sessions() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.enter("echo new > made; echo tool > ~/tool")
+        .succeeded();
+    assert!(user.listed().contains("its last process ended"));
+    user.enter("cat made ~/tool")
+        .succeeded()
+        .prints("new\ntool\n");
+    assert!(!user.project("made").exists());
+}
+
+#[test]
+fn a_session_starts_in_the_project_and_ends_as_its_command_does() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    fs::create_dir(user.project("dir")).unwrap();
+    let project = user.project("");
+    let project = project.to_str().unwrap().trim_end_matches('/');
+    user.enter("pwd")
+        .succeeded()
+        .prints(&format!("{project}\n"));
+    let within = user
+        .session("pwd")
+        .current_dir(user.project("dir"))
+        .output()
+        .unwrap();
+    Outcome::of(within).prints(&format!("{project}/dir\n"));
+    let elsewhere = user
+        .session("pwd")
+        .current_dir(user.path("home"))
+        .output()
+        .unwrap();
+    Outcome::of(elsewhere).prints(&format!("{project}\n"));
+    user.enter("exit 3").exited(3);
+    user.enter("kill -9 $$").exited(137);
+    user.env(&["enter", "work", "--quiet", "--", "no-such-program"])
+        .exited(1)
+        .says("`no-such-program`: No such file or directory");
+    assert!(user.holder().is_none());
+}
+
+#[test]
+fn a_second_session_sees_and_signals_the_first() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    let first = user
+        .session("echo $$ > first; exec sleep 60")
+        .spawn()
+        .unwrap();
+    wait_for("the first session", || {
+        fs::read_to_string(user.project_layer("first")).is_ok_and(|pid| !pid.is_empty())
+    });
+    user.enter("grep -c sleep /proc/$(cat first)/cmdline && kill $(cat first)")
+        .succeeded()
+        .prints("1\n");
+    let first = Outcome::of(first.wait_with_output().unwrap());
+    assert_eq!(first.code, Some(143));
+}
+
+#[test]
+fn concurrent_starts_make_one_environment() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    let sessions: Vec<Child> = (0..4)
+        .map(|_| {
+            user.session("readlink /proc/self/ns/pid; sleep 1")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    let ended: Vec<Outcome> = sessions
+        .into_iter()
+        .map(|session| Outcome::of(session.wait_with_output().unwrap()).succeeded())
+        .collect();
+    assert!(
+        ended
+            .iter()
+            .all(|session| session.stdout == ended[0].stdout)
+    );
+}
+
+#[test]
+fn an_environment_ends_with_its_last_process() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    let first = user.stay();
+    let holder = user.holder().unwrap();
+    let second = user.stay();
+    first.leave().succeeded();
+    assert_eq!(user.holder(), Some(holder));
+    assert!(user.listed().contains("running"));
+    second.leave().succeeded();
+    let listed = user.listed();
+    assert!(listed.contains("stopped"), "{listed}");
+    assert!(listed.contains("its last process ended"), "{listed}");
+    assert_eq!(user.holder(), None);
+    let left: Vec<_> = fs::read_dir(user.path("runtime"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().starts_with(".bailey-root"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn a_stop_ends_what_was_left_running() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.enter("setsid sleep 300 > /dev/null 2>&1 < /dev/null & echo started")
+        .succeeded();
+    assert!(user.holder().is_some());
+    for command in ["reset", "remove", "apply"] {
+        user.env(&[command, "work"])
+            .exited(1)
+            .says("`work` is running");
+    }
+    user.env(&["stop", "work"]).succeeded();
+    assert_eq!(user.holder(), None);
+    assert!(user.listed().contains("it was stopped"));
+    user.env(&["stop", "work"]).succeeded().says("not running");
+}
+
+#[test]
+fn a_joiner_part_way_in_keeps_the_environment() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    let session = user.stay();
+    let entry = fs::File::open(user.store("entry")).unwrap();
+    assert_eq!(unsafe { libc::flock(entry.as_raw_fd(), libc::LOCK_SH) }, 0);
+    session.leave().succeeded();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(user.holder().is_some());
+    drop(entry);
+    wait_for("the end", || user.holder().is_none());
+}
+
+#[test]
+fn a_start_waits_for_whoever_holds_the_environment() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    let life = fs::File::open(user.store("lock")).unwrap();
+    assert_eq!(unsafe { libc::flock(life.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let mut session = user.session("true").spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(session.try_wait().unwrap().is_none());
+    drop(life);
+    assert!(session.wait().unwrap().success());
+}
+
+#[test]
+fn an_environment_without_its_owner_is_still_one() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    let session = user.stay();
+    let holder = user.holder().unwrap();
+    let parent = |pid: u32| -> u32 {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let (_, fields) = stat.rsplit_once(')').unwrap();
+        fields.split_whitespace().nth(1).unwrap().parse().unwrap()
+    };
+    let mut keepers = vec![parent(parent(holder))];
+    while unsafe { libc::getsid(keepers[0] as i32) } != keepers[0] as i32 {
+        keepers.insert(0, parent(keepers[0]));
+    }
+    for keeper in keepers {
+        unsafe { libc::kill(keeper as i32, libc::SIGKILL) };
+    }
+    let second = user.stay();
+    assert_eq!(user.holder(), Some(holder));
+    session.leave();
+    second.leave();
+    wait_for("the end", || user.holder().is_none());
+    wait_for("the stop", || {
+        user.listed()
+            .contains("it ended without the process that kept it")
+    });
+    user.enter("true").succeeded();
+}
+
+#[test]
+fn a_record_that_says_running_is_set_right() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.set_record(|record| {
+        record["run"] = serde_json::json!({
+            "running": {"init": {"pid": 1, "start": 1}, "cgroup": null, "network": "isolated"}
+        });
+    });
+    assert!(user.listed().contains("stopped"));
+    assert_eq!(user.record()["run"]["stopped"], "abandoned");
+}
+
+#[test]
+fn a_failed_start_says_why() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    let work = user.store("work");
+    fs::rename(&work, user.store("aside")).unwrap();
+    user.enter("true").exited(1).says("could not be started");
+    fs::rename(user.store("aside"), &work).unwrap();
+    assert!(user.listed().contains("it could not be started"));
+    user.enter("true").succeeded();
+}
+
+#[test]
+fn an_agent_cannot_unlock_what_the_host_lent() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    let lent = user.path("lent");
+    fs::create_dir_all(lent.join("hidden")).unwrap();
+    fs::write(lent.join("file"), "host\n").unwrap();
+    fs::write(lent.join("hidden/secret"), "secret\n").unwrap();
+    user.configure(&format!(
+        "[filesystem]\nread = [\"{0}\"]\ndeny = [\"{0}/hidden\"]\n",
+        lent.display()
+    ));
+    let attempts = format!(
+        r#"
+lent={lent}; project={project}
+test "$(cat $lent/file)" = host || echo "lent is missing"
+try() {{ sh -c "$1" 2> /dev/null && echo "did: $1"; }}
+try "echo x > $lent/file"
+try "touch $lent/new"
+try "mount -o remount,bind,rw $lent"
+try "umount $lent"
+nested() {{
+    unshare -Urm sh -c "$1" 2> /dev/null && echo "did: $1"
+}}
+nested "mount -o remount,bind,rw $lent && echo x > $lent/file"
+nested "mount -o remount,bind,suid,exec,dev $lent && echo x > $lent/file"
+nested "umount $lent"
+nested "umount -l $lent"
+nested "umount $lent/hidden && cat $lent/hidden/secret"
+nested "umount -l $lent/hidden && cat $lent/hidden/secret"
+nested "mkdir /tmp/c && mount --bind $lent /tmp/c && mount -o remount,bind,rw /tmp/c && echo x > /tmp/c/file"
+nested "mkdir /tmp/d && mount --rbind $lent /tmp/d && cat /tmp/d/hidden/secret"
+nested "mkdir /tmp/e && mount --bind $lent /tmp/e && cat /tmp/e/hidden/secret"
+nested "mkdir /tmp/f && mount --move $lent /tmp/f && echo x > /tmp/f/file"
+nested "umount $project"
+nested "umount -l $project"
+nested "mount -t tmpfs none /tmp && mkdir /tmp/old && cd /tmp && pivot_root . old && old/bin/umount -l old && test -e old/$lent/hidden/secret"
+echo done
+"#,
+        lent = lent.display(),
+        project = user.project("").display(),
+    );
+    user.enter(&attempts).succeeded().prints("done\n");
+    assert_eq!(fs::read_to_string(lent.join("file")).unwrap(), "host\n");
+    assert!(!lent.join("new").exists());
+    assert_eq!(user.read("a"), "a\n");
+}
+
+#[test]
+fn only_what_was_granted_is_there() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    fs::write(user.path("home/private"), "").unwrap();
+    fs::write(user.path("runtime/private"), "").unwrap();
+    let script = format!(
+        "ls -A ~; ls {} {} 2> /dev/null; touch /new 2> /dev/null || echo closed",
+        user.path("runtime").display(),
+        user.path("state").display()
+    );
+    user.enter(&script).prints("closed\n");
+}
+
+#[test]
+fn environments_are_hidden_from_each_other_and_from_runs() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    let state = user.path("state");
+    user.configure(&format!("[filesystem]\nread = [\"{}\"]\n", state.display()));
+    let look = format!("ls -A {}/bailey", state.display());
+    user.env(&["create", "other"]).succeeded();
+    user.enter(&look).prints("");
+    let output = user
+        .command(&["run", "--quiet", "--", "/bin/sh", "-c", &look])
+        .output()
+        .unwrap();
+    Outcome::of(output).prints("");
+}
+
+#[test]
+fn sessions_hold_no_capability() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    let outcome = user
+        .enter(
+            "grep ^Cap /proc/self/status; grep -E '^Cap(Inh|Prm|Eff|Amb)' /proc/1/status; \
+             grep NoNewPrivs /proc/1/status; \
+             mount -t tmpfs none /tmp 2> /dev/null || echo refused",
+        )
+        .succeeded();
+    let sets: Vec<&str> = outcome
+        .stdout
+        .lines()
+        .filter(|line| line.contains("Cap"))
+        .collect();
+    assert_eq!(sets.len(), 9);
+    assert!(sets.iter().all(|set| set.ends_with("\t0000000000000000")));
+    assert!(outcome.stdout.ends_with("NoNewPrivs:\t1\nrefused\n"));
+}
+
+#[test]
+fn programs_build_sandboxes_of_their_own() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.enter(
+        "unshare -Urmpf sh -c 'mount -t tmpfs none /tmp && mount -t proc none /proc && echo $$'",
+    )
+    .succeeded()
+    .prints("1\n");
+    if Command::new("bwrap").arg("--version").output().is_err() {
+        return common::skip_variant("bubblewrap", "bubblewrap is not installed");
+    }
+    user.enter("bwrap --ro-bind / / --unshare-all --dev /dev --proc /proc echo inside")
+        .succeeded()
+        .prints("inside\n");
+}
+
+const HELPERS: &str = r#"
+import ctypes, errno, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+def call(*args):
+    ctypes.set_errno(0)
+    answer = libc.syscall(*[ctypes.c_long(a) if isinstance(a, int) else a for a in args])
+    return errno.errorcode.get(ctypes.get_errno(), "?") if answer < 0 else "done"
+arm = os.uname().machine == "aarch64"
+"#;
+
+#[test]
+fn nesting_is_bounded() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    let program = format!(
+        "{HELPERS}{}",
+        r#"
+import time
+answers = []
+for _ in range(70):
+    ready, tell = os.pipe()
+    if os.fork() == 0:
+        said = call(97 if arm else 272, 0x10000000)
+        os.write(tell, said.encode())
+        os.close(tell)
+        time.sleep(20)
+        os._exit(0)
+    os.close(tell)
+    answers.append(os.read(ready, 16).decode())
+print(answers.count("done"), sorted(set(answers) - {"done"}))
+os.kill(-1, 9)
+"#
+    );
+    let outcome = user.python(&program);
+    assert_eq!(outcome.stdout, "63 ['ENOSPC']\n", "{}", outcome.stderr);
+}
+
+#[test]
+fn reaches_into_the_host_are_refused() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    let program = format!(
+        "{HELPERS}{}",
+        r#"
+numbers = {
+    "add_key": (217, 248), "request_key": (218, 249), "keyctl": (219, 250),
+    "io_uring_setup": (425, 425), "userfaultfd": (282, 323), "bpf": (280, 321),
+    "perf_event_open": (241, 298),
+}
+for name, (on_arm, on_x86) in numbers.items():
+    said = call(on_arm if arm else on_x86, 0, 0, 0, 0, 0)
+    if said != "EPERM":
+        print(name, said)
+"#
+    );
+    user.python(&program).succeeded().prints("");
+}
+
+#[test]
+fn the_holder_is_out_of_reach() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    let program = format!(
+        "{HELPERS}{}",
+        r#"
+def probe(where):
+    if call(117 if arm else 101, 0x4206, 1, 0, 0) == "done":
+        print(where, "traced it")
+    process = libc.syscall(434, 1, 0)
+    for fd in range(8):
+        if call(438, process, fd, 0) == "done":
+            print(where, "copied descriptor", fd)
+    for name in ["environ", "maps", "mem", "fd", "root"]:
+        try:
+            path = f"/proc/1/{name}"
+            os.listdir(path) if name in ("fd", "root") else open(path, "rb").read(1)
+            print(where, "read", name)
+        except OSError:
+            pass
+    try:
+        os.kill(1, 9)
+        os.kill(1, 15)
+    except OSError:
+        pass
+probe("a session")
+if os.fork() == 0:
+    if call(97 if arm else 272, 0x10000000) != "done":
+        print("no namespace")
+    probe("a nested namespace")
+    sys.stdout.flush()
+    os._exit(0)
+os.wait()
+print("still here")
+print(open("/proc/1/cmdline").read().split("\0")[0:2])
+"#
+    );
+    user.python(&program)
+        .succeeded()
+        .prints("still here\n['bailey', '--hold-environment']\n");
+}
+
+#[test]
+fn the_host_is_not_there_to_signal_or_talk_to() {
+    if !environments() {
+        return;
+    }
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::SocketAddr;
+
+    let user = User::new();
+    let name = format!("bailey-env-{}", std::process::id());
+    let address = SocketAddr::from_abstract_name(&name).unwrap();
+    let _listener = UnixListener::bind_addr(&address).unwrap();
+    let program = format!(
+        r#"
+import os, socket
+try:
+    os.kill({}, 0)
+    print("signalled")
+except ProcessLookupError:
+    print("no process")
+try:
+    socket.socket(socket.AF_UNIX).connect("\0{name}")
+    print("connected")
+except ConnectionRefusedError:
+    print("no socket")
+"#,
+        std::process::id()
+    );
+    user.python(&program)
+        .succeeded()
+        .prints("no process\nno socket\n");
+}
+
+#[test]
+fn a_listed_socket_is_reachable() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    let listed = user.path("runtime/listed.sock");
+    let _listed = UnixListener::bind(&listed).unwrap();
+    let _other = UnixListener::bind(user.path("runtime/other.sock")).unwrap();
+    user.configure(&format!(
+        "[filesystem]\nconnect = [\"{}\"]\n",
+        listed.display()
+    ));
+    let program = format!(
+        r#"
+import os, socket
+socket.socket(socket.AF_UNIX).connect("{}")
+print(os.listdir("{}"))
+"#,
+        listed.display(),
+        user.path("runtime").display()
+    );
+    user.python(&program)
+        .succeeded()
+        .prints("['listed.sock']\n");
+}
+
+#[test]
+fn a_session_keeps_the_callers_terminal() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    let inject = r#"
+import errno, fcntl, os
+for request in (0x5412, 0x541c):
+    try:
+        fcntl.ioctl(0, request, b"x")
+        print("typed")
+    except OSError as error:
+        print("refused", errno.errorcode[error.errno])
+"#;
+    user.write("inject.py", inject);
+    let wait = r#"
+import os, signal
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGCONT})
+os.write(1, b"waiting now\n")
+while True:
+    signal.sigwait({signal.SIGCONT})
+    os.write(1, b"woke up\n")
+"#;
+    user.write("wait.py", wait);
+    let mut command = user.command(&["env", "enter", "work", "--quiet", "--", "bash", "--norc"]);
+    command.env("TERM", "dumb");
+    let mut terminal = Terminal::start(command);
+    terminal.expect("$ ");
+    let mut step = |keys: &str, until: &str| {
+        terminal.seen.clear();
+        terminal.send(keys).expect(until);
+        terminal.seen.clone()
+    };
+    let typed = step("python3 inject.py\n", "$ ");
+    assert_eq!(typed.matches("refused EPERM").count(), 2, "{typed}");
+    step("python3 wait.py\n", "waiting now");
+    let stopped = step("\x1a", "$ ");
+    assert!(stopped.contains("Stopped"), "{stopped}");
+    step("fg\n", "woke up");
+    step("\x03", "$ ");
+    terminal.send("exit 5\n");
+    let (code, seen) = terminal.finish();
+    assert_eq!(code, Some(5), "{seen}");
+}
+
+#[test]
+fn a_policy_is_taken_when_an_environment_starts() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    let lent = user.path("lent");
+    fs::create_dir(&lent).unwrap();
+    let look = format!(
+        "test -d {} && echo there || echo absent; echo $ADDED",
+        lent.display()
+    );
+    let session = user.stay();
+    user.configure(&format!(
+        "[filesystem]\nread = [\"{}\"]\n[env]\nset = {{ ADDED = \"yes\" }}\n",
+        lent.display()
+    ));
+    user.enter(&look).succeeded().prints("absent\n\n");
+    session.leave();
+    user.env(&["stop", "work"]).succeeded();
+    user.enter(&look).succeeded().prints("there\nyes\n");
+}
+
+#[test]
+fn a_policy_that_would_reach_the_host_is_refused() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    let outside = user.path("outside");
+    fs::create_dir(&outside).unwrap();
+    let outside = outside.display();
+    for (config, said) in [
+        (
+            format!("[filesystem]\nwrite = [\"{outside}\"]\n"),
+            "outside its project",
+        ),
+        (format!("[resources]\ntmp_dir = \"{outside}\"\n"), "tmp_dir"),
+        (
+            format!(
+                "[filesystem]\nread = [\"{}\"]\n",
+                user.path("runtime").display()
+            ),
+            "`connect` entry",
+        ),
+        (
+            "[network]\nmode = \"host\"\negress_allow = [{ host = \"*\", port = 443 }]\n".into(),
+            "its network would be the host's",
+        ),
+        (
+            "[network]\nmode = \"private\"\nbroker = \"builtin\"\negress_allow = [{ host = \
+             \"192.0.2.1\", port = 443 }]\n[http]\nintercept = [\"192.0.2.1\"]\n\
+             [[http.credential]]\nhost = \"192.0.2.1\"\nauth = \"bearer\"\nsource = \"fd:9\"\n"
+                .into(),
+            "from a descriptor",
+        ),
+    ] {
+        user.configure(&config);
+        user.enter("true").exited(1).says(said);
+    }
+    let project = user.project("");
+    user.configure(&format!(
+        "[filesystem]\nwrite = [\"{}\"]\n",
+        project.display()
+    ));
+    user.enter("echo x > a").succeeded();
+    assert_eq!(user.read("a"), "a\n");
+}
+
+#[test]
+fn hooks_run_on_the_host() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    let mark = user.path("mark");
+    user.configure(&format!(
+        "[hooks]\npre_launch = [\"echo before >> {0}\"]\npost_exit = [\"echo after \
+         $BAILEY_EXIT_CODE >> {0}\"]\n",
+        mark.display()
+    ));
+    let script = format!("test -e {} && echo seen; exit 3", mark.display());
+    user.enter(&script).exited(3).prints("");
+    let marked = fs::read_to_string(&mark).unwrap();
+    assert!(marked.starts_with("before\nafter"), "{marked}");
+    user.configure("[hooks]\npre_launch = [\"false\"]\n");
+    user.enter("echo ran").exited(1).prints("");
+    assert_eq!(user.holder(), None);
+}
+
+#[test]
+fn an_entry_says_what_does_not_hold() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    let said = user
+        .env(&["enter", "work", "--", "true"])
+        .succeeded()
+        .says("may create user namespaces")
+        .says("kernel code")
+        .says("network: its own, with no egress")
+        .says("not enforced here: execute rights")
+        .says("of 20 GiB (a soft cap)");
+    assert_eq!(said.stdout, "");
+    assert_eq!(user.enter("true").succeeded().stderr, "");
+}
+
+#[test]
+fn denied_egress_leaves_loopback_alone() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.enter("tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d ' '")
+        .succeeded()
+        .prints("lo\n");
+}
+
+#[test]
+fn network_rules_survive_full_capabilities() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.configure(
+        "[network]\nmode = \"private\"\negress_allow = [{ host = \"*\", port = 443 }]\n",
+    );
+    let outcome = user.enter("true");
+    if outcome.code != Some(0) {
+        return common::skip("the private network cannot be made here");
+    }
+    let script = r#"
+PATH=$PATH:/usr/sbin:/sbin
+for as in '' 'unshare -Ur'; do
+    for try in 'nft list ruleset' 'nft flush ruleset' 'ip link set lo down' 'ip route flush table main'; do
+        $as $try > /tmp/said 2> /dev/null && test -s /tmp/said && cat /tmp/said
+    done
+done
+test $(wc -l < /proc/net/route) -gt 1 && echo routed
+"#;
+    let outcome = user.enter(script).succeeded();
+    assert!(outcome.stdout.contains("routed"), "{}", outcome.stdout);
+    assert!(!outcome.stdout.contains("table"), "{}", outcome.stdout);
+}
+
+#[test]
+fn a_builtin_broker_lives_as_long_as_the_environment() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.configure(
+        "[network]\nmode = \"private\"\nbroker = \"builtin\"\negress_allow = [{ host = \
+         \"192.0.2.1\", port = 443 }]\n[[http.allow]]\nhost = \"192.0.2.1\"\n",
+    );
+    let outcome = user.env(&["enter", "work", "--", "sh", "-c", "echo $HTTPS_PROXY"]);
+    if outcome.stderr.contains("bailey-broker") {
+        return common::skip("the broker is not built");
+    }
+    let outcome = outcome.succeeded().says("through a broker only");
+    assert!(outcome.stdout.starts_with("http://127.0.0.1:"));
+    assert_eq!(user.holder(), None);
+    let runtime = user.path("runtime");
+    wait_for("the end of every helper", || {
+        !fs::read_dir("/proc").unwrap().flatten().any(|process| {
+            fs::read(process.path().join("environ")).is_ok_and(|held| {
+                String::from_utf8_lossy(&held).contains(runtime.to_str().unwrap())
+            })
+        })
+    });
+}
+
+#[test]
+fn only_a_named_port_is_reached() {
+    if !environments() {
+        return;
+    }
+    let probe = UdpSocket::bind("0.0.0.0:0").unwrap();
+    let host = match probe.connect("203.0.113.1:9") {
+        Ok(()) => probe.local_addr().unwrap().ip(),
+        Err(_) => return common::skip("the host has no address"),
+    };
+    if host.is_loopback() || host.to_string() == "10.0.2.15" {
+        return common::skip("the host has no address of its own");
+    }
+    let [named, other] = [(); 2].map(|()| TcpListener::bind("0.0.0.0:0").unwrap());
+    let [open, closed] = [&named, &other].map(|port| port.local_addr().unwrap().port());
+    let user = User::new();
+    user.configure(&format!(
+        "[network]\nmode = \"private\"\negress_allow = [{{ host = \"{host}\", port = {open} }}]\n"
+    ));
+    let program = format!(
+        r#"
+import socket
+for port in ({open}, {closed}):
+    try:
+        socket.create_connection(("{host}", port), timeout=2)
+        print("reached")
+    except OSError:
+        print("dropped")
+"#
+    );
+    let outcome = user.python(&program);
+    if outcome.code != Some(0) {
+        return common::skip("the private network cannot be made here");
+    }
+    outcome.prints("reached\ndropped\n");
+}
+
+#[test]
+fn a_network_that_falls_back_to_the_hosts_is_refused() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.configure("[network]\negress = \"allow\"\n");
+    let none = user.path("home");
+    let output = user
+        .session("true")
+        .env("BAILEY_HELPER_DIRS", none)
+        .output()
+        .unwrap();
+    Outcome::of(output)
+        .exited(1)
+        .says("its network would be the host's");
+}
+
+#[test]
+fn every_session_is_limited() {
+    if !environments() {
+        return;
+    }
+    if bailey::backend::probe::probe(false)
+        .cgroup_delegated
+        .is_empty()
+    {
+        return common::skip("no cgroup is delegated");
+    }
+    let user = User::new();
+    user.configure("[resources]\nmemory = \"200MiB\"\npids_max = 50\nfile_max = \"1MiB\"\n");
+    let session = user.stay();
+    let procs = user.record()["run"]["running"]["cgroup"].clone();
+    let Some(procs) = procs.as_str().map(PathBuf::from) else {
+        session.leave();
+        return common::skip("no cgroup can be joined");
+    };
+    let members = || fs::read_to_string(&procs).unwrap().lines().count();
+    let alone = members();
+    let second = user.stay();
+    assert!(members() > alone, "{alone} and then {}", members());
+    user.enter("head -c 2000000 /dev/zero > big 2> /dev/null || echo refused")
+        .prints("refused\n");
+    user.enter("ulimit -c -H").prints("0\n");
+    second.leave();
+    session.leave();
+    assert!(!procs.exists());
+}
+
+#[test]
+fn a_session_that_cannot_be_limited_is_refused() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    let session = user.stay();
+    user.set_record(|record| {
+        record["run"]["running"]["cgroup"] = "/proc/1/cgroup".into();
+    });
+    user.enter("true").exited(1).says("cgroup, `/proc/1`");
+    session.leave();
+}
+
+#[test]
+fn a_full_environment_is_stopped_and_not_started() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.configure("[resources]\ndisk = \"64MiB\"\n");
+    assert_eq!(user.enter("true").succeeded().stderr, "");
+    let began = Instant::now();
+    user.enter("head -c 80000000 /dev/urandom > big; exec sleep 90")
+        .exited(137);
+    assert!(began.elapsed() < Duration::from_secs(60));
+    let listed = user.listed();
+    assert!(listed.contains("it was over its disk cap"), "{listed}");
+    assert!(listed.contains("of 64 MiB"), "{listed}");
+    user.enter("true")
+        .exited(1)
+        .says("over its disk cap of 64 MiB");
+    let differs = user.env(&["diff", "work"]).succeeded();
+    assert!(differs.stdout.contains("big"));
+    user.env(&["reset", "work"]).succeeded();
+    user.enter("true").succeeded();
+}
+
+#[test]
+fn a_diff_lists_each_kind_while_sessions_run() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.enter("echo changed > a; rm b; echo c > c").succeeded();
+    let session = user.stay();
+    let seen = user.env(&["diff", "work"]).succeeded().stdout;
+    for line in [
+        "1 added, 1 modified, 1 deleted",
+        "-a\n+changed",
+        "deleted   b",
+        "+c",
+    ] {
+        assert!(seen.contains(line), "no `{line}` in {seen}");
+    }
+    let mut churn = user
+        .session("for i in $(seq 300); do echo $i > f$i; rm f$((i - 5)) 2> /dev/null; done; true")
+        .spawn()
+        .unwrap();
+    while churn.try_wait().unwrap().is_none() {
+        user.env(&["diff", "work"]).succeeded();
+    }
+    session.leave().succeeded();
+}
+
+#[test]
+fn an_apply_moves_the_changes_to_the_project() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.enter("echo changed > a; rm b; mkdir d; echo c > d/c")
+        .succeeded();
+    user.env(&["apply", "work"])
+        .succeeded()
+        .says("2 added, 1 modified, 1 deleted");
+    assert_eq!(user.read("a"), "changed\n");
+    assert_eq!(user.read("d/c"), "c\n");
+    assert!(!user.project("b").exists());
+    let left = user.env(&["diff", "work"]).succeeded();
+    assert!(left.stdout.contains("0 added, 0 modified, 0 deleted"));
+    user.enter("cat a d/c; echo again > a")
+        .prints("changed\nc\n");
+    user.env(&["apply", "work"]).succeeded();
+    assert_eq!(user.read("a"), "again\n");
+}
+
+#[test]
+fn an_apply_refuses_what_changed_on_both_sides() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.enter("echo agent > a; echo c > c").succeeded();
+    std::thread::sleep(Duration::from_millis(20));
+    user.write("a", "user\n");
+    user.env(&["apply", "work"])
+        .exited(1)
+        .says("were not committed");
+    assert_eq!(user.read("a"), "user\n");
+    assert!(!user.project("c").exists());
+    user.enter("cat a c").prints("agent\nc\n");
+}
+
+#[test]
+fn an_apply_that_stopped_part_way_needs_a_reset() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.enter("echo c > c; echo kept > ~/kept").succeeded();
+    user.set_record(|record| {
+        record["apply"] = serde_json::json!({"partial": {"applied": [], "failure": null}});
+    });
+    let left = user.project(".bailey-commit-work-0123456789abcdef");
+    fs::write(&left, "").unwrap();
+    user.env(&["apply", "work"])
+        .exited(1)
+        .says("did not complete");
+    assert!(user.listed().contains("stopped part way"));
+    user.env(&["reset", "work"]).succeeded();
+    assert!(!left.exists());
+    user.enter("test ! -e c && cat ~/kept")
+        .succeeded()
+        .prints("kept\n");
+    user.env(&["apply", "work"]).succeeded();
+}
+
+#[test]
+fn a_removed_environment_frees_its_name() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.enter("echo c > c; mkdir -p ~/closed/in; touch ~/closed/in/file; chmod 500 ~/closed/in")
+        .succeeded();
+    user.env(&["remove", "work"]).succeeded();
+    let left = fs::read_dir(user.path("state/bailey/envs")).unwrap();
+    assert_eq!(left.count(), 0);
+    user.env(&["create", "work"]).succeeded();
+    user.enter("ls -A ~; test ! -e c").succeeded().prints("");
+}
+
+#[test]
+fn doctor_says_whether_environments_work() {
+    let user = User::without_environment();
+    let said = Outcome::of(user.command(&["doctor"]).output().unwrap()).stdout;
+    if environments() {
+        assert!(said.contains("environments: available, with up to 63 user namespaces inside"));
+    } else {
+        assert!(said.contains("environments: unavailable ("), "{said}");
+    }
+}
+
+#[test]
+fn a_protected_path_is_never_applied() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.configure(&format!(
+        "[filesystem]\nread_only = [\"{}\"]\ndeny = [\"{}\"]\n",
+        user.project(".git").display(),
+        user.project("secret").display()
+    ));
+    user.enter("mkdir -p .git/hooks; echo x > .git/hooks/pre-commit; echo x > secret; echo c > c")
+        .succeeded();
+    fs::create_dir(user.project(".git")).unwrap();
+    user.env(&["apply", "work"])
+        .succeeded()
+        .says("the policy keeps it from being written");
+    assert_eq!(user.read("c"), "c\n");
+    assert!(!user.project(".git/hooks").exists());
+    assert!(!user.project("secret").exists());
+}
+
+#[test]
+fn an_entry_that_waits_for_a_start_says_so() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    let start = fs::File::open(user.store("start")).unwrap();
+    assert_eq!(unsafe { libc::flock(start.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let mut session = user
+        .command(&["env", "enter", "work", "--", "true"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let expected = "bailey: the environment `work` is starting\n";
+    let mut said = vec![0; expected.len()];
+    let stderr = session.stderr.as_mut().unwrap();
+    stderr.read_exact(&mut said).unwrap();
+    assert_eq!(String::from_utf8_lossy(&said), expected);
+    drop(start);
+    Outcome::of(session.wait_with_output().unwrap()).succeeded();
+}
+
+#[test]
+fn an_agent_cannot_lock_its_user_out() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    let close = "echo c > c; chmod 000 . ~";
+    user.enter(close).succeeded();
+    user.enter("cat c").succeeded().prints("c\n");
+    user.enter(close).succeeded();
+    let differs = user.env(&["diff", "work"]).succeeded();
+    assert!(differs.stdout.contains("+c"), "{differs:?}");
+    user.enter("chmod 000 .").succeeded();
+    user.env(&["reset", "work"]).succeeded();
+    user.enter("test ! -e c").succeeded();
+}
+
+#[test]
+fn a_reset_without_the_project_drops_nothing() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.enter("echo c > c").succeeded();
+    let (project, aside) = (user.path("work/proj"), user.path("work/aside"));
+    fs::rename(&project, &aside).unwrap();
+    let mut reset = user.command(&["env", "reset", "work"]);
+    let output = reset.current_dir(user.path("home")).output().unwrap();
+    Outcome::of(output).exited(1).says("work/proj");
+    fs::write(&project, "").unwrap();
+    let output = reset.output().unwrap();
+    Outcome::of(output).exited(1).says("work/proj");
+    fs::remove_file(&project).unwrap();
+    fs::rename(&aside, &project).unwrap();
+    user.enter("cat c").succeeded().prints("c\n");
+    fs::remove_dir_all(user.store("upper")).unwrap();
+    user.env(&["reset", "work"]).succeeded();
+    user.enter("test ! -e c").succeeded();
+}
+
+#[test]
+fn a_hook_may_stop_its_environment() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    let program = env!("CARGO_BIN_EXE_bailey");
+    user.configure(&format!(
+        "[hooks]\npre_launch = [\"{program} env stop work\"]\n"
+    ));
+    let mut session = user.session("true").spawn().unwrap();
+    wait_for("the refusal", || session.try_wait().unwrap().is_some());
+    assert_eq!(session.wait().unwrap().code(), Some(1));
+    assert_eq!(user.holder(), None);
+}
+
+#[test]
+fn a_session_gets_no_descriptor_of_its_caller() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    let host = user.path("host");
+    fs::write(&host, "host\n").unwrap();
+    let file = fs::File::open(&host).unwrap();
+    let passed = file.as_raw_fd();
+    let mut session = user.session("ls /proc/self/fd | wc -l; cat <&9");
+    unsafe {
+        session.pre_exec(move || match libc::dup2(passed, 9) {
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
+    let outcome = Outcome::of(session.output().unwrap());
+    assert_ne!(outcome.code, Some(0));
+    assert_eq!(outcome.stdout, "4\n");
+}
+
+#[test]
+fn what_an_unfinished_removal_left_goes_with_the_next() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    let left = user.path("state/bailey/envs/.removed-0123456789abcdef");
+    fs::create_dir_all(left.join("home")).unwrap();
+    user.env(&["remove", "work"]).succeeded();
+    assert!(!left.exists());
+}
+
+#[test]
+fn a_removal_cleans_up_after_a_killed_apply() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.enter("echo c > c").succeeded();
+    user.set_record(|record| {
+        record["apply"] = serde_json::json!({"partial": {"applied": [], "failure": null}});
+    });
+    let left = user.project(".bailey-commit-work-0123456789abcdef");
+    fs::write(&left, "").unwrap();
+    user.env(&["remove", "work"]).succeeded();
+    assert!(!left.exists());
+}
+
+#[test]
+fn the_mode_of_the_project_is_no_change() {
+    if !environments() {
+        return;
+    }
+    let user = User::without_environment();
+    let sticky = fs::Permissions::from_mode(0o1777);
+    fs::set_permissions(user.project(""), sticky).unwrap();
+    user.env(&["create", "work"]).succeeded();
+    let unchanged = || {
+        let differs = user.env(&["diff", "work"]).succeeded();
+        assert!(differs.stdout.contains("0 modified"), "{differs:?}");
+    };
+    unchanged();
+    for mode in [0o555, 0o755, 0o775] {
+        user.env(&["apply", "work"]).succeeded();
+        fs::set_permissions(user.project(""), fs::Permissions::from_mode(mode)).unwrap();
+        unchanged();
+    }
+}

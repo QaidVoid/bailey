@@ -31,6 +31,7 @@ enforce::the_address_space_fallback_stays_off_where_a_cgroup_carries_memory # La
 enforce::the_file_limit_is_reported_as_enforced # Landlock unavailable
 enforce::the_url_broker_refuses_non_web_schemes_through_a_run # Landlock unavailable
 enforce::ungranted_path_is_denied # Landlock unavailable
+env::only_a_named_port_is_reached # the host has no address of its own
 generate::a_recorded_run_produces_a_policy_that_run_accepts # no audit helper with capabilities on this host
 ? hook::the_snippets_parse_in_the_shells_they_are_for # a shell the snippets target is not installed
 isolation::a_connect_entry_binds_its_socket_and_nothing_else # socket connect control needs Landlock ABI 9

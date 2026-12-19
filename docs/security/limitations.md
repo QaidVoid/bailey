@@ -300,6 +300,33 @@ File names are quoted where they hold control characters. The contents of the
 files are printed by `diff` as they are, so a file made for it can send escape
 sequences to your terminal. Pipe the output through `cat -v` when that matters.
 
+## Environments for coding agents
+
+### Nested namespaces widen what a kernel flaw is worth
+
+Programs in an [environment](/guide/agent-environments) may create user namespaces,
+and hold full capabilities within them. That reaches kernel code, such as
+filesystem mounting and packet filtering, which an ordinary run keeps out of reach
+and in which privilege escalations are found regularly. The number of namespaces
+is bounded, which bounds what they use up and not what they can reach.
+
+### The disk cap is measured, not enforced
+
+Storage is measured at intervals of 30 seconds or more, so an environment can go
+over its cap by what it writes in between. A directory its owner may not list, and
+a file that was deleted while a process holds it open, are not counted. Put the
+store on a filesystem with a quota where the bound has to hold.
+
+### Several sessions share one environment
+
+Sessions of an environment can signal each other, trace each other where the host
+allows it, and share its home and its network. Use one environment for each agent you want to keep apart.
+
+### Limits without a cgroup
+
+Where no cgroup is delegated, `memory` is not enforced, and `pids_max` holds as a
+limit that every session counts towards.
+
 ## Environment
 
 ### A deny does not cover another name for the same file

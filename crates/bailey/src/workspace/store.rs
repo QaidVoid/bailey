@@ -381,7 +381,7 @@ pub(crate) fn prepare() -> io::Result<PathBuf> {
 }
 
 /// Create `dir` and what is missing above it, and make it private to the user.
-pub(super) fn make_private(dir: &Path) -> io::Result<()> {
+pub(crate) fn make_private(dir: &Path) -> io::Result<()> {
     let named =
         |error: io::Error| io::Error::new(error.kind(), format!("`{}`: {error}", dir.display()));
     fs::DirBuilder::new()

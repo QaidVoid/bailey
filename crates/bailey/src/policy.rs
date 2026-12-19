@@ -32,8 +32,21 @@ bitflags! {
     }
 }
 
+impl serde::Serialize for Access {
+    fn serialize<S: serde::Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        self.bits().serialize(to)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Access {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        let bits = u8::deserialize(from)?;
+        Self::from_bits(bits).ok_or_else(|| serde::de::Error::custom("unknown access rights"))
+    }
+}
+
 /// A single filesystem grant: a path hierarchy and the rights allowed on it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FsRule {
     /// The path hierarchy the grant applies to, as the host has it.
     pub path: PathBuf,
@@ -63,7 +76,7 @@ impl FsRule {
 }
 
 /// Network egress intent.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Egress {
     /// Deny all outbound connections.
     DenyAll,
@@ -74,7 +87,7 @@ pub enum Egress {
 }
 
 /// A permitted egress destination.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EgressRule {
     /// Who may be reached: any host, one pinned name, one address, or a
     /// block.
@@ -86,7 +99,7 @@ pub struct EgressRule {
 }
 
 /// Where an egress rule's traffic may go.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Destination {
     /// Any destination: the rule bounds the port and protocol only.
     Any,
@@ -192,7 +205,7 @@ impl std::fmt::Display for Destination {
 }
 
 /// The transport an egress rule allows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Protocol {
     /// Outbound TCP connections.
     Tcp,
@@ -220,7 +233,7 @@ impl Protocol {
 }
 
 /// A destination whose traffic is dropped whatever the allowances say.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DenyRule {
     /// Who may not be reached: one pinned name, one address, or a block.
     pub host: Destination,
@@ -229,7 +242,7 @@ pub struct DenyRule {
 }
 
 /// Whether the run may ask DNS questions, and who answers them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum DnsSetting {
     /// Allowed exactly when a rule needs names resolved: an allow rule whose
     /// host is any address.
@@ -267,7 +280,7 @@ impl DnsSetting {
 /// A policy that denies egress is unaffected by this setting: it always gets
 /// the loopback-only namespace, which is the only way to deny every protocol
 /// at once.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum NetworkMode {
     /// Use the private namespace whenever the host can provide it. Fall back
     /// to the host namespace with a warning when it cannot, unless the policy
@@ -295,7 +308,7 @@ impl NetworkMode {
 }
 
 /// The egress broker a run is held to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Broker {
     /// The built-in broker bailey spawns outside the target's namespace and
     /// confines itself. Written `builtin`.
@@ -315,7 +328,7 @@ impl Broker {
 }
 
 /// Network access intent.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NetworkPolicy {
     /// Outbound connection policy.
     pub egress: Egress,
@@ -416,7 +429,7 @@ impl NetworkPolicy {
 }
 
 /// A device access grant, typically a node under `/dev`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DeviceRule {
     /// Path to the device node.
     pub path: PathBuf,
@@ -429,7 +442,7 @@ pub struct DeviceRule {
 /// Most are applied via cgroups and need a delegated one to have any effect.
 /// `file_bytes` is the exception: it is an rlimit, so it holds on any host,
 /// with or without cgroups.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ResourceLimits {
     /// Maximum resident memory in bytes.
     pub memory_bytes: Option<u64>,
@@ -475,7 +488,7 @@ pub struct ResourceLimits {
 }
 
 /// What becomes of a workspace's changes once the run is over.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OnExit {
     /// Ask on the terminal, and keep them where there is none to ask on.
@@ -503,7 +516,7 @@ impl OnExit {
 }
 
 /// The project directory a run works on copy-on-write.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Workspace {
     /// The directory the target's writes are kept away from, when there is
     /// one.
@@ -525,7 +538,7 @@ pub struct Workspace {
 /// reconstructed base set is added, and only the variables named here cross from
 /// the caller. Anything a shell exports, including credentials such as
 /// `SSH_AUTH_SOCK` or an API token, stays behind unless it is named.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EnvPolicy {
     /// Names to forward from the caller. A trailing `*` matches by prefix.
     pub pass: Vec<String>,
@@ -558,7 +571,7 @@ fn matches_name(pattern: &str, name: &str) -> bool {
 
 /// A FUSE filesystem bailey mounts itself, so the target can use one without
 /// ever holding the power to mount.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FuseMount {
     /// Shell command that performs the mount. It runs as the caller before any
     /// confinement exists, with `BAILEY_MOUNTPOINT` naming the host directory
@@ -573,7 +586,7 @@ pub struct FuseMount {
 /// The relay is what makes a single service grantable: the sandbox sees a
 /// socket at the service's usual path, backed by bailey, and the directory
 /// holding the real socket stays out of reach along with everything beside it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SocketRelay {
     /// The host socket the relay forwards to.
     pub host: PathBuf,
@@ -954,7 +967,7 @@ pub fn is_canonical_path(path: &str) -> bool {
 /// bailey carries the connection to `127.0.0.1:host_port` on the host. Nothing
 /// else crosses: the namespace stays routeless, so UDP, DNS, and every other
 /// port stay dead, and the host's addressing stays invisible.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PortForward {
     /// The port the target dials.
     pub port: u16,
@@ -966,7 +979,7 @@ pub struct PortForward {
 ///
 /// Any access not explicitly granted here is denied. This is the single value
 /// consumed by both the enforcement and audit backends.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Policy {
     /// Filesystem grants, sorted by path.
     pub filesystem: Vec<FsRule>,

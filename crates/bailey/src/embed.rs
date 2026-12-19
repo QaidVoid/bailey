@@ -1245,22 +1245,14 @@ fn copy_above(fd: RawFd, floor: RawFd) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(copy) })
 }
 
-/// Put each descriptor at its number and have every other one closed at exec.
-///
-/// All are copied above the highest number first, so that none is overwritten
-/// before it is in place.
-fn place(descriptors: &[(RawFd, OwnedFd)]) -> io::Result<()> {
+/// Have every descriptor from `first` on closed at exec.
+pub(crate) fn close_from_at_exec(first: libc::c_uint) -> io::Result<()> {
     const CLOSE_RANGE_CLOEXEC: libc::c_uint = 4;
 
-    let floor = highest(descriptors);
-    let copies = descriptors
-        .iter()
-        .map(|(number, fd)| Ok((*number, copy_above(fd.as_raw_fd(), floor)?)))
-        .collect::<io::Result<Vec<_>>>()?;
     let marked = unsafe {
         libc::syscall(
             libc::SYS_close_range,
-            0 as libc::c_uint,
+            first,
             libc::c_uint::MAX,
             CLOSE_RANGE_CLOEXEC,
         )
@@ -1268,6 +1260,20 @@ fn place(descriptors: &[(RawFd, OwnedFd)]) -> io::Result<()> {
     if marked != 0 {
         return Err(io::Error::last_os_error());
     }
+    Ok(())
+}
+
+/// Put each descriptor at its number and have every other one closed at exec.
+///
+/// All are copied above the highest number first, so that none is overwritten
+/// before it is in place.
+fn place(descriptors: &[(RawFd, OwnedFd)]) -> io::Result<()> {
+    let floor = highest(descriptors);
+    let copies = descriptors
+        .iter()
+        .map(|(number, fd)| Ok((*number, copy_above(fd.as_raw_fd(), floor)?)))
+        .collect::<io::Result<Vec<_>>>()?;
+    close_from_at_exec(0)?;
     for (number, copy) in &copies {
         if unsafe { libc::dup2(copy.as_raw_fd(), *number) } < 0 {
             return Err(io::Error::last_os_error());

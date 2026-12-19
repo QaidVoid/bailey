@@ -1,0 +1,351 @@
+//! Persistent environments for coding agents.
+//!
+//! An environment is a world bailey built for one project, which stays between
+//! sessions and in which programs may create user namespaces, and so build
+//! sandboxes of their own. The host stays read-only in it, and the project
+//! changes only when its layer is applied.
+
+mod accept;
+pub(crate) mod holder;
+mod join;
+mod owner;
+mod session;
+mod store;
+mod usage;
+
+use std::fs::{self, File};
+use std::io;
+use std::os::fd::{AsRawFd, RawFd};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use store::{Environment, Lock, Record, Run};
+
+use crate::backend::world::{World, inside_sandbox};
+use crate::backend::{isolation, random_suffix};
+use crate::cli::refuse_root;
+use crate::policy::Policy;
+use crate::profiles;
+use crate::workspace::layer::{shown, size};
+use crate::workspace::store::State;
+use crate::workspace::{self, Baseline, DeferredSignals, Host, review};
+
+/// How many user namespaces may exist beneath an environment's guard. Its own
+/// spends one of them.
+pub(crate) const NAMESPACES: u32 = 64;
+
+/// How long to wait before looking again whether an environment changed.
+const RECHECK: Duration = Duration::from_millis(10);
+
+/// How many changes `diff` lists before it shows them.
+const LISTED: usize = 50;
+
+/// What an environment's sandbox is built on.
+pub(crate) struct Place {
+    /// Where the project's changes are.
+    pub upper: PathBuf,
+    /// The directory overlayfs prepares them in.
+    pub work: PathBuf,
+    /// The device and inode of the project.
+    pub identity: (u64, u64),
+    /// The lock that says the environment runs.
+    pub lock: RawFd,
+    /// The lock its first process takes to leave.
+    pub entry: RawFd,
+}
+
+/// Create an environment called `name` for the current directory.
+pub(crate) fn create(name: &str, profile: Option<&str>) -> anyhow::Result<()> {
+    let profile = profile.unwrap_or(profiles::DEFAULT);
+    profiles::base_layers(profile).map_err(|error| anyhow::anyhow!(error))?;
+    let project = std::env::current_dir()?.canonicalize()?;
+    if project.to_str().is_none() {
+        anyhow::bail!("the path of {} is not UTF-8 text", shown(&project));
+    }
+    let root = store::root();
+    let policy = Policy {
+        home: root.as_ref().map(|root| root.join(name).join("home")),
+        ..Policy::default()
+    };
+    let host = Host {
+        isolate: true,
+        nested: false,
+        userns: true,
+    };
+    let world = World::derive(Path::new("/bin/sh"), &policy, true);
+    for store in [root, workspace::store::root()] {
+        workspace::check(&policy, &project, &world, host, store.as_deref())
+            .map_err(|reason| anyhow::anyhow!("{reason}"))?;
+    }
+    let made = Environment::create(name, Baseline::of(&project)?, profile.to_owned())?;
+    eprintln!(
+        "bailey: created `{name}` for {}; enter it with `bailey env enter {name}`",
+        shown(&project)
+    );
+    eprintln!("bailey: its home is {}", shown(&made.home()));
+    Ok(())
+}
+
+/// Run `command` in the environment called `name`.
+pub(crate) fn enter(name: &str, command: &[String], quiet: bool) -> anyhow::Result<i32> {
+    session::enter(&Environment::find(name)?, command, quiet)
+}
+
+/// Refuse a caller that no environment is for.
+pub(crate) fn refuse_caller() -> anyhow::Result<()> {
+    refuse_root()?;
+    if inside_sandbox() {
+        anyhow::bail!("environments cannot be used from inside a sandbox");
+    }
+    Ok(())
+}
+
+/// Print every environment.
+pub(crate) fn list() -> anyhow::Result<()> {
+    let environments = Environment::all()?;
+    if environments.is_empty() {
+        println!("there are no environments");
+        return Ok(());
+    }
+    let width = environments
+        .iter()
+        .map(|environment| environment.name.len())
+        .max()
+        .unwrap_or(0)
+        .max(4);
+    println!(
+        "{:<width$}  {:<8}  {:<24}  PROJECT",
+        "NAME", "STATE", "DISK (SOFT CAP)"
+    );
+    for environment in environments {
+        let (state, record) = match look(&environment) {
+            Ok(seen) => seen,
+            Err(error) => {
+                eprintln!("bailey: warning: {error}");
+                continue;
+            }
+        };
+        let (used, cap) = match &record.usage {
+            Some(usage) => (size(usage.bytes), usage.cap),
+            None => ("not measured".to_owned(), record.cap()),
+        };
+        println!(
+            "{:<width$}  {state:<8}  {:<24}  {}",
+            environment.name,
+            format!("{used} of {}", size(cap)),
+            shown(&record.baseline.project)
+        );
+        if let Run::Stopped(reason) = &record.run
+            && state == "stopped"
+        {
+            println!("{:<width$}  {reason}", "");
+        }
+        if record.apply != State::Kept {
+            println!("{:<width$}  an apply of it stopped part way", "");
+        }
+    }
+    Ok(())
+}
+
+/// Whether `environment` runs, and what its record says. It is `stopping` once
+/// its first process is gone and something of it is left.
+fn look(environment: &Environment) -> anyhow::Result<(&'static str, Record)> {
+    if let Some((_life, record)) = environment.hold_stopped()? {
+        return Ok(("stopped", record));
+    }
+    let record = environment.read()?;
+    let state = match &record.run {
+        Run::Running(holder) if holder.open().is_some() => "running",
+        Run::Starting => "starting",
+        Run::Running(_) => "stopping",
+        Run::Stopped(_) => "stopped",
+    };
+    Ok((state, record))
+}
+
+/// Hold `name` while it is stopped, refusing while it runs.
+fn hold(name: &str) -> anyhow::Result<(Environment, File, Record)> {
+    let environment = Environment::find(name)?;
+    loop {
+        if let Some((life, record)) = environment.hold_stopped()? {
+            return Ok((environment, life, record));
+        }
+        if matches!(look(&environment)?.0, "running" | "starting") {
+            anyhow::bail!("`{name}` is running; stop it first with `bailey env stop {name}`");
+        }
+        std::thread::sleep(RECHECK);
+    }
+}
+
+/// Print what the environment called `name` would change in its project, with
+/// `program` as the `diff` to compare files with.
+pub(crate) fn diff(name: &str, program: &Path) -> anyhow::Result<()> {
+    let environment = Environment::find(name)?;
+    let record = environment.read()?;
+    let upper = usage::open_own(&environment.upper())?;
+    let changes = workspace::pending(&record.baseline, &upper, &record.denied())?;
+    println!("{}: {}", shown(&record.baseline.project), changes.counts());
+    print!("{}", changes.listing(LISTED));
+    let project = review::open_project(&record.baseline)?;
+    review::differences(&project, &changes, &upper, program)?;
+    Ok(())
+}
+
+/// Write the changes of the environment called `name` to its project.
+pub(crate) fn apply(name: &str) -> anyhow::Result<()> {
+    let (environment, _life, mut record) = hold(name)?;
+    if record.apply != State::Kept {
+        anyhow::bail!(
+            "an apply of `{name}` began before and did not complete, so the project may already \
+             hold some of the changes; compare it with `bailey env diff {name}`, then drop them \
+             with `bailey env reset {name}`"
+        );
+    }
+    let upper = usage::open_own(&environment.upper())?;
+    let baseline = record.baseline.clone();
+    let changes = workspace::pending(&baseline, &upper, &record.denied())?;
+    let _deferred = DeferredSignals::hold();
+    let applied = workspace::commit_pending(name, &baseline, &changes, &upper, |begun| {
+        record.apply = begun;
+        environment.write(&record)
+    });
+    if let Err(refused) = applied {
+        record.apply = refused.state();
+        environment.write(&record)?;
+        anyhow::bail!("{refused}");
+    }
+    environment.empty_layer(&mut record)?;
+    for entry in changes.refused() {
+        eprintln!("bailey: left out: {entry}");
+    }
+    eprintln!(
+        "bailey: applied `{name}` to {}: {}",
+        shown(&baseline.project),
+        changes.counts()
+    );
+    Ok(())
+}
+
+/// Drop the project changes of the environment called `name`.
+pub(crate) fn reset(name: &str) -> anyhow::Result<()> {
+    let (environment, _life, mut record) = hold(name)?;
+    sweep(&environment, &record);
+    environment.empty_layer(&mut record)?;
+    eprintln!("bailey: dropped the project changes of `{name}`");
+    Ok(())
+}
+
+/// Delete what an apply that was killed left in the project.
+fn sweep(environment: &Environment, record: &Record) {
+    if record.apply != State::Kept
+        && let Ok(upper) = usage::open_own(&environment.upper())
+        && let Ok(changes) = workspace::pending(&record.baseline, &upper, &record.denied())
+    {
+        workspace::sweep(&environment.name, &record.baseline, &changes);
+    }
+}
+
+/// End every process of the environment called `name`.
+pub(crate) fn stop(name: &str) -> anyhow::Result<()> {
+    let environment = Environment::find(name)?;
+    if environment.hold_stopped()?.is_some() {
+        eprintln!("bailey: `{name}` is not running");
+        return Ok(());
+    }
+    let start = environment.take(Lock::Start)?;
+    let running = match &environment.read()?.run {
+        Run::Running(holder) => holder.open(),
+        _ => None,
+    };
+    let _start = environment.still_there(Lock::Start, start)?;
+    let Some(init) = running else {
+        drop(environment.take(Lock::Life)?);
+        eprintln!("bailey: `{name}` is not running");
+        return Ok(());
+    };
+    match init.signal(libc::SIGKILL) {
+        Err(error) if error.raw_os_error() != Some(libc::ESRCH) => return Err(error.into()),
+        _ => {}
+    }
+    drop(environment.take(Lock::Life)?);
+    eprintln!("bailey: stopped `{name}`");
+    Ok(())
+}
+
+/// Delete the environment called `name`.
+pub(crate) fn remove(name: &str) -> anyhow::Result<()> {
+    let (environment, _life, record) = hold(name)?;
+    sweep(&environment, &record);
+    environment.remove()?;
+    eprintln!("bailey: removed `{name}`");
+    Ok(())
+}
+
+/// Whether this host can hold an environment whose storage is in the directory
+/// for them, or what stands in the way.
+pub(crate) fn probe() -> Result<(), String> {
+    let failed = |error: io::Error| format!("the store: {error}");
+    let root = store::root().ok_or("neither XDG_STATE_HOME nor a home is known")?;
+    let near = root.ancestors().find(|dir| dir.is_dir());
+    let near = near.ok_or("the store has no directory to be in")?;
+    probe_in(near)
+        .map_err(failed)?
+        .map_err(|reason| format!("in {}: {reason}", near.display()))
+}
+
+fn probe_in(dir: &Path) -> io::Result<Result<(), String>> {
+    let tried = dir.join(format!(".bailey-probe-{}", random_suffix()));
+    fs::create_dir(&tried)?;
+    let answer = isolation::probe_environment(&tried, NAMESPACES);
+    usage::erase(&tried)?;
+    Ok(answer)
+}
+
+/// Point the standard streams of this process at nothing.
+fn silence() -> io::Result<()> {
+    let nothing = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/null")?;
+    for stream in 0..3 {
+        if unsafe { libc::dup2(nothing.as_raw_fd(), stream) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Close every descriptor of this process but its standard streams and `kept`.
+fn keep_only(kept: &[RawFd]) -> io::Result<()> {
+    let mut kept: Vec<libc::c_uint> = kept.iter().map(|fd| *fd as libc::c_uint).collect();
+    kept.sort_unstable();
+    let mut first = 3;
+    for last in kept.into_iter().map(Some).chain([None]) {
+        let end = last.map_or(libc::c_uint::MAX, |last| last - 1);
+        if first <= end && unsafe { libc::syscall(libc::SYS_close_range, first, end, 0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        first = last.map_or(first, |last| last + 1);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod gates;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_store_that_cannot_keep_a_layer_is_named() {
+        if !isolation::available() {
+            return crate::test_support::skip("needs user namespaces");
+        }
+        let kernfs = Path::new("/proc/self");
+        assert!(probe_in(kernfs).is_err());
+        let gone = Path::new("/nonexistent");
+        let said = isolation::probe_environment(gone, NAMESPACES).unwrap_err();
+        assert!(said.starts_with("the store: "), "{said}");
+    }
+}

@@ -10,6 +10,7 @@ Commands:
   ps       List the runs that are live, by name
   kill     End a live run by name, with every process in it
   changes  Review, commit or drop the workspace changes that runs kept
+  env      Give coding agents environments that persist, in which they can run sandboxes of their own
   show     Resolve and print the effective policy for a target
   profile  Inspect bundled profiles and generate profiles from audit traces
   trust    Accept a discovered config file, or list what has been accepted
@@ -292,6 +293,40 @@ fails.
 A layer listed as `partial` is one whose commit began and did not complete. It
 can be shown, compared and discarded, and it cannot be committed.
 
+## `bailey env`
+
+```
+bailey env create [--profile <PROFILE>] <NAME>
+bailey env enter [--quiet] <NAME> [-- <COMMAND>...]
+bailey env list
+bailey env diff <NAME>
+bailey env apply <NAME>
+bailey env reset <NAME>
+bailey env stop <NAME>
+bailey env remove <NAME>
+```
+
+Keeps [environments](/guide/agent-environments) that persist between sessions, in
+which programs may build sandboxes of their own.
+
+| Command | Description |
+| --- | --- |
+| `create` | Create one for the current directory. `--profile` names the base of its policy, `untrusted` by default |
+| `enter` | Run a command in it, or your shell, starting it if needed. Exits with the command's status |
+| `list` | List each with its state, its disk use, its project, and why it stopped |
+| `diff` | Compare the changed files with the project, using the system `diff` |
+| `apply` | Write the changes to the project. Refused, with nothing written, where a path it touches changed too |
+| `reset` | Drop the changes and keep the home |
+| `stop` | End every process in it |
+| `remove` | Delete it with its changes and its home |
+
+`apply`, `reset` and `remove` need the environment stopped. A name holds letters,
+digits, dots, dashes and underscores.
+
+`enter` says what holds in the environment and what does not. `--quiet` leaves that
+out. The session starts in the directory you are in when that is within the
+project, and in the project otherwise.
+
 ## `bailey show`
 
 ```
@@ -372,7 +407,7 @@ A shell with no integration is refused rather than given untested code. See
 
 Reports what this host can enforce and what each gap costs: the Landlock ABI and
 which policy elements it covers, user namespaces, cgroup delegation, kernel BTF,
-whether a workspace overlay works, whether the private network mode is available,
+whether a workspace overlay and environments work, whether the private network mode is available,
 with what automatic mode will do as a result, and which audit observer is available: whether the helper
 can actually load its programs, and whether the seccomp fallback is possible.
 See [knowing what was enforced](/guide/diagnostics).
@@ -424,7 +459,7 @@ are named on stderr when a trace touches them.
 | --- | --- |
 | `BAILEY_CGROUP_ROOT` | Cgroup to create runs in, when the search finds the wrong one |
 | `XDG_CONFIG_HOME` | Location of the global config, `$XDG_CONFIG_HOME/bailey/config.toml` |
-| `XDG_STATE_HOME` | Location of kept workspace changes, `$XDG_STATE_HOME/bailey/changes` |
+| `XDG_STATE_HOME` | Location of kept workspace changes, `$XDG_STATE_HOME/bailey/changes`, and of environments, `$XDG_STATE_HOME/bailey/envs` |
 | `XDG_DATA_HOME` | Location of the trust store, `$XDG_DATA_HOME/bailey/trusted.toml`, and of private homes |
 | `HOME` | Used for `~` expansion in config, and for the global config fallback |
 

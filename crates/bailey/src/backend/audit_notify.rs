@@ -890,30 +890,11 @@ fn read_sockaddr(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::skip;
     use std::ffi::CString;
     use std::sync::Mutex;
 
     use libc::c_int;
-
-    /// Report a unit test as skipped, mirroring the helper in `audit.rs`:
-    /// the same printed line and log shape, keyed by crate and module path.
-    fn skip(reason: &str) {
-        eprintln!("skipping: {reason}");
-        let Some(path) = std::env::var_os("BAILEY_TEST_SKIP_LOG") else {
-            return;
-        };
-        let Ok(mut log) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-        else {
-            return;
-        };
-        use std::io::Write as _;
-        let name = std::thread::current();
-        let test = name.name().unwrap_or("unknown");
-        let _ = writeln!(log, "{}::{}\t{}", env!("CARGO_CRATE_NAME"), test, reason);
-    }
 
     /// The notification machinery needs user notification and a readable
     /// `/proc`, both of which a hardened ptrace policy can take away.

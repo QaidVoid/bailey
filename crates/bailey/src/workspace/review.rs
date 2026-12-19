@@ -8,8 +8,8 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::Command;
 
-use super::commit::open_project;
-use super::layer::{Entry, Kind, shown, size};
+pub(crate) use super::commit::open_project;
+use super::layer::{ChangeSet, Entry, Kind, shown, size};
 use super::store::{self, Layer, State};
 use super::tree::{Node, open_within};
 
@@ -80,8 +80,19 @@ pub(crate) fn diff(layer: &Layer, program: &Path) -> io::Result<()> {
         ))
     })?;
     let project = open_project(&layer.record.baseline)?;
-    for entry in layer.record.changes.differing() {
-        let real = match Node::find(&project, &entry.path) {
+    differences(&project, &layer.record.changes, &files, program)
+}
+
+/// Print how `files`, which hold the contents of `changes`, differ from
+/// `project`.
+pub(crate) fn differences(
+    project: &File,
+    changes: &ChangeSet,
+    files: &File,
+    program: &Path,
+) -> io::Result<()> {
+    for entry in changes.differing() {
+        let real = match Node::find(project, &entry.path) {
             Ok(real) => real,
             Err(error) => {
                 println!("{entry}: the project cannot be read: {error}");
@@ -106,17 +117,29 @@ pub(crate) fn diff(layer: &Layer, program: &Path) -> io::Result<()> {
             continue;
         }
         let old = match real {
-            Some(real) if real.meta.is_file() => {
-                Some(open_within(&project, &entry.path, libc::O_RDONLY)?)
-            }
-            _ => None,
+            Some(real) if real.meta.is_file() => open_file(project, &entry.path).map(Some),
+            _ => Ok(None),
         };
-        let new = open_within(&files, &entry.path, libc::O_RDONLY)?;
-        if !compare(program, entry, old, new)? {
-            break;
+        match old.and_then(|old| Ok((old, open_file(files, &entry.path)?))) {
+            Ok((old, new)) => {
+                if !compare(program, entry, old, new)? {
+                    break;
+                }
+            }
+            Err(error) => println!("{entry}: cannot be read: {error}"),
         }
     }
     Ok(())
+}
+
+/// Open the file at `path`, which may have become something else since it was
+/// listed.
+fn open_file(dir: &File, path: &Path) -> io::Result<OwnedFd> {
+    let file = File::from(open_within(dir, path, libc::O_RDONLY)?);
+    match file.metadata()?.is_file() {
+        true => Ok(file.into()),
+        false => Err(io::Error::other("it is no longer a file")),
+    }
 }
 
 /// Print how `new` differs from `old`. Returns whether anything still reads what

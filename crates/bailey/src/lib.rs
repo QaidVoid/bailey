@@ -26,6 +26,7 @@ pub mod broker;
 pub mod cli;
 pub mod config;
 pub mod embed;
+pub(crate) mod environment;
 pub mod event;
 pub mod hook;
 pub mod hooks;
@@ -49,6 +50,27 @@ pub(crate) mod test_support {
     fn lock() -> &'static Mutex<()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    /// Report a unit test as skipped, and record the skip where CI asks for it,
+    /// as `tests/common/mod.rs` does.
+    pub(crate) fn skip(reason: &str) {
+        use std::io::Write;
+
+        eprintln!("skipping: {reason}");
+        let Some(path) = std::env::var_os("BAILEY_TEST_SKIP_LOG") else {
+            return;
+        };
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path);
+        let thread = std::thread::current();
+        let test = thread.name().unwrap_or("unknown");
+        if let Ok(mut log) = log {
+            let line = format!("{}::{test}\t{reason}\n", env!("CARGO_CRATE_NAME"));
+            let _ = log.write_all(line.as_bytes());
+        }
     }
 
     /// Holds the environment steady until the guard is dropped.

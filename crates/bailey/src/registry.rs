@@ -388,7 +388,8 @@ fn take(path: &Path, mut created: impl FnMut()) -> io::Result<Option<File>> {
     }
 }
 
-fn flock(file: &File, operation: i32) -> io::Result<()> {
+/// Apply `flock`, going on when a signal interrupts it.
+pub(crate) fn flock(file: &File, operation: i32) -> io::Result<()> {
     while unsafe { libc::flock(file.as_raw_fd(), operation) } < 0 {
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {
@@ -398,7 +399,8 @@ fn flock(file: &File, operation: i32) -> io::Result<()> {
     Ok(())
 }
 
-fn names_inode(path: &Path, file: &File) -> io::Result<bool> {
+/// Whether `path` still names the open `file`.
+pub(crate) fn names_inode(path: &Path, file: &File) -> io::Result<bool> {
     let held = file.metadata()?;
     match fs::symlink_metadata(path) {
         Ok(named) => Ok((named.dev(), named.ino()) == (held.dev(), held.ino())),

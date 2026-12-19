@@ -18,7 +18,7 @@ use crate::backend::isolation::{
 };
 
 /// An entry of a tree, held by a descriptor that only names it.
-pub(super) struct Node {
+pub(crate) struct Node {
     pub file: File,
     pub meta: Metadata,
 }
@@ -37,14 +37,14 @@ impl Node {
         }
     }
 
-    pub(super) fn of(fd: OwnedFd) -> io::Result<Self> {
+    pub(crate) fn of(fd: OwnedFd) -> io::Result<Self> {
         let file = File::from(fd);
         let meta = file.metadata()?;
         Ok(Self { file, meta })
     }
 
     /// The directory this names, opened for reading.
-    pub(super) fn directory(&self) -> io::Result<File> {
+    pub(crate) fn directory(&self) -> io::Result<File> {
         open_within(&self.file, Path::new("."), libc::O_DIRECTORY).map(File::from)
     }
 
@@ -66,7 +66,7 @@ impl Node {
         Ok(OsString::from_vec(buffer).into())
     }
 
-    pub(super) fn is_dir(&self) -> bool {
+    pub(crate) fn is_dir(&self) -> bool {
         self.meta.is_dir()
     }
 
@@ -79,7 +79,7 @@ impl Node {
 /// Open `path` beneath `dir` without following a symlink or crossing a mount.
 ///
 /// An empty path is `dir` itself.
-pub(super) fn open_within(dir: &File, path: &Path, flags: libc::c_int) -> io::Result<OwnedFd> {
+pub(crate) fn open_within(dir: &File, path: &Path, flags: libc::c_int) -> io::Result<OwnedFd> {
     let path = if path.as_os_str().is_empty() {
         Path::new(".")
     } else {
@@ -173,7 +173,7 @@ fn walk_names(
 }
 
 /// The names in `dir`, in order.
-pub(super) fn names(dir: &File) -> io::Result<Vec<OsString>> {
+pub(crate) fn names(dir: &File) -> io::Result<Vec<OsString>> {
     let mut names = std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))?
         .map(|entry| entry.map(|entry| entry.file_name()))
         .collect::<io::Result<Vec<_>>>()?;

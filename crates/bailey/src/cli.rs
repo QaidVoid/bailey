@@ -23,6 +23,7 @@ use crate::backend::{
 };
 use crate::backend::{cgroup, probe};
 use crate::config::{self, Resolved};
+use crate::environment;
 use crate::event::{Observer, Trace};
 use crate::hook::{self, Shell};
 use crate::hooks::{self, Hooks};
@@ -66,6 +67,9 @@ enum Command {
     },
     /// Review, commit or drop the workspace changes that runs kept.
     Changes(ChangesArgs),
+    /// Give coding agents environments that persist, in which they can run
+    /// sandboxes of their own.
+    Env(EnvArgs),
     /// Resolve and print the effective policy for a target.
     Show(ShowArgs),
     /// Inspect bundled profiles and generate profiles from audit traces.
@@ -502,7 +506,7 @@ struct RunArgs {
 }
 
 #[derive(Debug, Default, clap::Args)]
-struct NetworkArgs {
+pub(crate) struct NetworkArgs {
     /// Route egress through a private network namespace, so the session sees a
     /// synthetic address and MAC rather than the host's. Needs pasta and user
     /// namespaces; where either is missing the run is refused rather than
@@ -684,6 +688,84 @@ fn cmd_changes(args: ChangesArgs) -> anyhow::Result<i32> {
 }
 
 #[derive(Debug, clap::Args)]
+struct EnvArgs {
+    #[command(subcommand)]
+    command: EnvCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum EnvCommand {
+    /// Create an environment for the current directory.
+    Create {
+        /// What to call it.
+        name: String,
+        /// Profile to use as the base. Defaults to the untrusted floor.
+        #[arg(short, long)]
+        profile: Option<String>,
+    },
+    /// Run a command in an environment, or a shell, starting it if needed.
+    Enter {
+        /// The environment to enter.
+        name: String,
+        /// Do not say what holds in the environment.
+        #[arg(long)]
+        quiet: bool,
+        /// The command and its arguments. Defaults to your shell.
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+    /// List the environments, with what they use and whether they run.
+    List,
+    /// Show how the project's files would change.
+    Diff {
+        /// The environment to look at, which may be running.
+        name: String,
+    },
+    /// Write the project changes to the real directory, unless it changed too.
+    Apply {
+        /// The environment to apply, which must be stopped.
+        name: String,
+    },
+    /// Drop the project changes and keep the home.
+    Reset {
+        /// The environment to reset, which must be stopped.
+        name: String,
+    },
+    /// End every process of an environment.
+    Stop {
+        /// The environment to stop.
+        name: String,
+    },
+    /// Delete an environment with its project changes and its home.
+    Remove {
+        /// The environment to delete, which must be stopped.
+        name: String,
+    },
+}
+
+fn cmd_env(args: EnvArgs) -> anyhow::Result<i32> {
+    environment::refuse_caller()?;
+    if matches!(args.command, EnvCommand::List | EnvCommand::Diff { .. }) {
+        end_with_the_reader();
+    }
+    match args.command {
+        EnvCommand::Create { name, profile } => environment::create(&name, profile.as_deref())?,
+        EnvCommand::Enter {
+            name,
+            quiet,
+            command,
+        } => return environment::enter(&name, &command, quiet),
+        EnvCommand::List => environment::list()?,
+        EnvCommand::Diff { name } => environment::diff(&name, &resolve_helper("diff")?)?,
+        EnvCommand::Apply { name } => environment::apply(&name)?,
+        EnvCommand::Reset { name } => environment::reset(&name)?,
+        EnvCommand::Stop { name } => environment::stop(&name)?,
+        EnvCommand::Remove { name } => environment::remove(&name)?,
+    }
+    Ok(0)
+}
+
+#[derive(Debug, clap::Args)]
 struct ShowArgs {
     /// Explicit config file, taking highest precedence.
     #[arg(short, long)]
@@ -789,6 +871,7 @@ struct GenerateArgs {
 
 /// Parse arguments and dispatch the selected command.
 pub fn run() -> ExitCode {
+    environment::holder::run_if_asked();
     keep_exited_children();
     let cli = Cli::parse();
     match dispatch(cli.command) {
@@ -814,6 +897,7 @@ fn dispatch(command: Command) -> anyhow::Result<i32> {
         Command::Ps { json } => cmd_ps(json),
         Command::Kill { name, signal } => cmd_kill(&name, signal),
         Command::Changes(args) => cmd_changes(args),
+        Command::Env(args) => cmd_env(args),
         Command::Show(args) => cmd_show(args),
         Command::Profile(args) => cmd_profile(args),
         Command::Trust(args) => cmd_trust(args),
@@ -932,6 +1016,17 @@ fn cmd_doctor() -> anyhow::Result<i32> {
             degraded = true;
             println!("  workspace overlay: unavailable ({reason})");
             println!("    runs that name an overlay are refused");
+        }
+    }
+    match crate::backend::probe::environments() {
+        Ok(()) => println!(
+            "  environments: available, with up to {} user namespaces inside",
+            environment::NAMESPACES - 1
+        ),
+        Err(reason) => {
+            degraded = true;
+            println!("  environments: unavailable ({reason})");
+            println!("    `bailey env enter` fails");
         }
     }
 
@@ -1826,7 +1921,7 @@ fn run_nft(ruleset: &str) -> anyhow::Result<()> {
 /// applies inside the namespace as it does outside.
 /// Which side of the private namespace this process ended up on.
 #[derive(Debug)]
-enum Wrapped {
+pub(crate) enum Wrapped {
     /// The parent: the run happened in the child, and this is its status.
     Parent(i32),
     /// The child: this process created the network namespace, so it is the one
@@ -2886,7 +2981,7 @@ fn ipv6_global_present(if_inet6: &str) -> bool {
 /// 0 on the host: its files are root-owned and ordinary permissions stop being
 /// a barrier, leaving Landlock as the only one. The model this is built on is
 /// an unprivileged caller, and a root run quietly produces something else.
-fn refuse_root() -> anyhow::Result<()> {
+pub(crate) fn refuse_root() -> anyhow::Result<()> {
     if unsafe { libc::geteuid() } != 0 {
         return Ok(());
     }
@@ -2937,13 +3032,14 @@ fn root_refusal(map: Option<&str>) -> Option<&'static str> {
 /// and what the backend reports. Returns what the caller should do, whether
 /// the caller now runs beneath the guard user namespace of a private namespace
 /// this process created, and the decision for the backend to report.
-fn prepare_network(
+pub(crate) fn prepare_network(
     policy: &mut Policy,
     args: &NetworkArgs,
-    no_isolate: bool,
+    guard_limit: u32,
     announce: bool,
     bundle: Option<&std::path::Path>,
 ) -> anyhow::Result<(Wrapped, bool, Option<network::NetworkDecision>, Vec<Pin>)> {
+    let no_isolate = guard_limit == 0;
     apply_network_flags(policy, args)?;
     // --no-isolate promises a run of Landlock and seccomp alone, so automatic
     // mode does not hand back a namespace with it. A policy or flag that asks
@@ -3027,11 +3123,6 @@ fn prepare_network(
     let pins = pin_destinations(policy)?;
     let decision = network_decision(policy, &forwards, &publishes)?;
 
-    // The proxy namespace doubles as the run's guard user namespace. With the
-    // isolation layer nesting the run's own namespace inside it, one slot
-    // stays free for that. With the target running in the proxy namespace
-    // directly, none is left at all.
-    let guard_limit = proxy_guard_limit(no_isolate);
     let dns_forward = policy.network.dns_allowed();
     let made_the_namespace = match decision.mode {
         network::NetworkMode::Private | network::NetworkMode::Brokered => {
@@ -3181,7 +3272,7 @@ fn cmd_run(args: RunArgs) -> anyhow::Result<i32> {
     let (wrapped, guard_in_place, decision, pins) = prepare_network(
         &mut resolved.policy,
         &args.network,
-        args.no_isolate,
+        proxy_guard_limit(args.no_isolate),
         !args.quiet && !args.json,
         ca_bundle_file.as_deref(),
     )?;
@@ -3273,7 +3364,7 @@ fn cmd_shell(args: ShellArgs) -> anyhow::Result<i32> {
     let (wrapped, guard_in_place, decision, pins) = prepare_network(
         &mut resolved.policy,
         &args.network,
-        args.no_isolate,
+        proxy_guard_limit(args.no_isolate),
         true,
         ca_bundle_file.as_deref(),
     )?;
@@ -3318,7 +3409,7 @@ fn cmd_shell(args: ShellArgs) -> anyhow::Result<i32> {
 /// `None` when no host is intercepted: no CA is generated, and nothing is
 /// mounted. Made here, before any fork, so both the parent that writes the
 /// bundle and the creator that mounts it can name the path.
-fn ca_bundle_for(policy: &crate::policy::Policy) -> Option<CaBundleDir> {
+pub(crate) fn ca_bundle_for(policy: &crate::policy::Policy) -> Option<CaBundleDir> {
     if policy.network.broker == Some(crate::policy::Broker::Builtin)
         && !policy.http.intercept.is_empty()
     {
@@ -3331,7 +3422,7 @@ fn ca_bundle_for(policy: &crate::policy::Policy) -> Option<CaBundleDir> {
 
 /// The directory of a run's combined CA bundle, removed when dropped, so a run
 /// that is refused before it reaches the backend leaves none behind.
-struct CaBundleDir(PathBuf);
+pub(crate) struct CaBundleDir(pub(crate) PathBuf);
 
 impl Drop for CaBundleDir {
     fn drop(&mut self) {
@@ -3341,7 +3432,7 @@ impl Drop for CaBundleDir {
 
 /// The shell to confine: the one the user asked for, the one they chose for
 /// themselves, or the one that exists everywhere.
-fn resolve_shell(requested: Option<&str>) -> anyhow::Result<PathBuf> {
+pub(crate) fn resolve_shell(requested: Option<&str>) -> anyhow::Result<PathBuf> {
     if let Some(name) = requested {
         return resolve_target(name);
     }
@@ -3357,7 +3448,7 @@ fn resolve_shell(requested: Option<&str>) -> anyhow::Result<PathBuf> {
 /// nothing can start, and the directory the shell was launched from, without
 /// which the shell cannot read the thing it was opened to work on. Both are at
 /// the bottom of the stack, so any profile or config layer can retract them.
-fn resolve_for_shell(
+pub(crate) fn resolve_for_shell(
     profile: &str,
     shell: &Path,
     dir: &Path,
@@ -3877,7 +3968,7 @@ fn cmd_untrust(path: &Path) -> anyhow::Result<i32> {
 /// A run proceeds with the narrower policy rather than failing, so this report
 /// is the only thing that connects "the program cannot read its own directory"
 /// to the file that would have granted it.
-fn report_untrusted(target: &Path, explicit: Option<&Path>) {
+pub(crate) fn report_untrusted(target: &Path, explicit: Option<&Path>) {
     for source in config::sources(target, explicit) {
         let Some(rejected) = &source.rejected else {
             continue;
@@ -4342,7 +4433,7 @@ fn print_policy(resolved: &Resolved, target: &Path, network: &NetworkArgs) {
 
 /// The decision a run would make for the policy as this invocation resolves
 /// it, including the flags it was passed.
-fn network_decision_for_show(
+pub(crate) fn network_decision_for_show(
     policy: &Policy,
     args: &NetworkArgs,
 ) -> anyhow::Result<network::NetworkDecision> {
@@ -5666,9 +5757,15 @@ mod tests {
             protocol: Protocol::Tcp,
             port: Some(443),
         }]);
-        let err = prepare_network(&mut policy, &NetworkArgs::default(), true, false, None)
-            .unwrap_err()
-            .to_string();
+        let err = prepare_network(
+            &mut policy,
+            &NetworkArgs::default(),
+            proxy_guard_limit(true),
+            false,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("--no-isolate"), "{err}");
         assert!(err.contains("/etc/hosts"), "{err}");
     }
@@ -5683,9 +5780,15 @@ mod tests {
         let mut policy = Policy::default();
         policy.network.mode = crate::policy::NetworkMode::Private;
         policy.network.egress = Egress::AllowAll;
-        let err = prepare_network(&mut policy, &NetworkArgs::default(), true, false, None)
-            .unwrap_err()
-            .to_string();
+        let err = prepare_network(
+            &mut policy,
+            &NetworkArgs::default(),
+            proxy_guard_limit(true),
+            false,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("--no-isolate"), "{err}");
         assert!(err.contains("DNS"), "{err}");
 
@@ -5695,7 +5798,13 @@ mod tests {
         policy.network.dns = crate::policy::DnsSetting::Deny;
         // A host without pasta, nft or user namespaces refuses private mode
         // for that reason, which is not the refusal above.
-        if let Err(err) = prepare_network(&mut policy, &NetworkArgs::default(), true, false, None) {
+        if let Err(err) = prepare_network(
+            &mut policy,
+            &NetworkArgs::default(),
+            proxy_guard_limit(true),
+            false,
+            None,
+        ) {
             assert!(!err.to_string().contains("--no-isolate"), "{err}");
         }
     }

@@ -172,7 +172,7 @@ impl RunReport {
         })
     }
 
-    fn degraded_layers(&self) -> impl Iterator<Item = (String, &str)> {
+    pub(crate) fn degraded_layers(&self) -> impl Iterator<Item = (String, &str)> {
         self.entries.iter().filter_map(|entry| match entry {
             Entry::Degraded(layer, reason) => Some((layer.to_string(), reason.as_str())),
             _ => None,

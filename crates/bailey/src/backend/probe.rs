@@ -90,6 +90,13 @@ impl Capabilities {
     }
 }
 
+/// Whether this host can hold an environment, or the step that failed.
+///
+/// Its storage is what the environment variables of this process name.
+pub fn environments() -> Result<(), String> {
+    crate::environment::probe()
+}
+
 /// Probe the running kernel for sandboxing-relevant features.
 ///
 /// `deep` also starts the audit helper to find out whether it can really load

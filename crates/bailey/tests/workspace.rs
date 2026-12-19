@@ -4,18 +4,20 @@
 //! cases that mount an overlay skip where the kernel cannot record what a
 //! target does in one.
 mod common;
+#[path = "common/terminal.rs"]
+mod terminal;
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+
+use terminal::Terminal;
 
 /// Whether this kernel can hold a workspace overlay, recording a skip where
 /// it cannot.
@@ -732,80 +734,6 @@ fn a_json_keep_prints_one_json_line() {
         ]
     );
     assert_eq!(changes[2]["marks"][0], "points outside the project");
-}
-
-/// A run whose standard streams are a terminal of its own.
-struct Terminal {
-    child: Child,
-    controller: fs::File,
-    seen: String,
-}
-
-impl Terminal {
-    fn start(mut command: Command) -> Self {
-        let (mut controller, mut terminal) = (-1, -1);
-        let none = std::ptr::null_mut();
-        let default = std::ptr::null();
-        let opened = unsafe {
-            libc::openpty(
-                &mut controller,
-                &mut terminal,
-                none,
-                default,
-                std::ptr::null(),
-            )
-        };
-        assert_eq!(opened, 0);
-        let (controller, terminal) = unsafe {
-            (
-                fs::File::from_raw_fd(controller),
-                OwnedFd::from_raw_fd(terminal),
-            )
-        };
-        unsafe { libc::fcntl(controller.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
-        let end = || Stdio::from(terminal.try_clone().unwrap());
-        command.stdin(end()).stdout(end()).stderr(end());
-        unsafe {
-            command.pre_exec(|| {
-                libc::setsid();
-                match libc::ioctl(0, libc::TIOCSCTTY, 0) {
-                    0 => Ok(()),
-                    _ => Err(std::io::Error::last_os_error()),
-                }
-            });
-        }
-        let child = command.spawn().unwrap();
-        Self {
-            child,
-            controller,
-            seen: String::new(),
-        }
-    }
-
-    fn expect(&mut self, text: &str) -> &mut Self {
-        let mut buffer = [0; 4096];
-        while !self.seen.contains(text) {
-            let read = self.controller.read(&mut buffer).unwrap_or(0);
-            assert_ne!(read, 0, "no `{text}` in: {}", self.seen);
-            self.seen
-                .push_str(&String::from_utf8_lossy(&buffer[..read]));
-        }
-        self
-    }
-
-    fn send(&mut self, text: &str) -> &mut Self {
-        self.controller.write_all(text.as_bytes()).unwrap();
-        self
-    }
-
-    fn finish(mut self) -> (Option<i32>, String) {
-        let mut buffer = [0; 4096];
-        while let Ok(read @ 1..) = self.controller.read(&mut buffer) {
-            self.seen
-                .push_str(&String::from_utf8_lossy(&buffer[..read]));
-        }
-        (self.child.wait().unwrap().code(), self.seen)
-    }
 }
 
 #[test]

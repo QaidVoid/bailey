@@ -33,6 +33,11 @@ impl PidFd {
         })
     }
 
+    /// Another handle to the same process.
+    pub(crate) fn try_clone(&self) -> io::Result<Self> {
+        self.0.try_clone().map(Self)
+    }
+
     /// The process's id in this process's PID namespace.
     pub(crate) fn pid(&self) -> io::Result<u32> {
         let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", self.0.as_raw_fd()))?;

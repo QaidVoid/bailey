@@ -5,6 +5,7 @@ kernel:
   user namespaces: yes
   workspace overlay: unavailable (tmpfs does not hold user extended attributes here, which needs Linux 6.6 or later: Operation not supported (os error 95))
     runs that name an overlay are refused
+  environments: available, with up to 63 user namespaces inside
   nested namespaces: refused (kernel limit, seccomp)
   private network: available
     runs that allow egress use the private network namespace by default

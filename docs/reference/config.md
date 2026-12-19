@@ -503,7 +503,7 @@ concurrent connections. See [desktop services and mounts](/guide/desktop).
 | `file_max` | string | Largest single file the target may create |
 | `tmp_size` | string | Size of the private `/tmp`. Default 64MiB |
 | `shm_size` | string | Size of the private `/dev/shm`. Default 256MiB |
-| `disk` | string | The most a run may write to its [workspace overlay](#workspace). Default 1GiB |
+| `disk` | string | The most a run may write to its [workspace overlay](#workspace). Default 1GiB. For an [environment](/guide/agent-environments), the most its storage may take before it is stopped, 20GiB by default |
 
 Accepted size suffixes, case-insensitive: `b`, `k`/`kb` (1000), `kib` (1024),
 `m`/`mb`, `mib`, `g`/`gb`, `gib`, `t`/`tb`, `tib`.
@@ -567,8 +567,8 @@ measured with `prlimit`, `java -version` fails at 4 GiB and starts at 16 GiB
 on this host. Set it well above the largest reservation the target's runtime
 makes.
 
-`disk` has an effect only on a run with a [workspace overlay](#workspace). The
-overlay keeps changes in memory, and a `memory` limit counts them, so a large
+`disk` has no effect on a run without a [workspace overlay](#workspace). The
+overlay of a run keeps changes in memory, and a `memory` limit counts them, so a large
 `disk` needs a `memory` to match. Zero is refused.
 
 ## `[workspace]`

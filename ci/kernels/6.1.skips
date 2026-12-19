@@ -17,6 +17,7 @@ cgroup::a_cgroup_root_override_suppresses_the_scope_request # needs a systemd ho
 cgroup::a_session_without_delegation_gets_a_user_scope # the session already has a delegated cgroup
 cgroup::the_scope_is_gone_after_the_run # the session already has a delegated cgroup
 enforce::a_process_limit_holds_without_a_cgroup # a delegated cgroup takes the limit here
+env::only_a_named_port_is_reached # the host has no address of its own
 generate::a_recorded_run_produces_a_policy_that_run_accepts # no audit helper with capabilities on this host
 ? hook::the_snippets_parse_in_the_shells_they_are_for # a shell the snippets target is not installed
 isolation::a_connect_entry_binds_its_socket_and_nothing_else # socket connect control needs Landlock ABI 9

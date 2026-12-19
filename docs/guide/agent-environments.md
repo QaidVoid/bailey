@@ -1,0 +1,110 @@
+# Environments for coding agents
+
+A coding agent works on a project for days, installs tools, keeps a login, and
+often starts a sandbox of its own around the commands it runs. An ordinary run
+forgets everything when it ends and refuses that inner sandbox. An environment
+does neither: it stays between sessions, and the programs in it may build
+sandboxes.
+
+```sh
+cd ~/projects/thing
+bailey env create thing
+bailey env enter thing                  # a shell
+bailey env enter thing -- agent-cli     # or a command
+bailey env diff thing
+bailey env stop thing
+bailey env apply thing
+```
+
+The agent sees the project at its usual path. What it changes goes to a layer on
+your disk, and the real directory stays as it is until you apply the layer.
+
+## What an environment has
+
+- **The project**, copy-on-write. Your own edits show through where the agent did
+  not change the same file, though the kernel does not promise when, so stop the
+  environment before you edit much.
+- **A home of its own**, empty at first. `create` prints where it is. Log in to
+  the agent's service from inside, so that your own credentials stay out of it.
+- **What the policy grants**, read-only without exception. The policy is the one
+  an ordinary run in the project would get, with your global config and a
+  [trusted](/guide/trusting-a-config) project config.
+- **A network of its own**, as the policy says. A denied egress leaves only the
+  loopback device.
+- **A private `/tmp`**, which is dropped when the environment stops.
+
+Several sessions can be open at once. They share processes, files and network, so
+a server started in one is reachable from another. The environment starts with the
+first session and ends when its last process does. A server left in the background
+keeps it running until `bailey env stop`.
+
+The policy is read when the environment starts. After you change it, stop the
+environment and enter it again.
+
+## Sandboxes inside
+
+Up to 63 user namespaces may exist inside at a time. That is enough for tools
+such as bubblewrap, and for agents and browsers that sandbox their own children.
+
+::: warning This opens kernel code that an ordinary run keeps closed
+A program that may create a user namespace reaches parts of the kernel that only
+root could reach otherwise, and flaws are found there regularly. Everything else
+that keeps an environment from the host relies on the kernel being sound. Use an
+ordinary [run with an overlay](/guide/workspace) for a program that needs no
+sandbox of its own, and a virtual machine for one you believe to be hostile.
+:::
+
+Every host path is mounted read-only from outside the namespaces an agent can
+create, so it can neither make one writable nor take away what covers a denied
+path. The agent holds no capability in the environment itself.
+
+## What does not hold
+
+Landlock rules forbid every mount, so an environment has none. Entering one says
+what is missing:
+
+- **Execute rights.** Everything the agent can read, it can run.
+- **Rules on ports to bind.** They concern the environment's own network.
+- **Read against write on a device.** A granted device can be used in full.
+- **Sockets in a granted directory.** The agent can connect to every one. Grant
+  the one it needs with a [`connect`](/reference/config#filesystem) entry.
+
+Where a rule could protect the host only through Landlock, the environment refuses
+to start instead, and names the rule:
+
+- write access outside the project
+- a grant that holds your home, or the directory of your session's sockets
+- `tmp_dir`, `self_fuse` and `[[fuse]]` mounts
+
+## Taking the changes over
+
+`bailey env diff` works at any time. `bailey env apply` needs the environment
+stopped. It checks everything first and writes nothing if you changed a path that
+the agent changed too. Afterwards the layer is empty, and the home is untouched.
+
+Read the diff with the care a patch from a stranger deserves. A script or a file
+in `.git` runs with your authority once it is in the project.
+
+`bailey env reset` drops the project changes and keeps the home. When both sides
+changed a file, enter the environment and copy the agent's version to its home,
+where a reset leaves it alone, then reset. An apply that stopped part way may have
+written some of the changes to the project already, and a reset does not undo
+those.
+
+## Disk use
+
+The layer and the home are on your disk, in `$XDG_STATE_HOME/bailey/envs`, or
+`~/.local/state/bailey/envs`. `[resources] disk` caps them together, at 20 GiB by
+default. The cap is soft: bailey measures at intervals, stops an environment that
+is over it, and refuses to start it again until you make room. `bailey env reset`
+frees the layer. `bailey env list` shows the last measurement.
+
+The private `/tmp` and `/dev/shm` are in memory and count towards neither. Set
+`[resources] memory` beside `disk` to bound them.
+
+## What it needs
+
+An environment needs unprivileged user namespaces, and a filesystem for its
+storage that overlayfs accepts for writing and that holds `user.` extended
+attributes. ext4, XFS and Btrfs do. `bailey doctor` tries it and names what is
+missing. It cannot be entered from inside a sandbox, or as root.
