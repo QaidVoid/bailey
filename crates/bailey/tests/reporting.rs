@@ -457,7 +457,8 @@ fn a_run_under_self_fuse_does_not_claim_landlock() {
     let config = dir.path().join("bailey.toml");
     fs::write(
         &config,
-        "self_fuse = true\n[filesystem]\nread = [\"/usr\", \"/bin\", \"/lib\"]\n",
+        "self_fuse = true\n[filesystem]\nread = [\"/usr\", \"/bin\", \"/lib\"]\n\
+         connect = [\"/run/absent.sock\"]\n",
     )
     .unwrap();
 
@@ -493,7 +494,10 @@ fn a_run_under_self_fuse_does_not_claim_landlock() {
         serde_json::from_str(line.trim()).expect("--json must emit valid JSON");
     let applied = parsed["applied"].as_array().expect("applied is an array");
     assert!(
-        !applied.iter().any(|layer| layer == "landlock"),
+        !applied.iter().any(|layer| layer == "landlock"
+            || layer
+                .as_str()
+                .is_some_and(|name| name.contains("socket connect"))),
         "--json must move the layer out of applied too: {line}"
     );
     let skipped = parsed["skipped"].as_array().expect("skipped is an array");
@@ -1070,4 +1074,155 @@ fn an_unusable_timeout_is_refused_before_anything_runs() {
     let shell = run(&["shell", "--timeout", "5s"]);
     assert!(!shell.status.success());
     assert!(String::from_utf8_lossy(&shell.stderr).contains("unexpected argument '--timeout'"));
+}
+
+#[test]
+fn a_user_profiles_paths_start_at_its_own_directory() {
+    let config = tempfile::tempdir().unwrap();
+    write_profile(
+        config.path(),
+        "assets",
+        "[filesystem]\nread = [\"./assets\"]\n",
+    );
+    let output = with_profiles(config.path(), &["show", "-p", "assets", "/usr/bin/true"]);
+    let shown = String::from_utf8_lossy(&output.stdout);
+    let expected = config.path().join("bailey/profiles/assets");
+    assert!(
+        shown.contains(&format!("r--- {}", expected.display())),
+        "{shown}"
+    );
+}
+
+/// A hook belongs to the host: it runs as the caller and outside the network
+/// the run is given, and the last ones run even where the target cannot start.
+#[test]
+fn hooks_run_outside_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    let note = |when: &str| {
+        format!(
+            "echo {when} $(id -u) $(readlink /proc/self/ns/net) >> '{}'",
+            log.display()
+        )
+    };
+    let config = dir.path().join("hooks.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[hooks]\npre_launch = [{:?}]\npost_exit = [{:?}]\n",
+            note("before"),
+            note("after")
+        ),
+    )
+    .unwrap();
+    let here = std::fs::read_link("/proc/self/ns/net").unwrap();
+    let said = |when: &str| format!("{when} {} {}\n", unsafe { libc::getuid() }, here.display());
+    let both = said("before") + &said("after");
+    let config = config.to_str().unwrap();
+    let broken = dir.path().join("broken");
+    std::fs::write(&broken, "#!/no/such/interpreter\n").unwrap();
+    std::fs::set_permissions(&broken, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let broken = broken.to_str().unwrap();
+
+    for args in [
+        ["run", "-c", config, "--allow-net", "443", "/bin/true"],
+        ["run", "-c", config, "--allow-net", "443", broken],
+    ] {
+        let _ = std::fs::remove_file(&log);
+        let output = run(&args);
+        let written = std::fs::read_to_string(&log).unwrap_or_default();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(written, both, "{args:?}: {stderr}");
+    }
+}
+
+#[test]
+fn a_closed_pipe_ends_a_command_that_only_prints() {
+    use std::os::unix::process::ExitStatusExt;
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let output = std::process::Command::new(bailey())
+        .args(["completions", "bash"])
+        .stdout(writer)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.signal(), Some(libc::SIGPIPE));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn a_signal_is_told_from_the_exit_code_it_is_given() {
+    for isolation in ["--isolate", "--no-isolate"] {
+        for (script, signal) in [("kill -TERM $$", "15"), ("exit 143", "null")] {
+            let output = run(&["run", isolation, "--json", "--", "/bin/sh", "-c", script]);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(output.status.code(), Some(143), "{stdout}");
+            assert!(
+                stdout.contains(&format!("\"signal\":{signal}")),
+                "{isolation} {script}: {stdout}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_stricter_limit_of_the_callers_stands() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("limits.toml");
+    std::fs::write(&config, "[resources]\nfile_max = \"1MiB\"\n").unwrap();
+    let output = std::process::Command::new("/bin/sh")
+        .args(["-c", "ulimit -f 64 && exec \"$@\"", "sh"])
+        .args([bailey(), "run", "--quiet", "-c", config.to_str().unwrap()])
+        .args(["/bin/sh", "-c", "ulimit -H -f"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "64\n", "{stderr}");
+}
+
+/// The descriptors a run is set up with are not the target's to pay for.
+#[test]
+fn the_smallest_documented_descriptor_limit_starts_a_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("limits.toml");
+    std::fs::write(&config, "[resources]\nopen_files = 4\n").unwrap();
+    for isolation in ["--isolate", "--no-isolate"] {
+        let output = run(&[
+            "run",
+            isolation,
+            "-c",
+            config.to_str().unwrap(),
+            "/bin/true",
+        ]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{isolation}: {stderr}");
+    }
+}
+
+#[test]
+fn a_placement_that_needs_isolation_is_reported_without_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("placed.toml");
+    std::fs::write(
+        &config,
+        "[filesystem]\nread = [{ path = \"/usr/share\", at = \"/workspace\" }]\n",
+    )
+    .unwrap();
+    let args = ["run", "--no-isolate", "--json", "-c"];
+    let output = run(&[&args[..], &[config.to_str().unwrap(), "/bin/true"]].concat());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("placing /usr/share at /workspace"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn a_grant_flag_for_a_missing_path_is_reported() {
+    let output = run(&["run", "--allow-write", "/no/such/file", "/bin/true"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("`/no/such/file` does not exist, so --allow-write"),
+        "{stderr}"
+    );
 }

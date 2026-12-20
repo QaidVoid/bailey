@@ -209,3 +209,45 @@ fn a_config_that_could_not_apply_is_not_trusted() {
     let listed = run(store.path(), dir.path(), &["trust", "--list"]);
     assert!(stdout(&listed).contains("no config files have been trusted"));
 }
+
+#[test]
+fn a_store_that_cannot_be_read_is_not_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let (config, _) = project(dir.path());
+    let records = store.path().join("bailey/trusted.toml");
+    fs::create_dir_all(records.parent().unwrap()).unwrap();
+    fs::write(&records, "not a [store").unwrap();
+
+    let output = run(
+        store.path(),
+        dir.path(),
+        &["trust", config.to_str().unwrap()],
+    );
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("could not be read"), "{stderr}");
+    assert_eq!(fs::read_to_string(&records).unwrap(), "not a [store");
+}
+
+#[test]
+fn a_config_found_and_named_applies_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("bailey.toml"),
+        "[hooks]\npre_launch = [\"echo prepared\"]\n\
+         [[fuse]]\nmount = \"mount-it\"\nat = \"/mnt/it\"\n",
+    )
+    .unwrap();
+
+    let trusted = stdout(&run(store.path(), dir.path(), &["trust", "bailey.toml"]));
+    assert!(trusted.contains("fuse: mount-it"), "{trusted}");
+    let shown = stdout(&run(
+        store.path(),
+        dir.path(),
+        &["show", "-c", "./bailey.toml", "/usr/bin/true"],
+    ));
+    assert_eq!(shown.matches("echo prepared").count(), 1, "{shown}");
+    assert!(shown.contains("mount-it at /mnt/it"), "{shown}");
+}

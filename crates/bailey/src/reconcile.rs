@@ -52,6 +52,9 @@ pub struct Finding {
     /// Whether the path could not be resolved to an absolute one, in which case
     /// it cannot be compared against policy paths or granted.
     pub unresolved: bool,
+    /// Whether a denial or a read-only path in the policy refuses it, which no
+    /// further grant changes.
+    pub denied: bool,
 }
 
 /// Diff `trace` against `policy` and return the ungranted accesses, classified
@@ -78,6 +81,7 @@ pub(crate) fn reconcile(
             resource: event.resource.clone(),
             risk: classify(&event.resource, target_dir),
             unresolved: event.resolution == Resolution::Unresolved,
+            denied: fs_denied(event, policy),
         });
     }
 
@@ -111,7 +115,7 @@ fn generate_profile_under_home(findings: &[Finding], home: Option<&Path>) -> (St
     for finding in findings {
         // A relative path that could not be resolved names nothing in
         // particular, so granting it would be guesswork.
-        if finding.unresolved {
+        if finding.unresolved || finding.denied {
             continue;
         }
         // A pseudo-terminal is named per session: `/dev/pts/9` today is a
@@ -214,7 +218,8 @@ fn generate_profile_under_home(findings: &[Finding], home: Option<&Path>) -> (St
         out.push_str("# on PATH inside the sandbox, and a `#!/usr/bin/env` line finds\n");
         out.push_str("# nothing. The rest of the environment is never generated.\n");
         out.push_str("[env]\n");
-        out.push_str(&format!("set = {{ PATH = \"{}\" }}\n", path.join(":")));
+        let path = crate::strings::quoted(&path.join(":"));
+        out.push_str(&format!("set = {{ PATH = {path} }}\n"));
     }
 
     (out, withheld)
@@ -266,19 +271,9 @@ fn coalesce(paths: BTreeSet<String>, home: Option<&Path>) -> (BTreeSet<String>, 
         coalesced |= changed;
         if !changed {
             // A path already covered by a directory in the set adds nothing.
-            let covered: Vec<PathBuf> = next
-                .iter()
-                .filter(|path| {
-                    next.iter()
-                        .any(|other| *other != **path && path.starts_with(other))
-                })
-                .cloned()
-                .collect();
-            for path in covered {
-                next.remove(&path);
-            }
             return (
-                next.into_iter()
+                next.iter()
+                    .filter(|path| !path.ancestors().skip(1).any(|dir| next.contains(dir)))
                     .map(|path| path.display().to_string())
                     .collect(),
                 coalesced,
@@ -399,7 +394,19 @@ fn mib_text(bytes: u64) -> String {
     }
 }
 
+/// Whether the policy refuses a filesystem access whatever it grants.
+fn fs_denied(event: &AccessEvent, policy: &Policy) -> bool {
+    let Resource::Path(path) = &event.resource else {
+        return false;
+    };
+    let within = |roots: &[PathBuf]| roots.iter().any(|root| path.starts_with(root));
+    within(&policy.denied) || (event.kind == AccessKind::Write && within(&policy.read_only))
+}
+
 fn is_granted(event: &AccessEvent, policy: &Policy, pins: &[cli::Pin]) -> bool {
+    if fs_denied(event, policy) {
+        return false;
+    }
     match (&event.kind, &event.resource) {
         (AccessKind::Read, Resource::Path(path)) => fs_granted(policy, path, Access::READ),
         (AccessKind::Write, Resource::Path(path)) => fs_granted(policy, path, Access::WRITE),
@@ -640,6 +647,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_denied_access_is_found_and_not_granted() {
+        let policy = Policy {
+            filesystem: vec![FsRule {
+                path: PathBuf::from("/srv/data"),
+                access: Access::READ | Access::WRITE,
+                at: None,
+            }],
+            denied: vec![PathBuf::from("/srv/data/secret")],
+            read_only: vec![PathBuf::from("/srv/data/keep")],
+            ..Policy::default()
+        };
+        let trace = [
+            event(AccessKind::Read, "/srv/data/secret/key"),
+            event(AccessKind::Read, "/srv/data/keep/file"),
+            event(AccessKind::Write, "/srv/data/keep/file"),
+        ];
+        let findings = reconcile(&trace, &policy, &[], Path::new("/usr/bin"));
+        assert_eq!(findings.len(), 2, "{findings:?}");
+        assert!(findings.iter().all(|finding| finding.denied));
+        let (profile, _) = generate_profile_under_home(&findings, None);
+        assert!(!profile.contains("/srv"), "{profile}");
+    }
+
+    #[test]
+    fn a_generated_path_is_quoted() {
+        let findings = [Finding {
+            kind: AccessKind::Execute,
+            resource: Resource::Path(PathBuf::from("/srv/the \"local\" tools/formatter")),
+            risk: Risk::Low,
+            unresolved: false,
+            denied: false,
+        }];
+        let (profile, _) = generate_profile_under_home(&findings, None);
+        let parsed: toml::Table = profile.parse().expect(&profile);
+        let path = parsed["env"]["set"]["PATH"].as_str().unwrap();
+        assert!(path.contains("/srv/the \"local\" tools"), "{path}");
+    }
+
     /// The tier reads the path the way the kernel resolves it, so a lexical
     /// `..` cannot hide the home behind a longer spelling.
     #[test]
@@ -666,6 +712,7 @@ mod tests {
             resource: Resource::Path(PathBuf::from("/home/user/proj/..")),
             risk: Risk::Low,
             unresolved: false,
+            denied: false,
         }];
         let (profile, withheld) = generate_profile_under_home(&findings, Some(home));
         assert!(
@@ -725,6 +772,7 @@ mod tests {
             resource: Resource::Path(PathBuf::from("/game/data.pak")),
             risk: Risk::Low,
             unresolved: false,
+            denied: false,
         }];
         let (profile, withheld) = generate_profile_under_home(&findings, None);
         assert!(profile.contains("read = [\"/game/data.pak\"]"));
@@ -743,6 +791,7 @@ mod tests {
             resource: Resource::Path(PathBuf::from(hostile)),
             risk: Risk::Low,
             unresolved: false,
+            denied: false,
         }];
         let (profile, _) = generate_profile_under_home(&findings, None);
         let parsed: toml::Table =
@@ -777,6 +826,7 @@ mod tests {
                 resource: Resource::Path(PathBuf::from(path)),
                 risk: Risk::Low,
                 unresolved: false,
+                denied: false,
             })
             .collect();
         let (profile, withheld) = generate_profile_under_home(&findings, Some(home));
@@ -799,6 +849,7 @@ mod tests {
             resource: Resource::Path(PathBuf::from("/game/data.pak")),
             risk: Risk::Low,
             unresolved: false,
+            denied: false,
         }];
         let (profile, withheld) = generate_profile_under_home(&findings, Some(home));
         assert!(profile.contains("/game/data.pak"));
@@ -820,6 +871,7 @@ mod tests {
                 ))),
                 risk: Risk::Low,
                 unresolved: false,
+                denied: false,
             })
             .collect();
         let (profile, _) = generate_profile_under_home(&findings, Some(home));
@@ -1420,6 +1472,7 @@ mod tests {
             },
             risk: Risk::High("egress".to_owned()),
             unresolved: false,
+            denied: false,
         }
     }
 
@@ -1571,6 +1624,7 @@ mod tests {
             },
             risk: Risk::Low,
             unresolved: false,
+            denied: false,
         }];
         let (profile, _) = generate_profile_under_home(&findings, None);
         assert!(profile.contains("bind_ports = [8080]"), "{profile}");

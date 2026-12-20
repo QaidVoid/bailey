@@ -189,7 +189,7 @@ pub fn for_target(target: &Path) -> Result<Option<String>, String> {
         };
         let matches = declared.applies_to.iter().any(|claim| {
             if claim.contains('/') {
-                Path::new(claim) == target
+                std::path::absolute(claim).ok() == std::path::absolute(target).ok()
             } else {
                 Some(claim.as_str()) == name
             }

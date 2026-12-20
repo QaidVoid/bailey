@@ -26,7 +26,7 @@ use crate::config::{self, Resolved};
 use crate::environment;
 use crate::event::{Observer, Trace};
 use crate::hook::{self, Shell};
-use crate::hooks::{self, Hooks};
+use crate::hooks::{self, Hooks, Lifecycle};
 use crate::policy::{Access, Egress, OnExit, Policy, PortForward, Workspace};
 use crate::profiles;
 use crate::reconcile::{self, Finding, Risk};
@@ -126,8 +126,8 @@ pub struct QuickGrants {
     /// dropping the entry, and the session runtime directory is off limits.
     #[arg(long, value_name = "PATH")]
     pub allow_connect: Vec<String>,
-    /// Allow outbound TCP to this port, on any host. Enforcement matches the
-    /// port only; a config layer's egress choice is replaced.
+    /// Allow outbound TCP to this port, on any host, next to what a config or
+    /// profile already allows.
     #[arg(long, value_name = "PORT", value_parser = clap::value_parser!(u16).range(1..))]
     pub allow_net: Vec<u16>,
     /// Allow HTTP requests through the built-in broker, as
@@ -188,6 +188,19 @@ impl QuickGrants {
         let read = resolve_all(&self.allow_read)?;
         let write = resolve_all(&self.allow_write)?;
         let execute = resolve_all(&self.allow_exec)?;
+        for (flag, paths) in [
+            ("--allow-read", &read),
+            ("--allow-write", &write),
+            ("--allow-exec", &execute),
+        ] {
+            for path in paths.iter().filter(|path| path.symlink_metadata().is_err()) {
+                eprintln!(
+                    "bailey: warning: `{}` does not exist, so {flag} grants nothing. Name the \
+                     directory it is to be created in.",
+                    path.display()
+                );
+            }
+        }
         let read_only = resolve_all(&self.read_only)?;
         let deny = resolve_all(&self.deny)?;
         // Socket grants are refused, not dropped: a `--allow-connect` flag
@@ -950,6 +963,17 @@ fn keep_exited_children() {
 }
 
 fn dispatch(command: Command) -> anyhow::Result<i32> {
+    if matches!(
+        command,
+        Command::Ps { .. }
+            | Command::Show(_)
+            | Command::Profile(_)
+            | Command::Doctor
+            | Command::Completions { .. }
+            | Command::Man
+    ) {
+        end_with_the_reader();
+    }
     match command {
         Command::Run(args) => cmd_run(args),
         Command::Shell(args) => cmd_shell(args),
@@ -1307,22 +1331,6 @@ pub(crate) fn parse_egress_proxy(value: &str) -> anyhow::Result<(std::net::Ipv4A
         anyhow::bail!("--egress-proxy port 0 is not a port a broker listens on");
     }
     Ok((addr, port))
-}
-
-/// Permit a local endpoint's TCP port after netfilter bounds its destination.
-fn permit_egress_port(policy: &mut crate::policy::Policy, port: u16) {
-    use crate::policy::{Destination, Egress, EgressRule, Protocol};
-    let rule = EgressRule {
-        host: Destination::Any,
-        protocol: Protocol::Tcp,
-        port: Some(port),
-    };
-    match &mut policy.network.egress {
-        Egress::Allow(rules) => rules.push(rule),
-        // Deny would not have reached a proxied run; all-ports needs nothing.
-        Egress::DenyAll => policy.network.egress = Egress::Allow(vec![rule]),
-        Egress::AllowAll => {}
-    }
 }
 
 /// A hostname an egress rule names, with the addresses it resolved to.
@@ -2162,6 +2170,7 @@ fn wrap_in_private_namespace(
     publishes: &[u16],
     guard_limit: u32,
     dns_forward: bool,
+    hooks: &Lifecycle,
 ) -> anyhow::Result<(Wrapped, Option<u16>)> {
     debug_assert_ne!(broker, Some(crate::policy::Broker::Builtin));
 
@@ -2271,6 +2280,7 @@ fn wrap_in_private_namespace(
                     status.code().unwrap_or(-1)
                 );
             }
+            hooks.begin()?;
             Ok((Wrapped::Parent(creator.release()?), None))
         }
     }
@@ -2301,6 +2311,7 @@ fn wrap_builtin_broker(
     announce: bool,
     guard_limit: u32,
     bundle: Option<&std::path::Path>,
+    hooks: &Lifecycle,
 ) -> anyhow::Result<(Wrapped, Option<u16>)> {
     if announce {
         eprintln!("bailey: egress runs through the built-in egress broker");
@@ -2404,6 +2415,7 @@ fn wrap_builtin_broker(
                     anyhow::anyhow!("the CA bundle could not be written: {error}")
                 })?;
             }
+            hooks.begin()?;
             let code = creator.release()?;
             let ended = broker.stop();
             if let Some(bundle) = bundle
@@ -3081,15 +3093,17 @@ fn root_refusal(map: Option<&str>) -> Option<&'static str> {
 ///
 /// Flags are mapped onto the resolved policy as its highest layer, the
 /// contradictions are refused, and one decision covers the wrap, the lockdown,
-/// and what the backend reports. Returns what the caller should do, whether
-/// the caller now runs beneath the guard user namespace of a private namespace
-/// this process created, and the decision for the backend to report.
+/// and what the backend reports. The hooks begin once the network is ready, in
+/// the process that stays outside it. Returns what the caller should do,
+/// whether the caller now runs beneath the guard user namespace of a private
+/// namespace this process created, and the decision for the backend to report.
 pub(crate) fn prepare_network(
     policy: &mut Policy,
     args: &NetworkArgs,
     guard_limit: u32,
     announce: bool,
     bundle: Option<&std::path::Path>,
+    hooks: &Lifecycle,
 ) -> anyhow::Result<(Wrapped, bool, Option<network::NetworkDecision>, Vec<Pin>)> {
     let no_isolate = guard_limit == 0;
     apply_network_flags(policy, args)?;
@@ -3182,7 +3196,7 @@ pub(crate) fn prepare_network(
             // pasta, no nft, so it works where neither exists. Its path
             // replaces both.
             let wrapped = if let Some(spawn) = builtin_spawn {
-                wrap_builtin_broker(spawn, announce, guard_limit, bundle)?
+                wrap_builtin_broker(spawn, announce, guard_limit, bundle, hooks)?
             } else {
                 wrap_in_private_namespace(
                     policy.network.broker,
@@ -3190,6 +3204,7 @@ pub(crate) fn prepare_network(
                     &publishes,
                     guard_limit,
                     dns_forward,
+                    hooks,
                 )?
             };
             match wrapped {
@@ -3200,11 +3215,6 @@ pub(crate) fn prepare_network(
                     // The broker was released only after it answered ready,
                     // so its listener is live before the target exists.
                     if let Some(port) = builtin_port {
-                        // Landlock gates egress by port, and the broker does
-                        // not listen on the policy's ports: permitting its
-                        // port widens nothing, it only lets the one allowed
-                        // hop connect.
-                        permit_egress_port(policy, port);
                         set_proxy_variables(policy, port);
                     }
                     true
@@ -3212,7 +3222,10 @@ pub(crate) fn prepare_network(
                 (Wrapped::Unwrapped, _) => false,
             }
         }
-        network::NetworkMode::Isolated | network::NetworkMode::LandlockOnly => false,
+        network::NetworkMode::Isolated | network::NetworkMode::LandlockOnly => {
+            hooks.begin()?;
+            false
+        }
     };
 
     // Inside the namespace now, whether by the wrap above or a re-exec into it.
@@ -3236,11 +3249,6 @@ pub(crate) fn prepare_network(
                 );
             }
             lock_egress_to_broker(addr, port)?;
-            // Landlock gates egress by port, and the broker does not listen on the
-            // policy's ports. The netfilter rule already holds egress to the broker
-            // address, so permitting its port here widens nothing a session can
-            // reach; it only stops Landlock from refusing the one allowed hop.
-            permit_egress_port(policy, port);
         }
         None if made_the_namespace => {
             // The rules are the boundary in this mode, so a table that cannot be
@@ -3253,7 +3261,6 @@ pub(crate) fn prepare_network(
                 );
             }
             for forward in &forwards {
-                permit_egress_port(policy, forward.port);
                 if announce {
                     eprintln!(
                         "bailey: forward 127.0.0.1:{} to host port {} through pasta",
@@ -3272,15 +3279,11 @@ pub(crate) fn prepare_network(
                 policy.forwards.clear();
             }
             if !publishes.is_empty() {
-                // Publishing implies the sandbox may bind the port. An empty bind
-                // list means binds are unrestricted already, so only a list that
-                // already restricts them needs the published port added.
-                if !policy.network.bind_ports.is_empty() {
-                    for port in &publishes {
-                        if !policy.network.bind_ports.contains(port) {
-                            policy.network.bind_ports.push(*port);
-                        }
-                    }
+                // A policy that lists ports holds the target to them, and one it
+                // publishes is one it means to bind.
+                let listed = &mut policy.network.bind_ports;
+                if !listed.is_empty() {
+                    listed.extend_from_slice(&publishes);
                 }
                 policy.network.publish_ports.clear();
             }
@@ -3317,17 +3320,21 @@ fn cmd_run(args: RunArgs) -> anyhow::Result<i32> {
 
     // The bundle directory is made before the fork, so the creator inherits
     // its path; the broker's CA is written into it after the broker answers.
-    let ca_bundle = ca_bundle_for(&resolved.policy);
+    apply_network_flags(&mut resolved.policy, &args.network)?;
+    let ca_bundle = ca_bundle_for(&resolved.policy)?;
     let ca_bundle_file = ca_bundle.as_ref().map(|dir| dir.0.join("ca-bundle.pem"));
 
+    let hooks = Lifecycle::of(&resolved.hooks);
     let (wrapped, guard_in_place, decision, pins) = prepare_network(
         &mut resolved.policy,
         &args.network,
         proxy_guard_limit(args.no_isolate),
         !args.quiet && !args.json,
         ca_bundle_file.as_deref(),
+        &hooks,
     )?;
     if let Wrapped::Parent(code) = wrapped {
+        hooks.exited(code);
         return Ok(code);
     }
 
@@ -3337,7 +3344,6 @@ fn cmd_run(args: RunArgs) -> anyhow::Result<i32> {
         cwd: None,
     };
 
-    resolved.hooks.run_pre_launch()?;
     let backend = EnforceBackend {
         // Isolation is the default: without it a nested `deny`, a `read_only`
         // island and the private `/tmp` all silently stop being enforceable.
@@ -3363,9 +3369,7 @@ fn cmd_run(args: RunArgs) -> anyhow::Result<i32> {
         claim,
     };
     let outcome = backend.spawn(&resolved.policy, &target)?.wait()?;
-    if let Err(err) = resolved.hooks.run_post_exit(outcome.exit.code) {
-        eprintln!("bailey: post-exit hook failed: {err}");
-    }
+    hooks.exited(outcome.exit.code);
     Ok(outcome.code())
 }
 
@@ -3411,16 +3415,20 @@ fn cmd_shell(args: ShellArgs) -> anyhow::Result<i32> {
 
     let command = [shell.display().to_string()];
     let claim = register(args.name.as_deref(), &shell, &command)?;
-    let ca_bundle = ca_bundle_for(&resolved.policy);
+    apply_network_flags(&mut resolved.policy, &args.network)?;
+    let ca_bundle = ca_bundle_for(&resolved.policy)?;
     let ca_bundle_file = ca_bundle.as_ref().map(|dir| dir.0.join("ca-bundle.pem"));
+    let hooks = Lifecycle::of(&resolved.hooks);
     let (wrapped, guard_in_place, decision, pins) = prepare_network(
         &mut resolved.policy,
         &args.network,
         proxy_guard_limit(args.no_isolate),
         true,
         ca_bundle_file.as_deref(),
+        &hooks,
     )?;
     if let Wrapped::Parent(code) = wrapped {
+        hooks.exited(code);
         return Ok(code);
     }
 
@@ -3430,7 +3438,6 @@ fn cmd_shell(args: ShellArgs) -> anyhow::Result<i32> {
         cwd: None,
     };
 
-    resolved.hooks.run_pre_launch()?;
     let backend = EnforceBackend {
         isolate: !args.no_isolate,
         stop_before_exec: false,
@@ -3451,9 +3458,7 @@ fn cmd_shell(args: ShellArgs) -> anyhow::Result<i32> {
         claim,
     };
     let outcome = backend.spawn(&resolved.policy, &target)?.wait()?;
-    if let Err(err) = resolved.hooks.run_post_exit(outcome.exit.code) {
-        eprintln!("bailey: post-exit hook failed: {err}");
-    }
+    hooks.exited(outcome.exit.code);
     Ok(outcome.code())
 }
 
@@ -3462,14 +3467,13 @@ fn cmd_shell(args: ShellArgs) -> anyhow::Result<i32> {
 /// `None` when no host is intercepted: no CA is generated, and nothing is
 /// mounted. Made here, before any fork, so both the parent that writes the
 /// bundle and the creator that mounts it can name the path.
-pub(crate) fn ca_bundle_for(policy: &crate::policy::Policy) -> Option<CaBundleDir> {
+pub(crate) fn ca_bundle_for(policy: &Policy) -> anyhow::Result<Option<CaBundleDir>> {
     if policy.network.broker == Some(crate::policy::Broker::Builtin)
         && !policy.http.intercept.is_empty()
     {
-        let dir = create_ca_bundle_dir().expect("the CA bundle directory is created");
-        Some(CaBundleDir(dir))
+        Ok(Some(CaBundleDir(create_ca_bundle_dir()?)))
     } else {
-        None
+        Ok(None)
     }
 }
 
@@ -3588,6 +3592,14 @@ fn report_nesting() {
 
 fn cmd_audit(args: AuditArgs) -> anyhow::Result<i32> {
     refuse_root()?;
+    if args.isolate {
+        anyhow::bail!(
+            "`audit` cannot use namespace isolation yet: the recorder needs the \
+             target stopped at exec, and that stop is not inherited across the \
+             fork that puts it in a PID namespace. Audit without `--isolate`, or \
+             enforce with `bailey run`."
+        );
+    }
     let (program, program_args) = split_command(args.command.clone())?;
     let profile = select_profile(args.profile.as_deref(), &program)?;
     let resolved = resolve(
@@ -3622,15 +3634,6 @@ fn cmd_audit(args: AuditArgs) -> anyhow::Result<i32> {
     } else {
         register(args.name.as_deref(), &target.program, &args.command)?
     };
-    resolved.hooks.run_pre_launch()?;
-    if args.isolate {
-        anyhow::bail!(
-            "`audit` cannot use namespace isolation yet: the recorder needs the \
-             target stopped at exec, and that stop is not inherited across the \
-             fork that puts it in a PID namespace. Audit without `--isolate`, or \
-             enforce with `bailey run`."
-        );
-    }
     // Audit runs in the host namespace by design, so a policy whose mode asks
     // for more than Landlock's TCP rules reports the gap rather than quietly
     // skipping it. The findings stay about what was recorded.
@@ -3679,10 +3682,32 @@ fn cmd_audit(args: AuditArgs) -> anyhow::Result<i32> {
         timeout: args.timeout,
         claim,
     };
-    let (exit, trace) = backend.run_and_record(&resolved.policy, &target)?;
-    if let Err(err) = resolved.hooks.run_post_exit(exit.code) {
-        eprintln!("bailey: post-exit hook failed: {err}");
+    let unwritable = |path: &Path, error: &dyn std::fmt::Display| {
+        anyhow::anyhow!("the trace `{}` cannot be written: {error}", path.display())
+    };
+    if let Some(path) = &args.save_trace {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty());
+        let writable = if path.exists() {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(path)
+                .map(drop)
+        } else {
+            nix::unistd::access(
+                parent.unwrap_or(Path::new(".")),
+                nix::unistd::AccessFlags::W_OK,
+            )
+            .map_err(Into::into)
+        };
+        writable.map_err(|error: io::Error| unwritable(path, &error))?;
     }
+    let hooks = Lifecycle::of(&resolved.hooks);
+    hooks.begin()?;
+    let (exit, trace) = backend.run_and_record(&resolved.policy, &target)?;
+    hooks.exited(exit.code);
+    drop(hooks);
 
     if trace.is_truncated() {
         eprintln!(
@@ -3694,9 +3719,15 @@ fn cmd_audit(args: AuditArgs) -> anyhow::Result<i32> {
         eprintln!("bailey: note: {reason}");
     }
 
+    let mut unsaved = None;
     if let Some(path) = &args.save_trace {
-        std::fs::write(path, serde_json::to_string_pretty(&trace)?)?;
-        eprintln!("bailey: wrote trace to {}", path.display());
+        let text = serde_json::to_string_pretty(&trace)?;
+        match std::fs::write(path, text) {
+            Ok(()) => eprintln!("bailey: wrote trace to {}", path.display()),
+            Err(error) => unsaved = Some(unwritable(path, &error)),
+        }
+    }
+    if let Some(path) = args.save_trace.as_ref().filter(|_| unsaved.is_none()) {
         // Carrying this run's flags across matters more than it looks: generating
         // against a different policy reconciles the same trace against different
         // grants, and reports a wildly different set of findings without saying
@@ -3728,7 +3759,7 @@ fn cmd_audit(args: AuditArgs) -> anyhow::Result<i32> {
              for bailey"
         );
     }
-    Ok(exit.code)
+    unsaved.map_or(Ok(exit.code), Err)
 }
 
 /// Register a run of `program` under `name`, or under a name derived from the
@@ -3960,49 +3991,30 @@ fn cmd_profile(args: ProfileArgs) -> anyhow::Result<i32> {
     }
 }
 
+/// Print the commands a config would run outside the sandbox, if it has any.
+fn report_commands(out: &mut impl io::Write, config: &Resolved) -> io::Result<()> {
+    let [pre_launch, post_exit] = hooks::HOOK_KEYS;
+    let before = config.hooks.pre_launch.iter().map(|run| (pre_launch, run));
+    let mounts = config.policy.fuse.iter().map(|run| ("fuse", &run.command));
+    let after = config.hooks.post_exit.iter().map(|run| (post_exit, run));
+    let mut commands = before.chain(mounts).chain(after).peekable();
+    if commands.peek().is_some() {
+        writeln!(
+            out,
+            "this config runs commands outside the sandbox, as you:"
+        )?;
+    }
+    for (when, command) in commands {
+        writeln!(out, "  {when}: {command}")?;
+    }
+    Ok(())
+}
+
 /// Accept a config file, so that discovery may apply it.
 ///
 /// Acceptance is a command rather than a prompt during a run. A question asked
 /// while someone is trying to get on with something else is answered
 /// reflexively, and a run has to work where nobody is present to answer at all.
-/// Print the commands a config would run outside the sandbox, if it has any.
-fn report_hooks(out: &mut impl io::Write, path: &Path) {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return;
-    };
-    let Ok(raw) = toml::from_str::<toml::Value>(&text) else {
-        return;
-    };
-    let Some(hooks) = raw.get("hooks").and_then(|hooks| hooks.as_table()) else {
-        return;
-    };
-    let mut named = Vec::new();
-    for when in hooks::HOOK_KEYS {
-        match hooks.get(when) {
-            Some(toml::Value::String(one)) => named.push((when, one.clone())),
-            Some(toml::Value::Array(many)) => {
-                for entry in many {
-                    if let Some(one) = entry.as_str() {
-                        named.push((when, one.to_string()));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    if named.is_empty() {
-        return;
-    }
-    writeln!(
-        out,
-        "this config runs commands outside the sandbox, as you:"
-    )
-    .expect("writing the hook report");
-    for (when, command) in named {
-        writeln!(out, "  {when}: {command}").expect("writing the hook report");
-    }
-}
-
 fn cmd_trust(args: TrustArgs) -> anyhow::Result<i32> {
     let mut store = trust::Store::load();
 
@@ -4029,8 +4041,7 @@ fn cmd_trust(args: TrustArgs) -> anyhow::Result<i32> {
     // A config is not only a policy: its hooks are commands that run as the
     // caller, unconfined, before the sandbox exists. Trusting the file is
     // trusting those too, so they are named rather than left to be discovered.
-    config::check(&path)?;
-    report_hooks(&mut io::stdout(), &path);
+    report_commands(&mut io::stdout(), &config::check(&path)?)?;
     let recorded = store.record(&path).map_err(|err| anyhow::anyhow!(err))?;
     store.save().map_err(|err| anyhow::anyhow!(err))?;
     println!("trusted {}", recorded.display());
@@ -4097,7 +4108,7 @@ fn cmd_profile_generate(args: GenerateArgs) -> anyhow::Result<i32> {
     let text = std::fs::read_to_string(&args.trace)?;
     let trace: Trace = serde_json::from_str(&text).map_err(|err| {
         anyhow::anyhow!(
-            "`{}` is not a trace this build understands ({err});              record a new one with `bailey audit --save-trace`",
+            "`{}` is not a trace this build understands ({err}). Record a new one with `bailey audit --save-trace`",
             args.trace.display()
         )
     })?;
@@ -4112,16 +4123,18 @@ fn cmd_profile_generate(args: GenerateArgs) -> anyhow::Result<i32> {
         );
     }
 
-    let profile = select_profile(args.profile.as_deref(), &args.target)?;
+    let named = args.target.to_string_lossy();
+    let target = resolve_target(&named).unwrap_or_else(|_| absolute(&args.target));
+    let profile = select_profile(args.profile.as_deref(), &target)?;
     let resolved = resolve(
         &profile,
-        &args.target,
+        &target,
         args.config.as_deref(),
         &QuickGrants::default(),
     )?;
-    let target_dir = target_dir(&args.target);
+    let target_dir = target_dir(&target);
 
-    let effective = policy_with_own_storage(&resolved.policy, &args.target);
+    let effective = policy_with_own_storage(&resolved.policy, &target);
     let pins = pin_destinations(&effective)?;
     let findings = reconcile::reconcile(&trace.events, &effective, &pins, &target_dir);
 
@@ -4133,8 +4146,9 @@ fn cmd_profile_generate(args: GenerateArgs) -> anyhow::Result<i32> {
     let unresolved = findings.iter().filter(|finding| finding.unresolved).count();
     let excluded = findings
         .iter()
-        .filter(|finding| !finding.unresolved && finding.risk.is_high())
+        .filter(|finding| !finding.unresolved && !finding.denied && finding.risk.is_high())
         .count();
+    let denied = findings.iter().filter(|finding| finding.denied).count();
     let selected: Vec<Finding> = findings
         .into_iter()
         .filter(|finding| args.include_high_risk || !finding.risk.is_high())
@@ -4143,6 +4157,12 @@ fn cmd_profile_generate(args: GenerateArgs) -> anyhow::Result<i32> {
     if excluded > 0 && !args.include_high_risk {
         eprintln!(
             "bailey: excluded {excluded} high-risk access(es); pass --include-high-risk to add them"
+        );
+    }
+    if denied > 0 {
+        eprintln!(
+            "bailey: skipped {denied} access(es) that a denial or a read-only path in the \
+             policy refuses, which no grant changes"
         );
     }
     if unresolved > 0 {
@@ -4752,18 +4772,26 @@ fn print_policy_to(
     print_workspace(out, policy);
 
     print_hooks(out, &resolved.hooks);
+    if !policy.fuse.is_empty() {
+        writeln!(out, "mounts:").expect("writing the policy report");
+    }
+    for mount in &policy.fuse {
+        writeln!(out, "  {} at {}", mount.command, mount.at.display())
+            .expect("writing the policy report");
+    }
 
-    let world = World::derive(target, policy, false);
+    let world = World::derive(target, policy, crate::backend::isolation::available());
     writeln!(out, "home: {}", world.home_inside.display()).expect("writing the policy report");
-    if world.home_host.is_some() {
-        writeln!(out, "  (private; the real home is not granted)")
+    if let Some(kept) = &world.home_host {
+        writeln!(out, "  (private; kept in {})", kept.display())
             .expect("writing the policy report");
     }
 
     writeln!(out, "environment:").expect("writing the policy report");
     for (name, value) in world::environment(policy, &world, Some(network::Inherited::publish(mode)))
     {
-        let origin = if policy.env.set.contains_key(&name) {
+        let (name, value) = (name.to_string_lossy(), value.to_string_lossy());
+        let origin = if policy.env.set.contains_key(name.as_ref()) {
             "set"
         } else if policy.env.passes(&name) {
             "passed"
@@ -4846,15 +4874,9 @@ fn print_findings(findings: &[Finding], exit: Exit) {
         }
     }
 
-    let unresolved: Vec<_> = findings.iter().filter(|f| f.unresolved).collect();
-    let high: Vec<_> = findings
-        .iter()
-        .filter(|f| !f.unresolved && f.risk.is_high())
-        .collect();
-    let low: Vec<_> = findings
-        .iter()
-        .filter(|f| !f.unresolved && !f.risk.is_high())
-        .collect();
+    let (denied, open): (Vec<_>, Vec<_>) = findings.iter().partition(|f| f.denied);
+    let (unresolved, known): (Vec<_>, Vec<_>) = open.into_iter().partition(|f| f.unresolved);
+    let (high, low): (Vec<_>, Vec<_>) = known.into_iter().partition(|f| f.risk.is_high());
 
     println!("audit: {} ungranted access(es) observed", findings.len());
     if !high.is_empty() {
@@ -4870,6 +4892,12 @@ fn print_findings(findings: &[Finding], exit: Exit) {
     if !low.is_empty() {
         println!("\nroutine (safe to grant):");
         for finding in low {
+            println!("  [{:?}] {}", finding.kind, describe(finding));
+        }
+    }
+    if !denied.is_empty() {
+        println!("\nrefused by a denial or a read-only path in the policy, whatever it grants:");
+        for finding in denied {
             println!("  [{:?}] {}", finding.kind, describe(finding));
         }
     }
@@ -5267,14 +5295,6 @@ mod tests {
         // The forward port is not in the egress rules, so nothing protects
         // against it widening: the policy drop already denies it remotely.
         assert!(!rules.contains("ip daddr 10.0.2.15 tcp dport 8081 drop"));
-        let mut policy = Policy {
-            network,
-            ..Policy::default()
-        };
-        permit_egress_port(&mut policy, 8081);
-        assert!(
-            matches!(policy.network.egress, Egress::Allow(ref ports) if ports.iter().any(|rule| rule.port == Some(8081)))
-        );
     }
 
     #[test]
@@ -5848,6 +5868,7 @@ mod tests {
             proxy_guard_limit(true),
             false,
             None,
+            &Lifecycle::of(&Hooks::default()),
         )
         .unwrap_err()
         .to_string();
@@ -5871,6 +5892,7 @@ mod tests {
             proxy_guard_limit(true),
             false,
             None,
+            &Lifecycle::of(&Hooks::default()),
         )
         .unwrap_err()
         .to_string();
@@ -5889,6 +5911,7 @@ mod tests {
             proxy_guard_limit(true),
             false,
             None,
+            &Lifecycle::of(&Hooks::default()),
         ) {
             assert!(!err.to_string().contains("--no-isolate"), "{err}");
         }
@@ -6044,32 +6067,6 @@ mod tests {
         assert!(parse_egress_proxy("169.254.169.1:70000").is_err()); // out of range
     }
 
-    #[test]
-    fn permitting_the_broker_port_widens_only_that_port() {
-        use crate::policy::{Destination, Egress, EgressRule, Policy, Protocol};
-
-        // An Allow policy gains the broker port alongside what it had.
-        let mut policy = Policy::default();
-        policy.network.egress = Egress::Allow(vec![EgressRule {
-            host: Destination::Any,
-            protocol: Protocol::Tcp,
-            port: Some(443),
-        }]);
-        permit_egress_port(&mut policy, 8443);
-        match &policy.network.egress {
-            Egress::Allow(rules) => {
-                assert!(rules.iter().any(|r| r.port == Some(443)));
-                assert!(rules.iter().any(|r| r.port == Some(8443)));
-            }
-            _ => panic!("expected Allow"),
-        }
-
-        // AllowAll already permits every port, so it is left alone.
-        let mut open = Policy::default();
-        open.network.egress = Egress::AllowAll;
-        permit_egress_port(&mut open, 8443);
-        assert_eq!(open.network.egress, Egress::AllowAll);
-    }
     /// A hook runs as the caller, unconfined, before the sandbox exists, so
     /// trusting a config is trusting whoever can write it to run programs as
     /// you. The warning is the whole value of the trust command, and it looked
@@ -6085,7 +6082,7 @@ mod tests {
         .unwrap();
 
         let mut out = Vec::new();
-        report_hooks(&mut out, &config);
+        report_commands(&mut out, &config::check(&config).unwrap()).unwrap();
         let report = String::from_utf8(out).unwrap();
 
         assert!(
@@ -6104,7 +6101,7 @@ mod tests {
         std::fs::write(&config, "[hooks]\non_violation = [\"echo TOO LATE\"]").unwrap();
 
         let mut out = Vec::new();
-        report_hooks(&mut out, &config);
+        report_commands(&mut out, &config::check(&config).unwrap()).unwrap();
 
         assert!(
             out.is_empty(),
@@ -6304,7 +6301,7 @@ mod tests {
         std::fs::write(&config, "[filesystem]\nread = [\"/granted\"]").unwrap();
 
         let mut trusted = Vec::new();
-        report_hooks(&mut trusted, &config);
+        report_commands(&mut trusted, &config::check(&config).unwrap()).unwrap();
 
         let mut shown = Vec::new();
         print_policy_to(

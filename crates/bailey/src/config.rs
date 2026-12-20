@@ -98,8 +98,9 @@ pub fn resolve(target: &Path, explicit: Option<&Path>) -> Result<Resolved, Confi
 ///
 /// Each base is a `(label, toml, origin)` triple, typically the implicit
 /// layers and a bundled or user profile. Bases are applied in order beneath
-/// all discovered config, so user config always overrides them. The label is
-/// used only in error messages; the origin decides which keys the layer may
+/// all discovered config, so user config always overrides them. The label names
+/// the layer in error messages, and one that is an absolute path is the file it
+/// came from, whose directory its relative paths start at. The origin decides which keys the layer may
 /// carry, the same decision a discovered file's [`Origin`] makes.
 ///
 /// `overrides` are `(label, toml)` pairs applied above everything, discovered
@@ -115,7 +116,14 @@ pub fn resolve_with_bases(
     let base_dir = target_dir(target);
     let mut layers = Vec::new();
     for (label, text, origin) in bases {
-        layers.push(parse_layer(label, text, &base_dir, *origin)?);
+        let file = Path::new(label);
+        let base = file.parent().filter(|_| file.is_absolute());
+        layers.push(parse_layer(
+            label,
+            text,
+            base.unwrap_or(&base_dir),
+            *origin,
+        )?);
     }
     for source in discover(target, explicit) {
         if !source.applies() {
@@ -129,14 +137,14 @@ pub fn resolve_with_bases(
     merge(&layers)
 }
 
-/// Check that the file at `path` can apply where discovery finds it.
-pub(crate) fn check(path: &Path) -> Result<(), ConfigError> {
+/// Resolve the file at `path` alone, as it applies where discovery finds it.
+pub(crate) fn check(path: &Path) -> Result<Resolved, ConfigError> {
     let origin = if global_config_path().as_deref() == Some(&absolute(path)) {
         Origin::Global
     } else {
         Origin::WorkingDir
     };
-    merge(&[load_layer(path, origin)?]).map(drop)
+    merge(&[load_layer(path, origin)?])
 }
 
 /// List the config layers that contribute to `target`, lowest precedence first.
@@ -600,8 +608,10 @@ fn discover(target: &Path, explicit: Option<&Path>) -> Vec<Source> {
     }
 
     if let Some(explicit) = explicit {
+        let explicit = absolute(explicit);
+        sources.retain(|source| source.path != explicit);
         sources.push(Source {
-            path: absolute(explicit),
+            path: explicit,
             origin: Origin::Explicit,
             rejected: None,
             verified: None,
@@ -733,16 +743,27 @@ fn apply_layer(acc: &mut Accumulator, layer: &Layer) -> Result<(), ConfigError> 
         acc.denied.remove(&path);
         *acc.filesystem.entry(path).or_insert(Access::empty()) |= access;
     }
+    let dropped = |key: &str, raw: &str| {
+        eprintln!(
+            "bailey: warning: {}: dropping `{key}` entry `{raw}`, which names a variable \
+             that is not set",
+            layer.path.display()
+        );
+    };
     for raw in &fs.deny {
         let Some(path) = resolve_path(raw, &layer.base) else {
+            dropped("deny", raw);
             continue;
         };
         acc.filesystem.remove(&path);
         acc.denied.insert(path);
     }
     for raw in &fs.read_only {
-        if let Some(path) = resolve_path(raw, &layer.base) {
-            acc.read_only.insert(path);
+        match resolve_path(raw, &layer.base) {
+            Some(path) => {
+                acc.read_only.insert(path);
+            }
+            None => dropped("read_only", raw),
         }
     }
 
@@ -1717,7 +1738,8 @@ pub(crate) fn check_http_broker(policy: &Policy) -> anyhow::Result<()> {
         None if denied => {
             eprintln!(
                 "bailey: warning: the HTTP rules from {source} are not in \
-                 force: egress is denied, so no broker runs"
+                 force: egress is denied, so no broker runs. Pass \
+                 --egress-proxy builtin, or set [network] broker = \"builtin\""
             );
             Ok(())
         }
@@ -2103,8 +2125,8 @@ fn parse_size(spec: &str) -> Result<u64, String> {
 }
 
 fn resolve_path(raw: &str, base: &Path) -> Option<PathBuf> {
-    let raw = expand_variables(raw);
-    if raw.trim().is_empty() {
+    let (raw, had_unset) = expand_variables_tracked(raw);
+    if had_unset || raw.trim().is_empty() {
         return None;
     }
     let expanded = expand_tilde(&raw);
@@ -2181,8 +2203,8 @@ fn beneath(parent: &Path, child: &Path) -> bool {
 ///
 /// Paths such as the session runtime directory cannot be written literally in a
 /// shared profile, because they contain the user's own id. An unset variable
-/// expands to nothing, which leaves a path that matches nothing rather than one
-/// that matches something unintended.
+/// expands to nothing, and [`resolve_path`] drops a path that names one, since
+/// what is left of it could match something unintended.
 fn expand_variables(raw: &str) -> String {
     expand_variables_tracked(raw).0
 }
@@ -3816,13 +3838,18 @@ mod tests {
     }
 
     #[test]
-    fn an_unset_variable_expands_to_nothing() {
+    fn a_path_naming_an_unset_variable_is_dropped() {
         let layers = [layer(
             "/base",
-            "[filesystem]\nread = [\"${BAILEY_TEST_UNSET}/thing\"]",
+            "[filesystem]\n\
+             read = [\"${BAILEY_TEST_UNSET}/thing\"]\n\
+             write = [\"./work/${BAILEY_TEST_UNSET}/out\"]\n\
+             deny = [\"/work/${BAILEY_TEST_UNSET}\"]\n\
+             read_only = [\"/work/${BAILEY_TEST_UNSET}/keep\"]",
         )];
-        let resolved = merge(&layers).unwrap();
-        assert_eq!(resolved.policy.filesystem[0].path, PathBuf::from("/thing"));
+        let policy = merge(&layers).unwrap().policy;
+        assert!(policy.filesystem.is_empty(), "{:?}", policy.filesystem);
+        assert!(policy.denied.is_empty() && policy.read_only.is_empty());
     }
 
     #[test]

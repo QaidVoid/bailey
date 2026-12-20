@@ -626,3 +626,30 @@ fn an_unrelated_connect_entry_passes_no_session_variables() {
         "an unrelated connect entry must not pass the runtime directory:\n{env}"
     );
 }
+
+#[test]
+fn a_real_home_shown_elsewhere_is_the_home_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("me");
+    fs::create_dir(&home).unwrap();
+    let config = dir.path().join("placed.toml");
+    fs::write(
+        &config,
+        format!(
+            "[filesystem]\nread = [{{ path = {:?}, at = \"/workspace\" }}]\n",
+            home.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_bailey"))
+        .args(["run", "-c", config.to_str().unwrap()])
+        .args(["/bin/sh", "-c", "cd \"$HOME\" && echo \"$HOME\""])
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    if !String::from_utf8_lossy(&output.stderr).contains("namespace isolation") {
+        common::skip("needs namespace isolation");
+        return;
+    }
+    assert_eq!(stdout_of(&output).trim(), "/workspace");
+}

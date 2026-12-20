@@ -4,6 +4,7 @@
 //! run. A failing `pre-launch` hook aborts the run; a `post-exit` hook is
 //! best-effort and does not.
 
+use std::cell::Cell;
 use std::process::Command;
 
 /// Commands run at defined points in a sandbox run.
@@ -61,6 +62,48 @@ impl Hooks {
             &self.post_exit,
             &[("BAILEY_EXIT_CODE", exit_code.to_string())],
         )
+    }
+}
+
+/// The hooks of one run, which belong to the process that begins them.
+///
+/// Once the `pre_launch` commands succeeded, the `post_exit` ones run when this
+/// is dropped, however the run went. A process forked meanwhile runs neither.
+pub(crate) struct Lifecycle<'a> {
+    hooks: &'a Hooks,
+    owner: Cell<Option<u32>>,
+    code: Cell<i32>,
+}
+
+impl<'a> Lifecycle<'a> {
+    pub(crate) fn of(hooks: &'a Hooks) -> Self {
+        Self {
+            hooks,
+            owner: Cell::new(None),
+            code: Cell::new(1),
+        }
+    }
+
+    pub(crate) fn begin(&self) -> Result<(), HookError> {
+        self.hooks.run_pre_launch()?;
+        self.owner.set(Some(std::process::id()));
+        Ok(())
+    }
+
+    /// Note the exit code the `post_exit` commands are to be told. It is 1 for
+    /// a run that never got that far.
+    pub(crate) fn exited(&self, code: i32) {
+        self.code.set(code);
+    }
+}
+
+impl Drop for Lifecycle<'_> {
+    fn drop(&mut self) {
+        if self.owner.get() == Some(std::process::id())
+            && let Err(error) = self.hooks.run_post_exit(self.code.get())
+        {
+            tell!("bailey: post-exit hook failed: {error}");
+        }
     }
 }
 

@@ -955,7 +955,7 @@ fn needs_isolation(policy: &Policy) -> Option<&'static str> {
         ),
         (policy.http != Default::default(), "rules on HTTP requests"),
         (
-            policy.workspace.overlay.is_some(),
+            policy.workspace.overlay.is_some() || resources.disk_bytes.is_some(),
             "a copy-on-write workspace",
         ),
     ]

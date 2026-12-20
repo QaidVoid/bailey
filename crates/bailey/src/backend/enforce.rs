@@ -139,11 +139,9 @@ impl Exit {
     /// The line the run reports, or none when the target ended cleanly.
     ///
     /// A signal the wait saw is a fact, and is reported as one. A code above
-    /// 128 is not: the isolated path reaps the target inside its own PID
-    /// namespace and exits with `128 + signal` itself, so the parent sees an
-    /// ordinary exit and cannot tell that from a target that chose the same
-    /// code. Saying which of the two it has keeps the summary from claiming
-    /// more than it knows.
+    /// 128 is not: a shell exits with `128 + signal` for a program of its own
+    /// that was killed, and any target may choose the same code. Saying which
+    /// of the two it has keeps the summary from claiming more than it knows.
     pub(super) fn said(&self) -> Option<String> {
         if let Some(timeout) = self.timed_out {
             return Some(format!(
@@ -459,7 +457,12 @@ impl EnforceBackend {
         let socket_connect_abi =
             crate::backend::probe::landlock_abi().is_some_and(|abi| abi >= ABI_SOCKET_CONNECT);
         if listed_connect > 0 {
-            if socket_connect_abi {
+            if keep_mount {
+                report.skipped(
+                    "socket connect control",
+                    "it is part of landlock, which self_fuse leaves out",
+                );
+            } else if socket_connect_abi {
                 report.applied(&format!("unix socket connect ({listed_connect} listed)"));
             } else {
                 report.skipped("socket connect control", CONNECT_SKIP_REASON);
@@ -652,13 +655,11 @@ impl EnforceBackend {
                 ));
             }
             fuse::sweep_stale();
-            let run_dir = fuse::run_dir();
-            let mounted = fuse::mount_all(&policy.fuse, &run_dir)?;
-            for mount in &mounted {
+            fuse_guard = fuse::FuseGuard::mount(&policy.fuse, fuse::run_dir())?;
+            for mount in fuse_guard.mounts() {
                 report.applied(&format!("fuse mount at {}", mount.at().display()));
             }
-            fuse_guard = fuse::FuseGuard::new(run_dir, mounted.clone());
-            fuse_policy = policy_with_fuse(policy, &mounted);
+            fuse_policy = policy_with_fuse(policy, fuse_guard.mounts());
             &fuse_policy
         } else {
             policy
@@ -800,9 +801,17 @@ impl EnforceBackend {
         let mut plan = LandlockPlan::build(
             policy,
             self.isolate && userns,
-            mode == NetworkMode::Isolated,
+            mode != NetworkMode::LandlockOnly,
         );
         plan.add_world_grants(&world);
+        if !(self.isolate && userns) {
+            for rule in &policy.filesystem {
+                if let Some(at) = &rule.at {
+                    let placed = format!("placing {} at {}", rule.path.display(), at.display());
+                    report.skipped(&placed, "without isolation it stays at its own path");
+                }
+            }
+        }
         if !keep_mount && environment.is_none() {
             plan.report_gaps(&mut report);
         }
@@ -833,16 +842,18 @@ impl EnforceBackend {
                     std::fs::create_dir_all(dir).map_err(BackendError::Io)?;
                 }
                 Some(plan)
-            } else if nested {
+            } else if nested && world::root_is_private() {
                 // A second world cannot be built, and does not need to be: this
                 // process is already inside one that it cannot leave.
                 report.applied("namespace isolation (inherited)");
                 None
             } else {
-                report.skipped(
-                    "namespace isolation",
-                    "unprivileged user namespaces unavailable",
-                );
+                let reason = if nested {
+                    "the run this one is inside has none, and one cannot be built here"
+                } else {
+                    "unprivileged user namespaces unavailable"
+                };
+                report.skipped("namespace isolation", reason);
                 report.note(
                     "warning: unprivileged user namespaces unavailable; \
                      running without namespace isolation",
@@ -1127,9 +1138,9 @@ impl EnforceBackend {
                 // rather than the run's own scaffolding. Seccomp and the
                 // capability drop after them need neither new descriptors nor
                 // meaningful address space. The PID 1 supervisor that spawns
-                // the target under isolation comes after and is bounded,
-                // which is correct: it is part of the target's tree.
-                if let Some(count) = open_files {
+                // the target under isolation comes after and is bounded
+                // too, save in the descriptors it needs to do that.
+                if let Some(count) = open_files.filter(|_| handoff_fd.is_none()) {
                     set_open_files_limit(count)?;
                 }
                 if let Some(bytes) = address_space_via_rlimit {
@@ -1196,6 +1207,7 @@ impl EnforceBackend {
                         &target_args,
                         &target_env,
                         target_cwd.as_deref(),
+                        open_files,
                         handoff,
                     )?;
                 }
@@ -1283,6 +1295,8 @@ struct Started {
     init: Option<PidFd>,
     /// The root of the layer a workspace overlay writes into.
     layer: Option<OwnedFd>,
+    /// Where PID 1 sends the target's status, under isolation.
+    status: Option<UnixStream>,
 }
 
 /// Write a started run's processes into its record. A run that has already
@@ -1360,9 +1374,9 @@ fn start_isolated(
             child_pid: waiter,
             init: Some(init),
             layer,
+            status: Some(ours),
         })
     })();
-    drop(ours);
     if started.is_err() {
         reap(waiter)?;
     }
@@ -1384,6 +1398,7 @@ fn start_plain(
         child_pid: pid,
         init: None,
         layer: None,
+        status: None,
     })
 }
 
@@ -1699,6 +1714,7 @@ impl RunHandle {
                 child_pid: pid,
                 init: None,
                 layer: None,
+                status: None,
             },
             cgroup_kill: cgroup.kill_file(),
             setup: Some(Setup {
@@ -1820,7 +1836,13 @@ impl RunHandle {
             return Ok(outcome.clone());
         }
         self.started.child.wait_exit(None)?;
-        let status = reap(self.started.child_pid)?;
+        let reaped = reap(self.started.child_pid)?;
+        let status = self
+            .started
+            .status
+            .as_ref()
+            .and_then(isolation::sent_status)
+            .unwrap_or(reaped);
         let exit = match (&timeout_reach, self.timeout) {
             (Some(_), Some(timeout)) => Exit::after_timeout(timeout),
             _ => Exit::of(status),
@@ -1904,9 +1926,11 @@ impl LandlockPlan {
     /// which path a relocated grant is named by, and getting it wrong inverts
     /// the grant: with no root to pivot into, `at` names a host path the policy
     /// never granted, while the path it did grant goes unnamed.
-    /// `isolates_network` says whether the run gets a network namespace of its
-    /// own, which decides whether a bound port can be connected to.
-    pub(crate) fn build(policy: &Policy, relocates: bool, isolates_network: bool) -> Self {
+    /// `own_network` says whether the run gets a network namespace of its own.
+    /// Such a namespace has no route out, or a firewall that holds the egress
+    /// rules by address, and a port rule here would only keep the target from
+    /// the services on its own loopback.
+    pub(crate) fn build(policy: &Policy, relocates: bool, own_network: bool) -> Self {
         let mut filesystem = Vec::new();
         let mut socket_connect = false;
         for rule in &policy.filesystem {
@@ -1932,6 +1956,7 @@ impl LandlockPlan {
         }
 
         let (handle_connect, mut connect_ports) = match &policy.network.egress {
+            _ if own_network => (false, Vec::new()),
             Egress::AllowAll => (false, Vec::new()),
             Egress::DenyAll => (true, Vec::new()),
             // Landlock's connect list is TCP only, so a UDP rule's port is
@@ -1951,22 +1976,11 @@ impl LandlockPlan {
         // whose egress is allowed outright handles no connect right at all,
         // so it names no port here either: adding one would refuse the
         // ruleset the policy never asked to bind.
-        if matches!(policy.network.egress, Egress::Allow(_)) && policy.network.dns_allowed() {
+        if handle_connect
+            && matches!(policy.network.egress, Egress::Allow(_))
+            && policy.network.dns_allowed()
+        {
             connect_ports.push(53);
-            connect_ports.sort_unstable();
-            connect_ports.dedup();
-        }
-        // A port the policy binds is one it means to be connected to. Denying
-        // egress denies every connect, including the one to the service this
-        // same policy just asked for, which leaves the port bound and useless.
-        // Inside a private namespace there is nowhere else such a connection
-        // could go, so permitting it widens nothing.
-        if isolates_network {
-            connect_ports.extend(policy.network.bind_ports.iter().copied());
-            // A forward is a dial the target means to make: its listener sits
-            // on the sandbox's own loopback, and egress denial would refuse
-            // the very connection the forward exists to carry.
-            connect_ports.extend(policy.forwards.iter().map(|f| f.port));
             connect_ports.sort_unstable();
             connect_ports.dedup();
         }
@@ -3112,49 +3126,6 @@ pub(crate) fn set_no_core_dumps() -> io::Result<()> {
     Ok(())
 }
 
-/// Bound the number of processes with `RLIMIT_NPROC`, standing in for the
-/// cgroup's `pids.max` where no cgroup was delegated.
-///
-/// The count behind this limit is kept per user within a user namespace, so it
-/// only means the policy's number on a run that made one: there the count
-/// begins at the target, and every process it goes on to start is charged to
-/// it. On a run that stayed in the caller's namespace the same number would
-/// count every process the caller already owns, which is why this is not set
-/// there at all.
-///
-/// The soft and hard limit are both set, since a process may raise its own
-/// soft limit as far as the hard one.
-pub(crate) fn set_process_limit(max: u64) -> io::Result<()> {
-    let limit = libc::rlimit {
-        rlim_cur: max as libc::rlim_t,
-        rlim_max: max as libc::rlim_t,
-    };
-    if unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &limit) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-/// Caps the size of any single file the target writes.
-///
-/// Both the soft and hard limit are set. Leaving the hard limit alone would
-/// leave the soft one advisory, since a process may raise its own soft limit
-/// up to the hard one, and the target is exactly the party being restrained.
-///
-/// Exceeding it raises SIGXFSZ, and a write past the limit fails with EFBIG
-/// for a process that handles or ignores the signal.
-pub(crate) fn set_file_size_limit(bytes: u64) -> io::Result<()> {
-    let limit = libc::rlimit {
-        rlim_cur: bytes as libc::rlim_t,
-        rlim_max: bytes as libc::rlim_t,
-    };
-    let result = unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &limit) };
-    if result != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
 /// Lower the caller's own rlimit to the policy's ceiling, never raise it.
 ///
 /// An unprivileged process cannot raise a hard limit, so a policy asking for
@@ -3184,6 +3155,34 @@ macro_rules! lower_rlimit {
         }
         Ok(())
     }};
+}
+
+/// Bound the number of processes with `RLIMIT_NPROC`, standing in for the
+/// cgroup's `pids.max` where no cgroup was delegated.
+///
+/// The count behind this limit is kept per user within a user namespace, so it
+/// only means the policy's number on a run that made one: there the count
+/// begins at the target, and every process it goes on to start is charged to
+/// it. On a run that stayed in the caller's namespace the same number would
+/// count every process the caller already owns, which is why this is not set
+/// there at all.
+///
+/// The soft and hard limit are both set, since a process may raise its own
+/// soft limit as far as the hard one.
+pub(crate) fn set_process_limit(max: u64) -> io::Result<()> {
+    lower_rlimit!(libc::RLIMIT_NPROC, max)
+}
+
+/// Caps the size of any single file the target writes.
+///
+/// Both the soft and hard limit are set. Leaving the hard limit alone would
+/// leave the soft one advisory, since a process may raise its own soft limit
+/// up to the hard one, and the target is exactly the party being restrained.
+///
+/// Exceeding it raises SIGXFSZ, and a write past the limit fails with EFBIG
+/// for a process that handles or ignores the signal.
+pub(crate) fn set_file_size_limit(bytes: u64) -> io::Result<()> {
+    lower_rlimit!(libc::RLIMIT_FSIZE, bytes)
 }
 
 /// `RLIMIT_NOFILE`: the largest descriptor number a process may newly open.
@@ -4080,6 +4079,7 @@ impl Drop for CgroupGuard {
 /// The pid alone would not name it, since one process may have several runs and
 /// a pid is reused.
 fn create_run_cgroup(base: PathBuf, limits: &ResourceLimits) -> io::Result<PathBuf> {
+    sweep_run_cgroups(&base);
     let dir = base.join(format!("bailey.{}.{}", std::process::id(), random_suffix()));
     std::fs::create_dir(&dir)?;
     if let Err(error) = write_limits(&dir, limits) {
@@ -4087,6 +4087,25 @@ fn create_run_cgroup(base: PathBuf, limits: &ResourceLimits) -> io::Result<PathB
         return Err(error);
     }
     Ok(dir)
+}
+
+/// Remove the cgroups of runs whose supervisor is gone. One that still holds a
+/// process outlives this, since the kernel removes an empty cgroup alone.
+fn sweep_run_cgroups(base: &Path) {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let owner = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("bailey."))
+            .and_then(|rest| rest.split_once('.'))
+            .and_then(|(pid, _)| pid.parse::<u32>().ok());
+        if owner.is_some_and(|pid| !Path::new("/proc").join(pid.to_string()).exists()) {
+            let _ = std::fs::remove_dir(entry.path());
+        }
+    }
 }
 
 pub(crate) fn write_limits(dir: &Path, limits: &ResourceLimits) -> io::Result<()> {
@@ -4922,34 +4941,27 @@ mod tests {
         );
     }
 
-    /// A forward is a dial the target means to make, on a loopback that has
-    /// nothing else on it. Egress denial must not refuse the connection the
-    /// forward exists to carry.
+    /// A run in a network namespace of its own has its services there too, and
+    /// a rule over ports could not tell those from the ones it is kept from.
     #[test]
-    fn forward_ports_are_connectable_where_egress_is_denied() {
-        let mut policy = Policy::default();
-        policy.forwards.push(PortForward {
-            port: 9876,
-            host_port: 9876,
-        });
-        let plan = LandlockPlan::build(&policy, true, true);
-        assert!(plan.connect_ports.contains(&9876));
-    }
+    fn a_network_of_its_own_leaves_loopback_free() {
+        for egress in [
+            Egress::DenyAll,
+            Egress::AllowAll,
+            Egress::Allow(vec![crate::policy::EgressRule {
+                host: crate::policy::Destination::Any,
+                protocol: crate::policy::Protocol::Tcp,
+                port: Some(443),
+            }]),
+        ] {
+            let mut policy = Policy::default();
+            policy.network.egress = egress;
+            assert!(!LandlockPlan::build(&policy, true, true).limits_network());
 
-    /// With egress allowed there is no connect rule at all, and a forward must
-    /// not introduce one: permitting connects for it would open every host
-    /// port, not just the one forwarded.
-    #[test]
-    fn forward_ports_do_not_introduce_connect_rules_where_egress_is_allowed() {
-        let mut policy = Policy::default();
-        policy.network.egress = Egress::AllowAll;
-        policy.forwards.push(PortForward {
-            port: 9876,
-            host_port: 9876,
-        });
-        let plan = LandlockPlan::build(&policy, true, false);
-        assert!(plan.connect_ports.is_empty());
-        assert!(!plan.handle_connect);
+            policy.network.bind_ports.push(8080);
+            let plan = LandlockPlan::build(&policy, true, true);
+            assert!(plan.handle_bind && !plan.handle_connect);
+        }
     }
 
     #[test]
@@ -6057,10 +6069,9 @@ mod arch_guard_tests {
         assert!(said.contains("killed by SIGTERM (15)"), "{said}");
     }
 
-    /// The isolated path reaps the target inside its own PID namespace and
-    /// exits with `128 + signal` itself, so the parent sees an ordinary exit
-    /// code. That code is named for what it means, not claimed as a signal
-    /// the parent saw.
+    /// A shell exits with `128 + signal` for a program of its own that was
+    /// killed. That code is named for what it means, not claimed as a signal
+    /// the target died of.
     #[test]
     fn a_code_above_128_is_named_as_the_shell_code_it_is() {
         let reaped = Exit::of(std::process::ExitStatus::from_raw(143 << 8));

@@ -148,7 +148,7 @@ before the run starts.
 | `dns` | `"auto"`, `"allow"` or `"deny"` | Whether the run may ask DNS questions. Default `"auto"` |
 | `mode` | `"auto"`, `"private"` or `"host"` | How the network is placed. Default `"auto"` |
 | `broker` | `"ADDR:PORT"` or `"builtin"` | Hold the run to one egress route: through a broker at that address, or through bailey's own broker, whose `[http]` rules decide what passes |
-| `bind_ports` | list of integers | TCP ports the target may bind |
+| `bind_ports` | list of integers | TCP ports the target may bind. Where the run has a network namespace of its own and the list is empty, it may bind any port, on that namespace's loopback |
 | `publish_ports` | list of integers | Sandbox TCP ports published on the host at `127.0.0.1:PORT`; needs the private namespace and allowed egress |
 
 ```toml
@@ -610,7 +610,7 @@ deny = ["TERM"]
 
 The target's environment is built, not inherited: it starts empty, gets a base
 set of `PATH`, `HOME`, `TMPDIR`, `TERM`, `LANG`, `LC_*`, `USER`, `LOGNAME`,
-`SHELL`, `TZ`, `BAILEY_SANDBOX`, and `BAILEY_SANDBOX_NET`, and takes nothing else
+`SHELL`, `TZ`, `BAILEY_SANDBOX`, `BAILEY_SANDBOX_ROOT`, and `BAILEY_SANDBOX_NET`, and takes nothing else
 from the caller unless named here. See
 [environment and storage](/guide/environment).
 
@@ -658,9 +658,9 @@ Commands run through `sh -c` and accumulate across layers, running in layer orde
 - `~` and `~/...` expand using `$HOME`.
 - `${VAR}` expands from the environment, which is how a shared profile can name
   something like `${XDG_RUNTIME_DIR}`. It expands in `env.set` values too, since
-  most of what goes there is a path. An unset variable expands to nothing,
-  leaving a path that matches nothing rather than one that matches something
-  unintended.
+  most of what goes there is a path. A path that names an unset variable is
+  dropped, so that what is left of it cannot match something unintended. A
+  dropped `deny` or `read_only` entry is reported.
 - `${PWD}` is the directory the run was launched from, asked of the kernel when
   the shell has not exported it. A profile uses it to grant "wherever I am",
   which is what lets a per-program policy work without a config file in every

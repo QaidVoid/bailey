@@ -148,17 +148,26 @@ fn loopback_works_inside_the_sandbox() {
     );
 }
 
-/// A TCP server the target binds to its own loopback answers inside a
-/// private-mode sandbox: the namespace's loopback is the target's own, and
-/// nothing in the egress table drops it.
+/// A TCP server the target binds to its own loopback answers whatever egress
+/// the run is given: the loopback of the run's namespace is the target's own.
 #[test]
-fn sandbox_loopback_works_in_private_mode() {
+fn sandbox_loopback_works_under_every_egress_policy() {
     if python().is_none() || !proxy_net_available() {
         common::skip("needs python3 and pasta");
         return;
     }
-    let output = run_python(
+    for config in [
+        "",
         "[network]\negress = \"allow\"\n",
+        "[network]\negress_allow = [{ host = \"*\", port = 443 }]\n",
+    ] {
+        serve_on_loopback(config);
+    }
+}
+
+fn serve_on_loopback(config: &str) {
+    let output = run_python(
+        config,
         r#"import socket, threading
 server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 server.bind(('127.0.0.1', 0))
@@ -178,7 +187,7 @@ print('loopback-tcp-ok')
     );
     assert!(
         output.status.success(),
-        "the private-mode run must succeed: {}",
+        "the run must succeed with {config:?}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(
@@ -355,8 +364,7 @@ fn mptcp_cannot_reach_an_ungranted_port() {
     assert_eq!(accepted_count(&v6), 0, "the IPv6 listener was reached");
 }
 
-/// An MPTCP socket must not sidestep the bind rules either: without
-/// `bind_ports` the target binds nothing, MPTCP or not.
+/// An MPTCP socket must not sidestep the bind rules either.
 #[test]
 fn mptcp_cannot_bind_an_ungranted_port() {
     if python().is_none() {
@@ -415,7 +423,7 @@ fn every_stream_protocol_respects_port_rules() {
     }
     let (port, v4, v6) = ungranted_listeners();
     let output = run_python(
-        "[network]\negress_allow = [{ host = \"*\", port = 443 }]\n",
+        "[network]\nmode = \"host\"\negress_allow = [{ host = \"*\", port = 443 }]\n",
         &format!(
             "import socket\n\
              for protocol in (0, 6, 132, 262):\n\

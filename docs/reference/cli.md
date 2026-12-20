@@ -484,6 +484,7 @@ Set by bailey, inside the sandbox:
 | Variable | Meaning |
 | --- | --- |
 | `BAILEY_SANDBOX` | `1` in every confined run |
+| `BAILEY_SANDBOX_ROOT` | `private` where the run or the one around it built a root of its own |
 | `BAILEY_SANDBOX_NET` | `isolated`, `broker`, or `host`, the network the run was given |
 | `BAILEY_SANDBOX_DIR` | The directory a confined shell resolved its policy for |
 

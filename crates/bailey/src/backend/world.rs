@@ -8,7 +8,7 @@
 //! back.
 
 use std::collections::BTreeMap;
-use std::ffi::{CStr, OsStr};
+use std::ffi::{CStr, OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -52,6 +52,9 @@ const X11_VARS: &[&str] = &["DISPLAY", "XAUTHORITY"];
 /// tell that one is already in force.
 pub(crate) const SANDBOX_MARKER: &str = "BAILEY_SANDBOX";
 
+/// The variable that says a run built the root its target sees.
+const SANDBOX_ROOT: &str = "BAILEY_SANDBOX_ROOT";
+
 /// Where the target's home, temporary storage, and working directory are.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct World {
@@ -77,6 +80,9 @@ pub struct World {
     /// cannot name one usefully: `/dev/pts/9` today is `/dev/pts/14` tomorrow.
     /// It is part of what the sandbox hands the target, like the home.
     pub terminal: Option<PathBuf>,
+    /// Whether the target sees a root built for it, by this run or by the one
+    /// this run is inside.
+    pub private_root: bool,
 }
 
 impl World {
@@ -111,7 +117,10 @@ impl World {
         let home_inside = match (&home_host, isolated, real_home.as_deref()) {
             (Some(_), true, Some(real)) => real.to_path_buf(),
             (Some(host), _, _) => host.clone(),
-            (None, _, Some(real)) => real.to_path_buf(),
+            (None, true, Some(real)) => {
+                relocated_dir(policy, real).unwrap_or_else(|| real.to_path_buf())
+            }
+            (None, false, Some(real)) => real.to_path_buf(),
             // Unreachable: home_host is None only when a grant covers the real
             // home. The fallback is deliberately not the root, so a future
             // change here cannot turn the world grant into read-write on `/`.
@@ -152,6 +161,7 @@ impl World {
             cwd,
             kept_invocation_dir,
             terminal: controlling_terminal(),
+            private_root: isolated || (inside_sandbox() && root_is_private()),
         }
     }
 
@@ -229,6 +239,12 @@ pub fn inside_sandbox() -> bool {
     std::env::var_os(SANDBOX_MARKER).is_some()
 }
 
+/// Whether the run this process is inside of built a root of its own. Without
+/// one that run has no namespace isolation for this process to have inherited.
+pub(crate) fn root_is_private() -> bool {
+    std::env::var_os(SANDBOX_ROOT).is_some_and(|root| root == "private")
+}
+
 /// Build the environment the target will receive.
 ///
 /// The result is the whole environment: it is applied to a cleared environment,
@@ -239,27 +255,34 @@ pub fn inside_sandbox() -> bool {
 /// built; a nested run publishes what it inherited, since its target sits in
 /// the same network and the outer run's restrictions are not this one's to
 /// restate.
-pub fn environment(policy: &Policy, world: &World, network: Option<&str>) -> Vec<(String, String)> {
-    let mut env: BTreeMap<String, String> = BTreeMap::new();
+pub fn environment(
+    policy: &Policy,
+    world: &World,
+    network: Option<&str>,
+) -> Vec<(OsString, OsString)> {
+    let mut env: BTreeMap<OsString, OsString> = BTreeMap::new();
 
     env.insert("PATH".into(), SANDBOX_PATH.into());
-    env.insert("HOME".into(), world.home_inside.display().to_string());
+    env.insert("HOME".into(), world.home_inside.clone().into());
     // So that a bailey run from inside a sandbox knows one is already in force,
     // and can report what it inherited rather than what it could not build. A
     // program can tell it is confined by the shape of the world around it
     // anyway, so saying it plainly gives nothing away.
     env.insert(SANDBOX_MARKER.into(), "1".into());
+    if world.private_root {
+        env.insert(SANDBOX_ROOT.into(), "private".into());
+    }
     // Which network the inner run will inherit. A nested run cannot build its
     // own, so this is the difference between correctly saying nothing and
     // wrongly warning that UDP is unrestricted.
     if let Some(network) = network {
-        env.insert("BAILEY_SANDBOX_NET".into(), network.to_owned());
+        env.insert("BAILEY_SANDBOX_NET".into(), network.into());
     }
     if world.private_tmp {
         env.insert("TMPDIR".into(), "/tmp".into());
     }
     for name in BASE_PASSTHROUGH {
-        if let Ok(value) = std::env::var(name) {
+        if let Some(value) = std::env::var_os(name) {
             env.insert((*name).into(), value);
         }
     }
@@ -287,25 +310,25 @@ pub fn environment(policy: &Policy, world: &World, network: Option<&str>) -> Vec
     // relays live in, and each named service gets the variables that point a
     // program at it.
     if let Some(inside) = runtime_dir_inside(policy) {
-        env.insert("XDG_RUNTIME_DIR".into(), inside.display().to_string());
+        env.insert("XDG_RUNTIME_DIR".into(), inside.into());
         for socket in &policy.sockets {
             match socket.service.as_deref() {
                 Some("wayland") => {
                     for name in ["WAYLAND_DISPLAY", "XDG_SESSION_TYPE"] {
-                        if let Ok(value) = std::env::var(name) {
+                        if let Some(value) = std::env::var_os(name) {
                             env.insert(name.into(), value);
                         }
                     }
                 }
                 Some("x11") => {
                     for name in ["DISPLAY", "XAUTHORITY"] {
-                        if let Ok(value) = std::env::var(name) {
+                        if let Some(value) = std::env::var_os(name) {
                             env.insert(name.into(), value);
                         }
                     }
                 }
                 Some("pulse") => {
-                    if let Ok(value) = std::env::var("PULSE_SERVER") {
+                    if let Some(value) = std::env::var_os("PULSE_SERVER") {
                         env.insert("PULSE_SERVER".into(), value);
                     }
                     // Without the variable, a Pulse client defaults to
@@ -315,7 +338,7 @@ pub fn environment(policy: &Policy, world: &World, network: Option<&str>) -> Vec
                 Some("dbus") => {
                     env.insert(
                         "DBUS_SESSION_BUS_ADDRESS".into(),
-                        format!("unix:path={}", socket.at.display()),
+                        format!("unix:path={}", socket.at.display()).into(),
                     );
                 }
                 // A custom relay carries no variables of its own; the config
@@ -325,22 +348,22 @@ pub fn environment(policy: &Policy, world: &World, network: Option<&str>) -> Vec
         }
     }
 
-    for (name, value) in std::env::vars() {
-        if policy.env.passes(&name) {
+    for (name, value) in std::env::vars_os() {
+        if name.to_str().is_some_and(|name| policy.env.passes(name)) {
             env.insert(name, value);
         }
     }
     for (name, value) in &policy.env.set {
-        env.insert(name.clone(), value.clone());
+        env.insert(name.into(), value.into());
     }
 
-    env.retain(|name, _| !policy.env.denies(name));
+    env.retain(|name, _| !name.to_str().is_some_and(|name| policy.env.denies(name)));
     env.into_iter().collect()
 }
 
-fn insert_from_caller(env: &mut BTreeMap<String, String>, names: &[&str]) {
+fn insert_from_caller(env: &mut BTreeMap<OsString, OsString>, names: &[&str]) {
     for name in names {
-        if let Ok(value) = std::env::var(name) {
+        if let Some(value) = std::env::var_os(name) {
             env.insert((*name).into(), value);
         }
     }
@@ -371,7 +394,7 @@ fn relocated_dir(policy: &Policy, path: &Path) -> Option<PathBuf> {
     policy.filesystem.iter().find_map(|rule| {
         let at = rule.at.as_ref()?;
         let relative = path.strip_prefix(&rule.path).ok()?;
-        Some(at.join(relative))
+        Some(at.join(relative).components().collect())
     })
 }
 
@@ -608,6 +631,32 @@ mod tests {
         assert!(!covered_by_grant(&policy, Path::new("/home/you/other")));
     }
 
+    fn as_text(env: Vec<(OsString, OsString)>) -> BTreeMap<String, String> {
+        let text = |value: OsString| value.into_string().unwrap();
+        env.into_iter()
+            .map(|(name, value)| (text(name), text(value)))
+            .collect()
+    }
+
+    #[test]
+    fn a_value_that_is_not_text_is_passed_as_it_is() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let value = OsString::from_vec(b"\xff".to_vec());
+        unsafe { std::env::set_var("BAILEY_TEST_BYTES", &value) };
+        let mut policy = policy_granting(&["/usr"]);
+        let world = World::derive(Path::new("/opt/game/game"), &policy, false);
+        let named = |policy: &Policy| {
+            environment(policy, &world, None)
+                .into_iter()
+                .find(|(name, _)| name == "BAILEY_TEST_BYTES")
+                .map(|(_, value)| value)
+        };
+        assert_eq!(named(&policy), None);
+        policy.env.pass = vec!["BAILEY_TEST_BYTES".into()];
+        assert_eq!(named(&policy), Some(value));
+    }
+
     #[test]
     fn caller_secrets_do_not_reach_the_target() {
         unsafe { std::env::set_var("BAILEY_TEST_SECRET", "hunter2") };
@@ -633,13 +682,11 @@ mod tests {
         policy.env.deny = vec!["TERM".into()];
 
         let world = World::derive(Path::new("/opt/game/game"), &policy, false);
-        let env: BTreeMap<_, _> = environment(
+        let env = as_text(environment(
             &policy,
             &world,
             Some(Inherited::publish(NetworkMode::Isolated)),
-        )
-        .into_iter()
-        .collect();
+        ));
 
         assert_eq!(
             env.get("BAILEY_TEST_PASSED").map(String::as_str),
@@ -663,13 +710,11 @@ mod tests {
         policy.env.deny = vec!["BAILEY_CRED_SOURCE".into()];
 
         let world = World::derive(Path::new("/opt/game/game"), &policy, false);
-        let env: BTreeMap<_, _> = environment(
+        let env = as_text(environment(
             &policy,
             &world,
             Some(Inherited::publish(NetworkMode::Isolated)),
-        )
-        .into_iter()
-        .collect();
+        ));
 
         assert_eq!(env.get("BAILEY_CRED_SOURCE"), None);
     }
@@ -679,13 +724,11 @@ mod tests {
         let policy = policy_granting(&["/usr"]);
         let world = World::derive(Path::new("/opt/game/game"), &policy, false);
 
-        let env: BTreeMap<_, _> = environment(
+        let env = as_text(environment(
             &policy,
             &world,
             Some(Inherited::publish(NetworkMode::Isolated)),
-        )
-        .into_iter()
-        .collect();
+        ));
         assert_eq!(env.get(SANDBOX_MARKER).map(String::as_str), Some("1"));
         assert_eq!(
             env.get("BAILEY_SANDBOX_NET").map(String::as_str),
@@ -693,13 +736,11 @@ mod tests {
             "a nested run reads this rather than guessing what it inherited"
         );
 
-        let host: BTreeMap<_, _> = environment(
+        let host = as_text(environment(
             &policy,
             &world,
             Some(Inherited::publish(NetworkMode::LandlockOnly)),
-        )
-        .into_iter()
-        .collect();
+        ));
         assert_eq!(
             host.get("BAILEY_SANDBOX_NET").map(String::as_str),
             Some("host")
@@ -707,13 +748,11 @@ mod tests {
 
         let mut denied = policy.clone();
         denied.env.deny = vec![SANDBOX_MARKER.into()];
-        let env: BTreeMap<_, _> = environment(
+        let env = as_text(environment(
             &denied,
             &world,
             Some(Inherited::publish(NetworkMode::Isolated)),
-        )
-        .into_iter()
-        .collect();
+        ));
         assert!(
             !env.contains_key(SANDBOX_MARKER),
             "it is an ordinary variable, removable like any other"
@@ -727,24 +766,20 @@ mod tests {
 
         let without = policy_granting(&["/usr"]);
         let world = World::derive(Path::new("/opt/game/game"), &without, false);
-        let env: BTreeMap<_, _> = environment(
+        let env = as_text(environment(
             &without,
             &world,
             Some(Inherited::publish(NetworkMode::Isolated)),
-        )
-        .into_iter()
-        .collect();
+        ));
         assert!(!env.contains_key("WAYLAND_DISPLAY"));
 
         let with = policy_granting(&["/usr", "/run/user/4242"]);
         let world = World::derive(Path::new("/opt/game/game"), &with, false);
-        let env: BTreeMap<_, _> = environment(
+        let env = as_text(environment(
             &with,
             &world,
             Some(Inherited::publish(NetworkMode::Isolated)),
-        )
-        .into_iter()
-        .collect();
+        ));
         assert_eq!(
             env.get("WAYLAND_DISPLAY").map(String::as_str),
             Some("wayland-0")

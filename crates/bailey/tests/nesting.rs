@@ -108,6 +108,26 @@ fn an_inherited_layer_is_reported_as_enforced() {
 }
 
 #[test]
+fn isolation_the_outer_run_went_without_is_not_inherited() {
+    let store = tempfile::tempdir().unwrap();
+    let (_root, dir) = project(store.path());
+    let inner = dir.join("bailey-bin");
+    let output = Command::new(bailey())
+        .args(["run", "--quiet", "--no-isolate", "--allow-read"])
+        .arg(&dir)
+        .arg("--allow-exec")
+        .arg(&dir)
+        .arg(&inner)
+        .args(["run", "--json", "/bin/true"])
+        .env("XDG_DATA_HOME", store.path())
+        .output()
+        .unwrap();
+    let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let named = |key: &str| summary[key].to_string().contains("namespace isolation");
+    assert!(named("skipped") && !named("applied"), "{summary}");
+}
+
+#[test]
 fn an_unreachable_trust_store_is_not_reported_as_untrusted() {
     if !isolation_active() {
         common::skip("isolation unavailable on this host");

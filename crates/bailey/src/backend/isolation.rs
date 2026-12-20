@@ -12,16 +12,16 @@ use std::io::{self, Read};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 
 use nix::mount::{MntFlags, MsFlags, mount, umount2};
 use nix::sched::{CloneFlags, unshare};
 use nix::sys::statvfs::statvfs;
 use nix::unistd::{chdir, pivot_root};
 
-use crate::backend::enforce::reap;
+use crate::backend::enforce::{reap, set_open_files_limit};
 use crate::backend::fdpass::send_fds;
 use crate::backend::pidfd::PidFd;
 
@@ -438,8 +438,8 @@ fn try_overlay() -> Result<(), String> {
 /// namespace, with the root built in `plan.staging` and not entered yet. The
 /// caller enters it with [`switch_root`] and hands the target to
 /// [`run_as_init`], which keeps PID 1 free to reap the namespace's orphans.
-/// The intermediate parent closes its copy of `handoff`, waits for that child
-/// and exits with its status, so it never returns.
+/// The intermediate parent waits for that child and exits with its status, so
+/// it never returns.
 ///
 /// With `guard`, that many user namespaces may exist beneath a guard namespace,
 /// and the one entered here is the first.
@@ -498,11 +498,14 @@ pub fn enter(plan: &IsolationPlan, guard: Option<u32>, handoff: RawFd) -> io::Re
             setup_root(plan, handoff)
         }
         pid => {
-            // Parent: reap the sandbox's init and exit with its status.
+            // Parent: reap the sandbox's init and exit with its status. An init
+            // that was killed took the target along and told of neither.
             // Never returns.
-            unsafe { libc::close(handoff) };
-            let code = reap(pid as u32).map_or(1, |status| status_code(status.into_raw()));
-            unsafe { libc::_exit(code) }
+            let status = reap(pid as u32).map_or(FAILED, ExitStatus::into_raw);
+            if libc::WIFSIGNALED(status) {
+                let _ = send_status(handoff, status);
+            }
+            unsafe { libc::_exit(status_code(status)) }
         }
     }
 }
@@ -517,9 +520,12 @@ pub fn enter(plan: &IsolationPlan, guard: Option<u32>, handoff: RawFd) -> io::Re
 /// kernel's PID space, and then `fork` fails on the whole host.
 ///
 /// Spawning the target as a child keeps PID 1 free to reap: this function
-/// blocks on `waitpid(-1)`, discards whatever reparents to it, and exits with
-/// the target's own exit code, or `128 + signal` when the target died by
-/// signal.
+/// blocks on `waitpid(-1)`, discards whatever reparents to it, sends the
+/// target's own status through `handoff`, and exits with its exit code, or
+/// `128 + signal` when the target died by signal.
+///
+/// `open_files` limits the target alone, since a small number would leave this
+/// process without the descriptors it starts the target with.
 ///
 /// This process still holds the caller's environment and memory, so it is made
 /// unreadable before the target exists. Executing the target undoes that for
@@ -536,6 +542,7 @@ pub fn run_as_init(
     args: &[String],
     env: &[(OsString, OsString)],
     cwd: Option<&Path>,
+    open_files: Option<u64>,
     handoff: RawFd,
 ) -> io::Result<()> {
     let mut command = Command::new(program);
@@ -550,16 +557,59 @@ pub fn run_as_init(
     if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
         return Err(io::Error::last_os_error());
     }
+    if let Some(count) = open_files {
+        unsafe { command.pre_exec(move || set_open_files_limit(count)) };
+    }
     let pid = command.spawn()?.id();
-    hand_over(unsafe { OwnedFd::from_raw_fd(handoff) }, pid)?;
-    unsafe { libc::_exit(supervise(pid)) }
+    let supervisor = hand_over(unsafe { OwnedFd::from_raw_fd(handoff) }, pid)?;
+    let status = supervise(pid);
+    let _ = send_status(supervisor.as_raw_fd(), status);
+    unsafe { libc::_exit(status_code(status)) }
+}
+
+/// The wait status of a process that exited with 1.
+const FAILED: libc::c_int = 1 << 8;
+
+/// Tell the supervising process how the target ended. An exit code alone
+/// cannot, since a target may exit with the code a signal death is given.
+fn send_status(handoff: RawFd, status: libc::c_int) -> io::Result<()> {
+    let bytes = status.to_ne_bytes();
+    let sent = unsafe {
+        libc::send(
+            handoff,
+            bytes.as_ptr().cast(),
+            bytes.len(),
+            libc::MSG_NOSIGNAL,
+        )
+    };
+    if sent < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Read what [`send_status`] sent, once the run is over. A run that ended
+/// before it could tell has sent nothing.
+pub(crate) fn sent_status(handoff: &UnixStream) -> Option<ExitStatus> {
+    let mut bytes = [0u8; size_of::<libc::c_int>()];
+    let received = unsafe {
+        libc::recv(
+            handoff.as_raw_fd(),
+            bytes.as_mut_ptr().cast(),
+            bytes.len(),
+            libc::MSG_DONTWAIT,
+        )
+    };
+    (received == bytes.len() as isize)
+        .then(|| ExitStatus::from_raw(libc::c_int::from_ne_bytes(bytes)))
 }
 
 /// Send handles to PID 1 and the target, and wait for them to be accepted.
 ///
 /// The far end closes without an answer when it could not take the handles,
-/// and the sandbox must not outlive the process that was to hold it.
-pub(crate) fn hand_over(handoff: OwnedFd, target: u32) -> io::Result<()> {
+/// and the sandbox must not outlive the process that was to hold it. Returns
+/// the connection to that process.
+pub(crate) fn hand_over(handoff: OwnedFd, target: u32) -> io::Result<OwnedFd> {
     let init = PidFd::open(std::process::id())?;
     let target = PidFd::open(target)?;
     send_fds(
@@ -567,7 +617,9 @@ pub(crate) fn hand_over(handoff: OwnedFd, target: u32) -> io::Result<()> {
         &[init.as_fd().as_raw_fd(), target.as_fd().as_raw_fd()],
     )?;
     let mut answer = [0u8; 1];
-    fs::File::from(handoff).read_exact(&mut answer)
+    let mut handoff = fs::File::from(handoff);
+    handoff.read_exact(&mut answer)?;
+    Ok(handoff.into())
 }
 
 /// Answer [`hand_over`]: the handles arrived and are held.
@@ -589,7 +641,7 @@ pub(crate) fn accept_handover(handoff: &UnixStream) -> io::Result<()> {
 
 /// Wait on every child, reaping the namespace's orphans, and report the
 /// target's own status.
-fn supervise(target: u32) -> i32 {
+fn supervise(target: u32) -> libc::c_int {
     let mut status: libc::c_int = 0;
     loop {
         let pid = unsafe { libc::waitpid(-1, &mut status, 0) };
@@ -597,10 +649,10 @@ fn supervise(target: u32) -> i32 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            return 1;
+            return FAILED;
         }
         if pid as u32 == target {
-            return status_code(status);
+            return status;
         }
     }
 }

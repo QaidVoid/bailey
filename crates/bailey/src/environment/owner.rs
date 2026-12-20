@@ -16,6 +16,7 @@ use crate::backend::Target;
 use crate::backend::enforce::{EnforceBackend, Summary, reap};
 use crate::backend::network::Inherited;
 use crate::cli::{self, Wrapped};
+use crate::hooks::{Hooks, Lifecycle};
 use crate::registry::Process;
 
 /// How often the storage is measured, at most.
@@ -164,10 +165,17 @@ fn keep(
     let policy = &mut launch.policy;
     let project = record.baseline.project.clone();
     std::env::set_current_dir(&project)?;
-    let ca_bundle = cli::ca_bundle_for(policy);
+    cli::apply_network_flags(policy, flags)?;
+    let ca_bundle = cli::ca_bundle_for(policy)?;
     let ca_bundle_file = ca_bundle.as_ref().map(|dir| dir.0.join("ca-bundle.pem"));
-    let (wrapped, guard_in_place, network, pins) =
-        cli::prepare_network(policy, flags, NAMESPACES, false, ca_bundle_file.as_deref())?;
+    let (wrapped, guard_in_place, network, pins) = cli::prepare_network(
+        policy,
+        flags,
+        NAMESPACES,
+        false,
+        ca_bundle_file.as_deref(),
+        &Lifecycle::of(&Hooks::default()),
+    )?;
     if let Wrapped::Parent(code) = wrapped {
         return Ok(code);
     }

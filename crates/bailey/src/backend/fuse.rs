@@ -58,9 +58,35 @@ pub(crate) struct FuseGuard {
 }
 
 impl FuseGuard {
-    /// Take over what [`mount_all`] performed under `run_dir`.
-    pub(crate) fn new(run_dir: PathBuf, mounts: Vec<Mounted>) -> Self {
-        Self { run_dir, mounts }
+    /// Mount every mount in `mounts`, in order, under `run_dir`.
+    ///
+    /// The mountpoints are staged under a per-run directory so the sweep below
+    /// can tell one run's leftovers from another's. A failing mount command
+    /// refuses the run: a policy that names a mount which is not there would
+    /// otherwise start the target narrower than the policy says.
+    pub(crate) fn mount(mounts: &[FuseMount], run_dir: PathBuf) -> Result<Self, BackendError> {
+        let mut guard = Self {
+            run_dir,
+            mounts: Vec::new(),
+        };
+        for (index, mount) in mounts.iter().enumerate() {
+            let host = guard.run_dir.join(index.to_string());
+            std::fs::create_dir_all(&host).map_err(BackendError::Io)?;
+            if let Err(error) = run_mount(mount, &host) {
+                let _ = std::fs::remove_dir(&host);
+                return Err(error);
+            }
+            guard.mounts.push(Mounted {
+                host,
+                at: mount.at.clone(),
+            });
+        }
+        Ok(guard)
+    }
+
+    /// The mounts in place.
+    pub(crate) fn mounts(&self) -> &[Mounted] {
+        &self.mounts
     }
 
     /// Unmount everything this run mounted, then remove the run directory.
@@ -118,46 +144,29 @@ fn shell_quote(path: &Path) -> String {
         .replace('`', "\\`")
 }
 
-/// Mount every mount in `mounts`, in order, under `run_dir`.
-///
-/// The mountpoints are staged under a per-run directory so the sweep below can
-/// tell one run's leftovers from another's. A failing mount command refuses
-/// the run: a policy that names a mount which is not there would otherwise
-/// start the target narrower than the policy says.
-pub(crate) fn mount_all(
-    mounts: &[FuseMount],
-    run_dir: &Path,
-) -> Result<Vec<Mounted>, BackendError> {
-    let mut mounted = Vec::new();
-    for (index, mount) in mounts.iter().enumerate() {
-        let host = run_dir.join(index.to_string());
-        std::fs::create_dir_all(&host).map_err(BackendError::Io)?;
-        let status = Command::new("sh")
-            .arg("-c")
-            .arg(&mount.command)
-            .env(MOUNTPOINT_VAR, &host)
-            .env("BAILEY_AT", &mount.at)
-            .status()
-            .map_err(|source| {
-                BackendError::Command(format!(
-                    "the fuse mount command `{}` could not be run: {source}",
-                    mount.command
-                ))
-            })?;
-        if !status.success() {
-            return Err(BackendError::Command(format!(
-                "the fuse mount command `{}` exited with status {}; the run is \
-                 refused rather than started without the mount it names",
-                mount.command,
-                status.code().unwrap_or(-1),
-            )));
-        }
-        mounted.push(Mounted {
-            host,
-            at: mount.at.clone(),
-        });
+/// Run the command of one mount, for the mountpoint `host`.
+fn run_mount(mount: &FuseMount, host: &Path) -> Result<(), BackendError> {
+    let status = Command::new("sh")
+        .arg("-c")
+        .arg(&mount.command)
+        .env(MOUNTPOINT_VAR, host)
+        .env("BAILEY_AT", &mount.at)
+        .status()
+        .map_err(|source| {
+            BackendError::Command(format!(
+                "the fuse mount command `{}` could not be run: {source}",
+                mount.command
+            ))
+        })?;
+    if !status.success() {
+        return Err(BackendError::Command(format!(
+            "the fuse mount command `{}` exited with status {}; the run is \
+             refused rather than started without the mount it names",
+            mount.command,
+            status.code().unwrap_or(-1),
+        )));
     }
-    Ok(mounted)
+    Ok(())
 }
 
 /// The per-run directory holding this run's mountpoints.
@@ -211,10 +220,10 @@ mod tests {
                 .into(),
             at: "/mnt/data".into(),
         }];
-        let mounted = mount_all(&mounts, &run_dir).unwrap();
+        let guard = FuseGuard::mount(&mounts, run_dir.clone()).unwrap();
 
-        assert_eq!(mounted.len(), 1);
-        let rule = mounted[0].rule();
+        assert_eq!(guard.mounts().len(), 1);
+        let rule = guard.mounts()[0].rule();
         assert_eq!(rule.at, Some(PathBuf::from("/mnt/data")));
         assert!(rule.path.starts_with(&run_dir));
         let ready = rule.path.join("data/ready");
@@ -230,7 +239,7 @@ mod tests {
             command: "exit 3".into(),
             at: "/mnt/data".into(),
         }];
-        let err = mount_all(&mounts, &dir.path().join("run")).unwrap_err();
+        let err = FuseGuard::mount(&mounts, dir.path().join("run")).unwrap_err();
         assert!(err.to_string().contains("exited with status 3"), "{err}");
     }
 
@@ -243,7 +252,7 @@ mod tests {
             command: "bailey-no-such-command-ever".into(),
             at: "/mnt/data".into(),
         }];
-        let err = mount_all(&mounts, &dir.path().join("run")).unwrap_err();
+        let err = FuseGuard::mount(&mounts, dir.path().join("run")).unwrap_err();
         assert!(
             err.to_string().contains("bailey-no-such-command-ever"),
             "{err}"
@@ -262,11 +271,22 @@ mod tests {
             command: "mkdir -p \"$BAILEY_MOUNTPOINT\"".into(),
             at: "/mnt/data".into(),
         }];
-        let mounted = mount_all(&mounts, &run_dir).unwrap();
-        drop(FuseGuard::new(run_dir.clone(), mounted));
+        drop(FuseGuard::mount(&mounts, run_dir.clone()).unwrap());
         assert!(
             !run_dir.exists(),
             "the guard removes the run directory it was given"
         );
+    }
+
+    #[test]
+    fn a_failing_mount_takes_down_the_ones_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let run_dir = dir.path().join("run");
+        let mounts = ["true", "false"].map(|command| FuseMount {
+            command: command.into(),
+            at: "/mnt/data".into(),
+        });
+        FuseGuard::mount(&mounts, run_dir.clone()).unwrap_err();
+        assert!(!run_dir.exists());
     }
 }

@@ -32,6 +32,7 @@ sandbox itself:
 | Variable | Meaning |
 | --- | --- |
 | `BAILEY_SANDBOX` | `1`, in every confined run |
+| `BAILEY_SANDBOX_ROOT` | `private`, where the run or the one around it built a root of its own |
 | `BAILEY_SANDBOX_NET` | `isolated` when the run has a network namespace of its own with no route off the host, `broker` when its egress is held to an `--egress-proxy` broker, `host` when it shares yours |
 
 These are what let a bailey run *inside* a sandbox report what it inherited

@@ -268,3 +268,31 @@ for path in paths:
         "the bundle directory is gone after the run"
     );
 }
+
+/// The flags alone are enough: the bundle is made for the broker they ask for.
+#[test]
+fn interception_can_be_asked_for_by_flag() {
+    let Some((dir, _python)) = require_sandbox() else {
+        return;
+    };
+    let output = Command::new(env!("CARGO_BIN_EXE_bailey"))
+        .current_dir(dir.path())
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path().join("config"))
+        .env("XDG_DATA_HOME", dir.path().join("data"))
+        .args(["run", "--egress-proxy", "builtin"])
+        .args(["--http-intercept", "example.com"])
+        .args(["--http-allow", "GET example.com/docs/*"])
+        .args(["/bin/sh", "-c", "grep -c BEGIN \"$SSL_CERT_FILE\""])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let certificates = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        certificates
+            .trim()
+            .parse::<u32>()
+            .is_ok_and(|count| count > 0),
+        "{certificates}{stderr}"
+    );
+}

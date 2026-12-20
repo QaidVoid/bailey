@@ -100,6 +100,9 @@ pub struct Store {
     /// a different answer, and saying "you have not trusted this" there would be
     /// a claim bailey cannot support.
     reachable: bool,
+    /// Why the records on disk could not be read, in which case they must not
+    /// be replaced.
+    unread: Option<String>,
 }
 
 impl Default for Store {
@@ -107,6 +110,7 @@ impl Default for Store {
         Store {
             entries: BTreeMap::new(),
             reachable: true,
+            unread: None,
         }
     }
 }
@@ -157,8 +161,20 @@ impl Store {
 
     /// Read the store from an explicit path.
     pub fn load_from(path: &Path) -> Store {
-        let Ok(text) = fs::read_to_string(path) else {
-            return Store::default();
+        let unread = |reason: String| {
+            eprintln!(
+                "bailey: warning: ignoring the trust store `{}`: {reason}",
+                path.display()
+            );
+            Store {
+                unread: Some(reason),
+                ..Store::default()
+            }
+        };
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Store::default(),
+            Err(err) => return unread(err.to_string()),
         };
         match toml::from_str::<StoreFile>(&text) {
             Ok(file) => Store {
@@ -168,16 +184,9 @@ impl Store {
                     .map(|(path, digest)| (PathBuf::from(path), digest))
                     .collect(),
                 reachable: true,
+                unread: None,
             },
-            Err(err) => {
-                // Reading an unparseable store as empty would quietly drop
-                // every config the user had accepted.
-                eprintln!(
-                    "bailey: warning: ignoring the trust store `{}`: {err}",
-                    path.display()
-                );
-                Store::default()
-            }
+            Err(err) => unread(err.to_string()),
         }
     }
 
@@ -191,6 +200,13 @@ impl Store {
 
     /// Write the store to an explicit path, replacing it atomically.
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        if let Some(reason) = &self.unread {
+            return Err(format!(
+                "the trust store `{}` could not be read, and writing it would lose what it \
+                 holds: {reason}. Repair or remove it first.",
+                path.display()
+            ));
+        }
         let file = StoreFile {
             trusted: self
                 .entries
