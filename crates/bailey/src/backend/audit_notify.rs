@@ -95,10 +95,6 @@ const RESOLVE_IN_ROOT: u64 = 0x10;
 /// Every `openat2` resolve bit this build knows. A bit outside it means the
 /// kernel will interpret the path in a way this build cannot describe.
 const KNOWN_RESOLVE_BITS: u64 = 0x3f;
-/// Access-mode bits of an open flags word.
-const O_ACCMODE: u64 = 3;
-/// The read-only access mode.
-const O_RDONLY: u64 = 0;
 
 // Classic BPF opcodes and seccomp offsets, which libc does not name.
 const BPF_LD_W_ABS: u16 = 0x20;
@@ -130,8 +126,8 @@ const OBSERVED: [i64; 5] = [
 
 /// What one notification contributed to the trace.
 enum Step {
-    /// An event was built and recorded.
-    Recorded(AccessEvent),
+    /// The events of one access were built and recorded.
+    Recorded(Vec<AccessEvent>),
     /// The access counted toward `dropped`.
     Dropped,
     /// Nothing to record: a family or shape the observer does not describe.
@@ -552,11 +548,11 @@ fn supervise(handover: UnixStream, stop: UnixStream) -> Outcome {
                 // chooses an errno.
                 break;
             }
-            Step::Recorded(event) => {
+            Step::Recorded(events) => {
                 if outcome.events.len() >= MAX_EVENTS {
                     outcome.dropped += 1;
                 } else {
-                    outcome.events.push(event);
+                    outcome.events.extend(events);
                 }
             }
             Step::Dropped => outcome.dropped += 1,
@@ -663,13 +659,14 @@ fn base_directory(pid: u32, dirfd: i64) -> Option<PathBuf> {
     std::fs::read_link(link).ok()
 }
 
-/// Read or write, from an open flags word.
-fn access_of(flags: u64) -> AccessKind {
-    if flags & O_ACCMODE == O_RDONLY {
-        AccessKind::Read
-    } else {
-        AccessKind::Write
-    }
+/// The step for a file opened with `flags`.
+fn opened(flags: u64, resource: Resource, pid: u32, resolution: Resolution) -> Step {
+    let kinds = AccessKind::of_open(flags as i32).into_iter();
+    Step::Recorded(
+        kinds
+            .map(|kind| event(kind, resource.clone(), pid, resolution))
+            .collect(),
+    )
 }
 
 fn event(kind: AccessKind, resource: Resource, pid: u32, resolution: Resolution) -> AccessEvent {
@@ -743,48 +740,44 @@ fn handle_notification(reads: &mut Reads, pid: u32, nr: i64, args: [u64; 6], fir
     match nr {
         libc::SYS_execve => match resolve_path(reads, pid, args[0], AT_FDCWD, Resolve::Plain) {
             Ok((resource, resolution)) => {
-                Step::Recorded(event(AccessKind::Execute, resource, pid, resolution))
+                Step::Recorded(vec![event(AccessKind::Execute, resource, pid, resolution)])
             }
             Err(err) => failed(err),
         },
         libc::SYS_execveat => {
-            if args[3] & AT_EMPTY_PATH != 0 {
+            if args[4] & AT_EMPTY_PATH != 0 {
                 // The kernel opens the file `dirfd` names; the path argument
                 // is ignored.
                 return match base_directory_path(pid, int_arg(args[0])) {
-                    Some(path) => Step::Recorded(event(
+                    Some(path) => Step::Recorded(vec![event(
                         AccessKind::Execute,
                         Resource::Path(path),
                         pid,
                         Resolution::Userspace,
-                    )),
+                    )]),
                     None => Step::Dropped,
                 };
             }
             match resolve_path(reads, pid, args[1], int_arg(args[0]), Resolve::Plain) {
                 Ok((resource, resolution)) => {
-                    Step::Recorded(event(AccessKind::Execute, resource, pid, resolution))
+                    Step::Recorded(vec![event(AccessKind::Execute, resource, pid, resolution)])
                 }
                 Err(err) => failed(err),
             }
         }
         libc::SYS_openat => {
             match resolve_path(reads, pid, args[1], int_arg(args[0]), Resolve::Plain) {
-                Ok((resource, resolution)) => {
-                    Step::Recorded(event(access_of(args[2]), resource, pid, resolution))
-                }
+                Ok((resource, resolution)) => opened(args[2], resource, pid, resolution),
                 Err(err) => failed(err),
             }
         }
         OPEN_ARM => match resolve_path(reads, pid, args[0], AT_FDCWD, Resolve::Plain) {
-            Ok((resource, resolution)) => {
-                Step::Recorded(event(access_of(args[1]), resource, pid, resolution))
-            }
+            Ok((resource, resolution)) => opened(args[1], resource, pid, resolution),
             Err(err) => failed(err),
         },
         CREAT_ARM => match resolve_path(reads, pid, args[0], AT_FDCWD, Resolve::Plain) {
             Ok((resource, resolution)) => {
-                Step::Recorded(event(AccessKind::Write, resource, pid, resolution))
+                Step::Recorded(vec![event(AccessKind::Write, resource, pid, resolution)])
             }
             Err(err) => failed(err),
         },
@@ -800,16 +793,10 @@ fn handle_notification(reads: &mut Reads, pid: u32, nr: i64, args: [u64; 6], fir
             };
             let flags = u64::from_le_bytes(how[0..8].try_into().expect("eight bytes"));
             let resolve_bits = u64::from_le_bytes(how[16..24].try_into().expect("eight bytes"));
-            let kind = access_of(flags);
             if resolve_bits & !KNOWN_RESOLVE_BITS != 0 {
                 // The kernel will interpret the path in a way this build
                 // cannot describe.
-                return Step::Recorded(event(
-                    kind,
-                    Resource::Path(named),
-                    pid,
-                    Resolution::Unresolved,
-                ));
+                return opened(flags, Resource::Path(named), pid, Resolution::Unresolved);
             }
             let resolve = if resolve_bits & RESOLVE_IN_ROOT != 0 {
                 Resolve::InRoot
@@ -817,14 +804,12 @@ fn handle_notification(reads: &mut Reads, pid: u32, nr: i64, args: [u64; 6], fir
                 Resolve::Plain
             };
             match resolve_path(reads, pid, args[1], int_arg(args[0]), resolve) {
-                Ok((resource, resolution)) => {
-                    Step::Recorded(event(kind, resource, pid, resolution))
-                }
+                Ok((resource, resolution)) => opened(flags, resource, pid, resolution),
                 Err(err) => failed(err),
             }
         }
         libc::SYS_connect => match read_sockaddr(reads, pid, args[1], args[2]) {
-            Ok(Some((host, port))) => Step::Recorded(event(
+            Ok(Some((host, port))) => Step::Recorded(vec![event(
                 AccessKind::Connect,
                 Resource::Net {
                     host: Some(host),
@@ -832,7 +817,7 @@ fn handle_notification(reads: &mut Reads, pid: u32, nr: i64, args: [u64; 6], fir
                 },
                 pid,
                 Resolution::NotApplicable,
-            )),
+            )]),
             Ok(None) => Step::Skipped,
             Err(err) => failed(err),
         },
@@ -1130,6 +1115,38 @@ mod tests {
             });
         assert_eq!(opened.resolution, Resolution::Userspace);
         assert_eq!(opened.kind, AccessKind::Read);
+    }
+
+    /// A program executed through its descriptor is recorded by the file the
+    /// descriptor names.
+    #[test]
+    fn a_program_executed_by_descriptor_is_recorded() {
+        if !require_fallback() {
+            skip("the fallback observer is unavailable on this host");
+            return;
+        }
+        let program = Path::new("/bin/true").canonicalize().expect("a program");
+        let name = CString::new(program.to_str().expect("a utf-8 path")).expect("no NUL");
+        let outcome = supervise_child(|| unsafe {
+            let fd = libc::open(name.as_ptr(), libc::O_PATH | libc::O_CLOEXEC);
+            let arguments = [name.as_ptr(), std::ptr::null()];
+            libc::syscall(
+                libc::SYS_execveat,
+                fd,
+                c"".as_ptr(),
+                arguments.as_ptr(),
+                arguments[1..].as_ptr(),
+                libc::AT_EMPTY_PATH,
+            );
+        });
+        assert!(
+            outcome.events.iter().any(|event| {
+                event.kind == AccessKind::Execute
+                    && event.resource == Resource::Path(program.clone())
+            }),
+            "{:?}",
+            outcome.events
+        );
     }
 
     /// A relative open naming `..` cannot be placed by joining: the kernel

@@ -28,6 +28,23 @@ pub enum AccessKind {
     Bind,
 }
 
+impl AccessKind {
+    /// What opening a file with `flags` does to it. Creating a file or emptying
+    /// it is a write, whatever it is opened for.
+    pub(crate) fn of_open(flags: i32) -> Vec<Self> {
+        let mode = flags & libc::O_ACCMODE;
+        let changes = flags & (libc::O_CREAT | libc::O_TRUNC) != 0;
+        let mut kinds = Vec::with_capacity(2);
+        if mode != libc::O_WRONLY {
+            kinds.push(Self::Read);
+        }
+        if mode != libc::O_RDONLY || changes {
+            kinds.push(Self::Write);
+        }
+        kinds
+    }
+}
+
 /// How an event's path was arrived at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -130,11 +147,18 @@ pub struct Trace {
 
 impl Trace {
     /// A complete trace of `events`, with no usage recorded yet. The backend
-    /// fills `usage` in from the run's cgroup where one carried it.
-    pub fn new(events: Vec<AccessEvent>, dropped: u64) -> Self {
+    /// fills `usage` in from the run's cgroup where one carried it. A path that
+    /// is not UTF-8 text can be neither saved nor granted, and counts as
+    /// dropped.
+    pub fn new(mut events: Vec<AccessEvent>, dropped: u64) -> Self {
+        let recorded = events.len();
+        events.retain(|event| match &event.resource {
+            Resource::Path(path) => path.to_str().is_some(),
+            Resource::Net { .. } => true,
+        });
         Self {
             version: TRACE_VERSION,
-            dropped,
+            dropped: dropped + (recorded - events.len()) as u64,
             events,
             usage: None,
             observer: Observer::Ebpf,
@@ -209,6 +233,37 @@ mod tests {
         let text = serde_json::to_string(&trace).expect("a trace always serializes");
         let loaded: Trace = serde_json::from_str(&text).expect("and reads back");
         assert_eq!(loaded.usage, Some(usage));
+    }
+
+    #[test]
+    fn an_open_reads_writes_or_does_both() {
+        use AccessKind::{Read, Write};
+        for (flags, kinds) in [
+            (libc::O_RDONLY | libc::O_CLOEXEC, vec![Read]),
+            (libc::O_RDONLY | libc::O_CREAT, vec![Read, Write]),
+            (libc::O_RDONLY | libc::O_TRUNC, vec![Read, Write]),
+            (libc::O_WRONLY | libc::O_CREAT, vec![Write]),
+            (libc::O_RDWR, vec![Read, Write]),
+        ] {
+            assert_eq!(AccessKind::of_open(flags), kinds, "{flags:o}");
+        }
+    }
+
+    /// One name that is not text costs its own event and not the whole trace.
+    #[test]
+    fn a_path_that_is_not_text_counts_as_dropped() {
+        use std::os::unix::ffi::OsStrExt;
+        let event = |path: &[u8]| AccessEvent {
+            kind: AccessKind::Read,
+            resource: Resource::Path(std::ffi::OsStr::from_bytes(path).into()),
+            pid: 1,
+            timestamp_ns: 0,
+            resolution: Resolution::Absolute,
+        };
+        let trace = Trace::new(vec![event(b"/srv/caf\xe9"), event(b"/srv/cafe")], 1);
+        assert_eq!(trace.dropped, 2);
+        assert_eq!(trace.events.len(), 1);
+        assert!(serde_json::to_string(&trace).is_ok());
     }
 
     /// Forward-compatibility guard, on purpose: `Trace` has no

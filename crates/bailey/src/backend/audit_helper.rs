@@ -15,16 +15,18 @@
 //! writable. `PATH`, the binary's directory, and the environment are never
 //! consulted.
 
+use std::ffi::OsStr;
 use std::io::{self, BufReader, Read, Write};
 use std::mem::size_of;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use bailey_common::{
     ACK, AccessRecord, FAMILY_INET, FAMILY_INET6, FRAME_RECORD, FRAME_SUMMARY, HELLO, KIND_BIND,
-    KIND_CONNECT, KIND_EXECUTE, KIND_READ, KIND_WRITE, NO_CGROUP, PROTOCOL_VERSION,
+    KIND_CONNECT, KIND_EXECUTE, NO_CGROUP, PROTOCOL_VERSION,
 };
 
 use crate::backend::enforce::{Exit, Outcome, Reach, RunHandle, describe_duration};
@@ -297,7 +299,10 @@ fn read_frames(stream: &mut impl Read) -> (Trace, bool) {
                 // Read rather than cast: the buffer is a `Vec<u8>`, whose
                 // alignment is one, and casting asserts the record's own.
                 let record: AccessRecord = bytemuck::pod_read_unaligned(&record_buf);
-                events.push(to_event(&record));
+                match usize::from(record.path_len) + 1 >= record.path.len() {
+                    true => dropped += 1,
+                    false => events.extend(to_events(&record)),
+                }
             }
             FRAME_SUMMARY => {
                 let mut lost = [0u8; 8];
@@ -338,18 +343,16 @@ pub(crate) fn no_helper_error(candidates: &[HelperCandidate]) -> String {
     )
 }
 
-fn to_event(record: &AccessRecord) -> AccessEvent {
-    let kind = match record.kind {
-        KIND_READ => AccessKind::Read,
-        KIND_WRITE => AccessKind::Write,
-        KIND_EXECUTE => AccessKind::Execute,
-        KIND_CONNECT => AccessKind::Connect,
-        KIND_BIND => AccessKind::Bind,
-        _ => AccessKind::Read,
+fn to_events(record: &AccessRecord) -> Vec<AccessEvent> {
+    let kinds = match record.kind {
+        KIND_EXECUTE => vec![AccessKind::Execute],
+        KIND_CONNECT => vec![AccessKind::Connect],
+        KIND_BIND => vec![AccessKind::Bind],
+        _ => AccessKind::of_open(record.flags as i32),
     };
 
-    let (resource, resolution) = match kind {
-        AccessKind::Connect | AccessKind::Bind => {
+    let (resource, resolution) = match record.kind {
+        KIND_CONNECT | KIND_BIND => {
             let host = match record.family {
                 FAMILY_INET => {
                     let mut octets = [0u8; 4];
@@ -369,9 +372,7 @@ fn to_event(record: &AccessRecord) -> AccessEvent {
         }
         _ => {
             let len = (record.path_len as usize).min(record.path.len());
-            let raw = String::from_utf8_lossy(&record.path[..len]);
-            let raw = raw.trim_end_matches('\0');
-            let path = PathBuf::from(raw);
+            let path = PathBuf::from(OsStr::from_bytes(&record.path[..len]));
             if path.is_absolute() {
                 (Resource::Path(path), Resolution::Absolute)
             } else {
@@ -383,13 +384,16 @@ fn to_event(record: &AccessRecord) -> AccessEvent {
         }
     };
 
-    AccessEvent {
-        kind,
-        resource,
-        pid: record.pid,
-        timestamp_ns: record.timestamp_ns,
-        resolution,
-    }
+    kinds
+        .into_iter()
+        .map(|kind| AccessEvent {
+            kind,
+            resource: resource.clone(),
+            pid: record.pid,
+            timestamp_ns: record.timestamp_ns,
+            resolution,
+        })
+        .collect()
 }
 
 /// Resolve a relative path against the accessing process's directory.
@@ -505,6 +509,29 @@ mod tests {
         let pid = run.pid();
         assert!(record(recorder("printf wrong"), run).is_err());
         assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    }
+
+    /// The kernel cuts a path that does not fit its record, and a cut path names
+    /// another file.
+    #[test]
+    fn a_path_cut_short_counts_as_dropped() {
+        let record = |length: usize| {
+            let mut record = AccessRecord::empty();
+            record.path[..length].fill(b'/');
+            record.path_len = length as u16;
+            record.flags = libc::O_RDWR as u32;
+            let mut frame = vec![FRAME_RECORD];
+            frame.extend(bytemuck::bytes_of(&record));
+            frame
+        };
+        let mut stream = [record(9), record(bailey_common::PATH_LEN - 1)].concat();
+        stream.push(FRAME_SUMMARY);
+        stream.extend(0u64.to_le_bytes());
+        let (trace, complete) = read_frames(&mut stream.as_slice());
+        assert!(complete);
+        assert_eq!(trace.dropped, 1);
+        let kinds: Vec<_> = trace.events.iter().map(|event| event.kind).collect();
+        assert_eq!(kinds, [AccessKind::Read, AccessKind::Write]);
     }
 
     #[test]
