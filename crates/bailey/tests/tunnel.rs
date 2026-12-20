@@ -3602,3 +3602,79 @@ server.shutdown()
 "#
     .to_string()
 }
+
+/// Read from `stream` until what arrived ends with `end`.
+fn read_until(stream: &mut TcpStream, end: &[u8]) -> String {
+    let mut seen = Vec::new();
+    let mut byte = [0u8; 1];
+    while !seen.ends_with(end) && matches!(stream.read(&mut byte), Ok(1)) {
+        seen.push(byte[0]);
+    }
+    String::from_utf8_lossy(&seen).into_owned()
+}
+
+/// A client that waits to be told to go on is told, and only once its request
+/// was allowed and its host answered.
+#[test]
+fn a_client_that_waits_before_its_body_is_told_to_go_on() {
+    let Some(host) = host_address() else {
+        common::skip("needs a non-loopback address of this host");
+        return;
+    };
+    let upstream = TcpListener::bind(("0.0.0.0", 0)).unwrap();
+    let port = upstream.local_addr().unwrap().port();
+    let served = std::thread::spawn(move || {
+        let (mut stream, _) = upstream.accept().unwrap();
+        let request = read_until(&mut stream, b"\r\n\r\nx");
+        stream
+            .write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+        request
+    });
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let config = config_with(&[address_rule(&host.to_string(), port)], &[]);
+    let _child = spawn_broker(&config, &listener);
+
+    let mut client = client_of(&listener);
+    let head = format!(
+        "POST http://{host}:{port}/upload HTTP/1.1\r\nHost: {host}:{port}\r\n\
+         Expect: 100-continue\r\nContent-Length: 1\r\n\r\n"
+    );
+    client.write_all(head.as_bytes()).unwrap();
+    assert_eq!(
+        read_until(&mut client, b"\r\n\r\n"),
+        "HTTP/1.1 100 Continue\r\n\r\n"
+    );
+    client.write_all(b"x").unwrap();
+    let answer = read_until(&mut client, b"\r\n\r\n");
+    assert!(answer.starts_with("HTTP/1.1 201"), "{answer}");
+    let forwarded = served.join().unwrap();
+    assert!(!forwarded.contains("Expect"), "{forwarded}");
+}
+
+/// A host that does not answer is said to the client and the log.
+#[test]
+fn an_unreachable_host_is_answered_and_recorded() {
+    let Some(host) = host_address() else {
+        common::skip("needs a non-loopback address of this host");
+        return;
+    };
+    let port = {
+        let held = TcpListener::bind(("0.0.0.0", 0)).unwrap();
+        held.local_addr().unwrap().port()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let allow = [address_rule(&host.to_string(), port)];
+    let config = config_with_log(&allow, &[], &[], true);
+    let _child = spawn_broker_with_log(&config, &listener, &log);
+
+    let request =
+        format!("GET http://{host}:{port}/offline HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n");
+    let (status, reason) = refused(client_of(&listener), &request);
+    assert!(status.starts_with("HTTP/1.1 502"), "{status}");
+    assert!(reason.contains(&host.to_string()), "{reason}");
+    let recorded = std::fs::read_to_string(&log).unwrap();
+    assert!(recorded.contains("/offline"), "{recorded}");
+}

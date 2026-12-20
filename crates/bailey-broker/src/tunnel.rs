@@ -44,6 +44,9 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// deliberately generous while the dial and the handshake stay tight.
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// What a client that asked to be told is told before it sends its body.
+const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+
 /// The authority a CONNECT named, with the default port applied.
 struct ConnectRequest {
     host: String,
@@ -205,19 +208,18 @@ fn serve(
     // through this one gets a closed connection, and costs the broker
     // neither a DNS query nor an upstream dial.
     write_answer(&mut client, "200 Connection established", "")?;
-    let hello = read_client_hello(&mut client)?;
-    if !hello_names_authority(&hello, host) {
-        record_refused(
-            audit,
-            "CONNECT",
-            host,
-            request.port,
-            "",
-            "the ClientHello named another host",
-            "",
-        );
+    let greeting = read_client_hello(&mut client);
+    let refusal = match &greeting {
+        Ok(hello) if names_authority(hello.server_name.as_deref(), host) => None,
+        Ok(_) => Some("the ClientHello named another host".to_owned()),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => Some(error.to_string()),
+        Err(_) => None,
+    };
+    if let Some(reason) = refusal {
+        record_refused(audit, "CONNECT", host, request.port, "", &reason, "");
         return Ok(());
     }
+    let hello = greeting?.records;
 
     // An intercepted host is terminated, not spliced: the broker holds the
     // run's CA, answers the target's TLS itself, and opens the upstream TLS
@@ -229,19 +231,11 @@ fn serve(
 
     // One resolution, after the ACL and the SNI agree. The addresses it
     // returns are filtered, and the first survivor is dialled; the name is
-    // never resolved again.
-    let addresses = (host, request.port).to_socket_addrs()?;
-    let checked = addresses
-        .map(|address| address.ip())
-        .find(|ip| is_dialable(*ip));
-    let Some(ip) = checked else {
-        // A name that resolves only to addresses the broker refuses ends
-        // the tunnel.
+    // never resolved again. The client was answered already, so a host that
+    // cannot be reached ends the tunnel.
+    let Ok(mut upstream) = dial(host, request.port) else {
         return Ok(());
     };
-    let address = std::net::SocketAddr::new(ip, request.port);
-    let mut upstream = TcpStream::connect_timeout(&address, DIAL_TIMEOUT)?;
-    upstream.set_nodelay(true).ok();
     upstream.set_read_timeout(None).ok();
     client.set_read_timeout(None).ok();
 
@@ -279,11 +273,11 @@ fn terminate(
         .map_err(|error| io::Error::other(format!("the target's TLS: {error}")))?;
     // The ClientHello left the socket before the SNI check; the session
     // takes it as its first record.
-    if conn.read_tls(&mut &hello[..]).is_err() {
-        return Ok(());
-    }
-    if conn.process_new_packets().is_err() {
-        return Ok(());
+    let mut hello = &hello[..];
+    while !hello.is_empty() {
+        if conn.read_tls(&mut hello).is_err() || conn.process_new_packets().is_err() {
+            return Ok(());
+        }
     }
     let mut client_tls = StreamOwned::new(conn, client);
 
@@ -407,42 +401,23 @@ fn terminate(
             head.attach_header(name, &value);
         }
 
-        // Upstream TLS with the host's roots, `http/1.1` offered alone,
-        // the certificate verified for the CONNECT name. The
-        // dial happens per request, after the request passed.
-        let addresses = (host, port).to_socket_addrs()?;
-        let Some(ip) = addresses
-            .map(|address| address.ip())
-            .find(|ip| is_dialable(*ip))
-        else {
-            // A name that resolves only to addresses the broker refuses
-            // ends the tunnel. The request passed, and got no answer.
-            record_pending(audit, &mut pending, host, port, true);
-            break;
+        // The dial happens per request, after the request passed.
+        let opened = dial(host, port).and_then(|upstream| {
+            open_tls(host, upstream)
+                .map_err(|error| Unreachable::new("the TLS session with", host, &error))
+        });
+        let mut upstream_tls = match opened {
+            Ok(upstream) => upstream,
+            Err(unreachable) => {
+                record_pending(audit, &mut pending, host, port, true);
+                unreachable.answer(&mut client_tls)?;
+                break;
+            }
         };
-        let upstream =
-            TcpStream::connect_timeout(&std::net::SocketAddr::new(ip, port), DIAL_TIMEOUT)?;
-        upstream.set_nodelay(true).ok();
-        let client_config = crate::tls::upstream_config()
-            .map_err(|error| io::Error::other(format!("the host's trust roots: {error}")))?;
-        let name = if let Ok(ip) = host.parse::<IpAddr>() {
-            ServerName::IpAddress(ip.into())
-        } else {
-            ServerName::try_from(host.to_string())
-                .map_err(|_| io::Error::other("the CONNECT host is not a TLS name"))?
-        };
-        let conn = ClientConnection::new(client_config, name)
-            .map_err(|error| io::Error::other(format!("the upstream TLS: {error}")))?;
-        let mut upstream_tls = StreamOwned::new(conn, upstream);
-        upstream_tls.sock.set_write_timeout(Some(DIAL_TIMEOUT))?;
-        upstream_tls.sock.set_read_timeout(Some(DIAL_TIMEOUT))?;
-        // The handshake runs under the dial timeout, driven to completion
-        // here rather than riding the first request byte, and the exchange
-        // then gets the response window for its reads.
-        while upstream_tls.conn.is_handshaking() {
-            upstream_tls.conn.complete_io(&mut upstream_tls.sock)?;
+        if head.take_expectation() {
+            client_tls.write_all(CONTINUE)?;
+            client_tls.flush()?;
         }
-        upstream_tls.sock.set_read_timeout(Some(RESPONSE_TIMEOUT))?;
 
         // The serialised head, then the body under its own framing: a
         // chunked body is re-encoded without its extensions, a length body
@@ -541,7 +516,7 @@ fn serve_cleartext(
             Some(head) => request::parse_checked(&head, request::Form::Absolute),
             None => request::read_request(&mut client, request::Form::Absolute),
         };
-        let head = match head {
+        let mut head = match head {
             Ok(head) => head,
             // The client is done, or idling past the head timeout on a
             // keep-alive connection; neither is a request to refuse.
@@ -696,19 +671,17 @@ fn serve_cleartext(
 
         // The upstream connection, resolved and dialled only after the
         // request passed.
-        let addresses = (host.as_str(), port).to_socket_addrs()?;
-        let Some(ip) = addresses
-            .map(|address| address.ip())
-            .find(|ip| is_dialable(*ip))
-        else {
-            // A name that resolves only to addresses the broker refuses
-            // ends the connection. The request passed, and got no answer.
-            record_pending(audit, &mut pending, &host, port, false);
-            break;
+        let mut upstream = match dial(&host, port) {
+            Ok(upstream) => upstream,
+            Err(unreachable) => {
+                record_pending(audit, &mut pending, &host, port, false);
+                unreachable.answer(&mut client)?;
+                break;
+            }
         };
-        let mut upstream =
-            TcpStream::connect_timeout(&std::net::SocketAddr::new(ip, port), DIAL_TIMEOUT)?;
-        upstream.set_nodelay(true).ok();
+        if head.take_expectation() {
+            client.write_all(CONTINUE)?;
+        }
         upstream.set_write_timeout(Some(DIAL_TIMEOUT))?;
         upstream.set_read_timeout(Some(RESPONSE_TIMEOUT))?;
 
@@ -929,30 +902,16 @@ fn parse_connect(head: &str) -> io::Result<Option<ConnectRequest>> {
             "the request is not HTTP/1.0 or HTTP/1.1",
         ));
     }
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((host, port)) => {
-            let Ok(port) = port.parse::<u16>() else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "the CONNECT port is not a port",
-                ));
-            };
-            (host.to_string(), port)
-        }
-        None => {
-            if authority.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "the CONNECT authority is missing",
-                ));
-            }
-            // No port: the CONNECT default.
-            (authority.to_string(), 443)
-        }
+    let invalid = |reason| io::Error::new(io::ErrorKind::InvalidData, reason);
+    let (host, port) = request::split_authority(authority)
+        .ok_or_else(|| invalid("the CONNECT host is not a name"))?;
+    let port = match port {
+        Some(port) => port
+            .parse()
+            .map_err(|_| invalid("the CONNECT port is not a port"))?,
+        None => 443,
     };
-    let host = request_host(&host).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "the CONNECT host is not a name")
-    })?;
+    let host = request_host(host).ok_or_else(|| invalid("the CONNECT host is not a name"))?;
     Ok(Some(ConnectRequest { host, port }))
 }
 
@@ -970,30 +929,70 @@ fn write_answer(client: &mut impl Write, status: &str, body: &str) -> io::Result
     client.flush()
 }
 
-/// Read the client's first TLS record, the ClientHello, whole.
-///
-/// The tunnel was granted on the CONNECT authority and the client is
-/// expected to start TLS at once; anything that is not one complete record
-/// inside the bound ends the read with an error, and the connection with it.
-fn read_client_hello(client: &mut TcpStream) -> io::Result<Vec<u8>> {
-    let mut header = [0u8; 5];
-    read_exact_bounded(client, &mut header)?;
-    let length = u16::from_be_bytes([header[3], header[4]]) as usize;
-    if length > MAX_CLIENT_HELLO - header.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "the ClientHello exceeds the record bound",
-        ));
-    }
-    let mut record = Vec::with_capacity(header.len() + length);
-    record.extend_from_slice(&header);
-    let mut body = vec![0u8; length];
-    read_exact_bounded(client, &mut body)?;
-    record.extend_from_slice(&body);
-    Ok(record)
+/// The ClientHello a tunnel began with.
+struct Greeting {
+    /// The TLS records as they arrived, which go on byte for byte.
+    records: Vec<u8>,
+    /// The server the client named, when it named one.
+    server_name: Option<String>,
 }
 
-fn read_exact_bounded(client: &mut TcpStream, buffer: &mut [u8]) -> io::Result<()> {
+/// Read the client's ClientHello whole, over as many TLS records as it takes.
+///
+/// The tunnel was granted on the CONNECT authority and the client is
+/// expected to start TLS at once. Anything that is not one complete and
+/// well-formed ClientHello inside the bound is an error, and ends the
+/// connection: what cannot be read cannot be checked.
+fn read_client_hello(client: &mut impl Read) -> io::Result<Greeting> {
+    let malformed = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the tunnel did not begin with a TLS ClientHello",
+        )
+    };
+    let mut records = Vec::new();
+    let mut message = Vec::new();
+    loop {
+        let mut header = [0u8; 5];
+        read_exact_bounded(client, &mut header)?;
+        let length = u16::from_be_bytes([header[3], header[4]]) as usize;
+        if header[0] != 0x16 || length == 0 {
+            return Err(malformed());
+        }
+        if records.len() + header.len() + length > MAX_CLIENT_HELLO {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the ClientHello exceeds the record bound",
+            ));
+        }
+        let mut payload = vec![0u8; length];
+        read_exact_bounded(client, &mut payload)?;
+        records.extend_from_slice(&header);
+        records.extend_from_slice(&payload);
+        message.extend_from_slice(&payload);
+
+        if message[0] != 0x01 {
+            return Err(malformed());
+        }
+        let Some(&[a, b, c]) = message.get(1..4) else {
+            continue;
+        };
+        let end = 4 + u32::from_be_bytes([0, a, b, c]) as usize;
+        if message.len() < end {
+            continue;
+        }
+        if message.len() > end {
+            return Err(malformed());
+        }
+        let server_name = hello_server_name(&message[4..]).ok_or_else(malformed)?;
+        return Ok(Greeting {
+            records,
+            server_name,
+        });
+    }
+}
+
+fn read_exact_bounded(client: &mut impl Read, buffer: &mut [u8]) -> io::Result<()> {
     let mut filled = 0;
     while filled < buffer.len() {
         let read = client.read(&mut buffer[filled..])?;
@@ -1008,95 +1007,135 @@ fn read_exact_bounded(client: &mut TcpStream, buffer: &mut [u8]) -> io::Result<(
     Ok(())
 }
 
-/// Whether the ClientHello may open the tunnel the CONNECT asked for.
+/// Whether a ClientHello may open the tunnel the CONNECT asked for.
 ///
 /// A hello that names a host must name the CONNECT's own: a target that
 /// fronts another host through a granted one gets nothing. A hello that
 /// names no host is not a mismatch, because the authority the CONNECT
 /// carried is what passed the ACL, and plenty of clients send no name at
 /// all.
-fn hello_names_authority(hello: &[u8], host: &str) -> bool {
-    match hello_server_name(hello) {
-        Some(name) => name.eq_ignore_ascii_case(host),
-        None => true,
+fn names_authority(server_name: Option<&str>, host: &str) -> bool {
+    server_name.is_none_or(|name| name.eq_ignore_ascii_case(host))
+}
+
+/// Take `count` bytes off the front of `input`.
+fn take<'a>(input: &mut &'a [u8], count: usize) -> Option<&'a [u8]> {
+    let (taken, rest) = input.split_at_checked(count)?;
+    *input = rest;
+    Some(taken)
+}
+
+/// Take a value that follows its own length, which is `width` bytes long.
+fn take_prefixed<'a>(input: &mut &'a [u8], width: usize) -> Option<&'a [u8]> {
+    let length = take(input, width)?
+        .iter()
+        .fold(0, |length, byte| length << 8 | *byte as usize);
+    take(input, length)
+}
+
+/// The server name in the body of a ClientHello, if it carries one of the
+/// `host_name` type. `None` for a body that is not well-formed throughout.
+fn hello_server_name(mut body: &[u8]) -> Option<Option<String>> {
+    const VERSION_AND_RANDOM: usize = 34;
+    take(&mut body, VERSION_AND_RANDOM)?;
+    take_prefixed(&mut body, 1)?;
+    take_prefixed(&mut body, 2)?;
+    take_prefixed(&mut body, 1)?;
+    if body.is_empty() {
+        return Some(None);
+    }
+    let mut extensions = take_prefixed(&mut body, 2)?;
+    if !body.is_empty() {
+        return None;
+    }
+    let mut named = None;
+    while !extensions.is_empty() {
+        let kind = take(&mut extensions, 2)?;
+        let mut value = take_prefixed(&mut extensions, 2)?;
+        if kind != [0, 0] {
+            continue;
+        }
+        let mut entries = take_prefixed(&mut value, 2)?;
+        if !value.is_empty() || named.is_some() {
+            return None;
+        }
+        while !entries.is_empty() {
+            let of_host = take(&mut entries, 1)? == [0];
+            let name = take_prefixed(&mut entries, 2)?;
+            if of_host && named.is_none() {
+                named = Some(String::from_utf8(name.to_vec()).ok()?);
+            }
+        }
+    }
+    Some(named)
+}
+
+/// Why an allowed request got no answer from its host, as the client is told.
+struct Unreachable {
+    status: &'static str,
+    reason: String,
+}
+
+impl Unreachable {
+    fn new(step: &str, host: &str, error: &io::Error) -> Self {
+        let status = match error.kind() {
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => "504 Gateway Timeout",
+            _ => "502 Bad Gateway",
+        };
+        Self {
+            status,
+            reason: format!("{step} {host} failed: {error}"),
+        }
+    }
+
+    fn answer(&self, client: &mut impl Write) -> io::Result<()> {
+        write_answer(client, self.status, &format!("bailey: {}\r\n", self.reason))
     }
 }
 
-/// The server name the ClientHello carries, if it is a well-formed TLS
-/// ClientHello with a name of the `host_name` type.
+/// Resolve `host` once and connect to its first address the broker serves.
+fn dial(host: &str, port: u16) -> Result<TcpStream, Unreachable> {
+    let address = (host, port)
+        .to_socket_addrs()
+        .map_err(|error| Unreachable::new("resolving", host, &error))?
+        .find(|address| is_dialable(address.ip()))
+        .ok_or_else(|| Unreachable {
+            status: "502 Bad Gateway",
+            reason: format!("{host} resolves to no address the broker connects to"),
+        })?;
+    let upstream = TcpStream::connect_timeout(&address, DIAL_TIMEOUT)
+        .map_err(|error| Unreachable::new("connecting to", host, &error))?;
+    upstream.set_nodelay(true).ok();
+    Ok(upstream)
+}
+
+/// Open the TLS session to an intercepted host, with the host's own trust
+/// roots, `http/1.1` offered alone, and the certificate verified for the name
+/// the CONNECT gave.
 ///
-/// The parse is bounds-checked throughout and answers `None` for anything
-/// it does not recognise: whatever a real TLS stack would reject, this
-/// closes before anything is resolved or dialled.
-fn hello_server_name(hello: &[u8]) -> Option<String> {
-    // Record header: content type, legacy version, length.
-    if hello.len() < 5 || hello[0] != 0x16 {
-        return None;
+/// The handshake runs under the dial timeout, and the exchange after it gets
+/// the response window for its reads.
+fn open_tls(
+    host: &str,
+    upstream: TcpStream,
+) -> io::Result<StreamOwned<ClientConnection, TcpStream>> {
+    let client_config = crate::tls::upstream_config()
+        .map_err(|error| io::Error::other(format!("the host's trust roots: {error}")))?;
+    let name = if let Ok(ip) = host.parse::<IpAddr>() {
+        ServerName::IpAddress(ip.into())
+    } else {
+        ServerName::try_from(host.to_string())
+            .map_err(|_| io::Error::other("the CONNECT host is not a TLS name"))?
+    };
+    let conn = ClientConnection::new(client_config, name).map_err(io::Error::other)?;
+    let mut upstream = StreamOwned::new(conn, upstream);
+    upstream.sock.set_write_timeout(Some(DIAL_TIMEOUT))?;
+    upstream.sock.set_read_timeout(Some(DIAL_TIMEOUT))?;
+    while upstream.conn.is_handshaking() {
+        upstream.conn.complete_io(&mut upstream.sock)?;
     }
-    let length = u16::from_be_bytes([hello[3], hello[4]]) as usize;
-    let end = 5usize.checked_add(length)?;
-    if hello.len() < end {
-        return None;
-    }
-    let message = &hello[5..end];
-    // Handshake header: type 1 is ClientHello.
-    if message.len() < 4 || message[0] != 0x01 {
-        return None;
-    }
-    let body_length =
-        (message[1] as usize) << 16 | (message[2] as usize) << 8 | message[3] as usize;
-    let body_end = 4usize.checked_add(body_length)?;
-    if message.len() < body_end {
-        return None;
-    }
-    let mut body = &message[4..body_end];
-    // Version (2), random (32), then the session id, cipher suites and
-    // compression methods, each length-prefixed.
-    body = body.get(34..)?;
-    let session_length = *body.first()? as usize;
-    body = body.get(1 + session_length..)?;
-    let suites_length = u16::from_be_bytes(body.get(0..2)?.try_into().ok()?) as usize;
-    body = body.get(2 + suites_length..)?;
-    let compression_length = *body.first()? as usize;
-    body = body.get(1 + compression_length..)?;
-    // Extensions, when the ClientHello carries any.
-    if body.is_empty() {
-        return None;
-    }
-    let extensions_length = u16::from_be_bytes(body.get(0..2)?.try_into().ok()?) as usize;
-    body = body.get(2..)?;
-    if body.len() < extensions_length {
-        return None;
-    }
-    let mut extensions = &body[..extensions_length];
-    while !extensions.is_empty() {
-        if extensions.len() < 4 {
-            return None;
-        }
-        let kind = u16::from_be_bytes([extensions[0], extensions[1]]);
-        let length = u16::from_be_bytes([extensions[2], extensions[3]]) as usize;
-        let value = extensions.get(4..4 + length)?;
-        if kind == 0x0000 {
-            // server_name: a list of (type, name) entries.
-            let list_length = u16::from_be_bytes(value.get(0..2)?.try_into().ok()?) as usize;
-            let mut entries = value.get(2..2 + list_length)?;
-            while !entries.is_empty() {
-                if entries.len() < 3 {
-                    return None;
-                }
-                let name_type = entries[0];
-                let name_length = u16::from_be_bytes([entries[1], entries[2]]) as usize;
-                let name = entries.get(3..3 + name_length)?;
-                if name_type == 0x00 {
-                    return Some(String::from_utf8_lossy(name).into_owned());
-                }
-                entries = &entries[3 + name_length..];
-            }
-            return None;
-        }
-        extensions = &extensions[4 + length..];
-    }
-    None
+    upstream.sock.set_read_timeout(Some(RESPONSE_TIMEOUT))?;
+    Ok(upstream)
 }
 
 /// Whether the broker may dial this address.
@@ -1174,7 +1213,7 @@ mod tests {
     use super::*;
 
     /// A minimal well-formed ClientHello record carrying the given
-    /// extensions, shaped the way [`hello_server_name`] reads one.
+    /// extensions, shaped the way [`read_client_hello`] reads one.
     fn client_hello(extensions: &[u8]) -> Vec<u8> {
         let mut body = Vec::new();
         body.extend_from_slice(&[0x03, 0x03]);
@@ -1215,13 +1254,57 @@ mod tests {
         vec![0xff, 0xff, 0x00, 0x02, 0x01, 0x02]
     }
 
+    fn named(records: &[u8]) -> io::Result<Option<String>> {
+        read_client_hello(&mut &records[..]).map(|hello| hello.server_name)
+    }
+
+    /// The records of one hello, cut so that no record holds more than `size`
+    /// bytes of it.
+    fn split_records(record: &[u8], size: usize) -> Vec<u8> {
+        record[5..]
+            .chunks(size)
+            .flat_map(|part| {
+                let length = (part.len() as u16).to_be_bytes();
+                [&[0x16, 0x03, 0x01], &length[..], part].concat()
+            })
+            .collect()
+    }
+
     #[test]
     fn a_hello_without_a_name_is_not_a_mismatch() {
-        assert!(hello_names_authority(&client_hello(&[]), "example.com"));
-        assert!(hello_names_authority(
-            &client_hello(&other_extension()),
-            "example.com"
-        ));
+        assert_eq!(named(&client_hello(&[])).unwrap(), None);
+        assert_eq!(named(&client_hello(&other_extension())).unwrap(), None);
+        assert!(names_authority(None, "example.com"));
+    }
+
+    #[test]
+    fn a_name_is_found_however_the_hello_is_cut() {
+        let whole = client_hello(&[other_extension(), server_name("example.com")].concat());
+        for size in [1, 3, 40, whole.len()] {
+            let records = split_records(&whole, size);
+            let hello = read_client_hello(&mut &records[..]).unwrap();
+            assert_eq!(hello.server_name.as_deref(), Some("example.com"));
+            assert_eq!(hello.records, records);
+        }
+    }
+
+    /// A greeting that cannot be read whole says nothing about the server it
+    /// names, so it is no better than one that names another.
+    #[test]
+    fn a_hello_that_is_not_whole_and_well_formed_is_refused() {
+        let whole = client_hello(&server_name("example.com"));
+        for end in 0..whole.len() {
+            assert!(named(&whole[..end]).is_err(), "cut at {end}");
+        }
+        let mut short_message = whole.clone();
+        short_message[8] -= 1;
+        let mut short_extensions = whole.clone();
+        let at = whole.len() - server_name("example.com").len() - 1;
+        short_extensions[at] -= 1;
+        let twice = client_hello(&[server_name("a.example"), server_name("b.example")].concat());
+        for hello in [&short_message, &short_extensions, &twice] {
+            assert_eq!(named(hello).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        }
     }
 
     /// The whole IPv4 multicast range is refused, not only 224: a rule
@@ -1249,16 +1332,31 @@ mod tests {
     }
 
     #[test]
-    fn a_hello_naming_the_authority_agrees() {
-        let hello = client_hello(&server_name("example.com"));
-        assert!(hello_names_authority(&hello, "example.com"));
-        let hello = client_hello(&server_name("EXAMPLE.com"));
-        assert!(hello_names_authority(&hello, "example.com"));
+    fn a_hello_agrees_only_when_it_names_the_authority() {
+        assert!(names_authority(Some("EXAMPLE.com"), "example.com"));
+        assert!(!names_authority(Some("other.example"), "example.com"));
     }
 
     #[test]
-    fn a_hello_naming_another_host_is_a_mismatch() {
-        let hello = client_hello(&server_name("other.example"));
-        assert!(!hello_names_authority(&hello, "example.com"));
+    fn a_bracketed_address_is_the_address() {
+        for (authority, host, port) in [
+            ("[2001:db8::5]:8443", "2001:db8::5", 8443),
+            ("[2001:DB8::5]", "2001:db8::5", 443),
+            ("example.com", "example.com", 443),
+        ] {
+            let head = format!("CONNECT {authority} HTTP/1.1\r\n\r\n");
+            let request = parse_connect(&head).unwrap().unwrap();
+            assert_eq!((request.host.as_str(), request.port), (host, port));
+        }
+        for authority in [
+            "2001:db8::5",
+            "[2001:db8::5",
+            "[]:443",
+            "[::1]x:443",
+            ":443",
+        ] {
+            let head = format!("CONNECT {authority} HTTP/1.1\r\n\r\n");
+            assert!(parse_connect(&head).is_err(), "{authority}");
+        }
     }
 }

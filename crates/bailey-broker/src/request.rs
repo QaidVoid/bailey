@@ -118,6 +118,19 @@ impl RequestHead {
             .push((name.to_owned(), value.as_bytes().to_vec()));
     }
 
+    /// Take the client's wish to be told to go on before it sends its body.
+    /// The broker answers it, so it does not travel. Whether there is
+    /// anything to answer: a request of HTTP/1.0 or without a body waits for
+    /// nothing.
+    pub fn take_expectation(&mut self) -> bool {
+        let before = self.headers.len();
+        self.headers.retain(|(name, value)| {
+            !(name.eq_ignore_ascii_case("expect")
+                && value.trim_ascii().eq_ignore_ascii_case(b"100-continue"))
+        });
+        self.headers.len() < before && self.version == 1 && self.body != Body::None
+    }
+
     /// The forwarded request head: the checked line, a `Host` generated
     /// from the checked authority, the kept headers, and the framing the
     /// broker writes itself.
@@ -130,6 +143,11 @@ impl RequestHead {
             )
             .as_bytes(),
         );
+        let host = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.to_owned()
+        };
         // The default port may be omitted; anything else names itself.
         if port == default_port {
             out.extend_from_slice(format!("Host: {host}\r\n").as_bytes());
@@ -173,15 +191,12 @@ impl RequestHead {
         if value.contains('@') {
             return Err(RequestError::Header("the Host authority carries userinfo"));
         }
-        let (name, port) = match value.rsplit_once(':') {
-            Some((name, port)) => {
-                let Ok(port) = port.parse::<u16>() else {
-                    return Err(RequestError::Header("the Host port is not a port"));
-                };
-                (name, Some(port))
-            }
-            None => (value.as_str(), None),
-        };
+        let (name, port) =
+            split_authority(&value).ok_or(RequestError::Header("the Host is not a host"))?;
+        let port = port
+            .map(str::parse::<u16>)
+            .transpose()
+            .map_err(|_| RequestError::Header("the Host port is not a port"))?;
         if !name.eq_ignore_ascii_case(expected_host) {
             return Err(RequestError::Header(
                 "the Host does not agree with the request's authority",
@@ -404,6 +419,26 @@ fn parse_request(head: &str, form: Form) -> Result<RequestHead, RequestError> {
     })
 }
 
+/// Split an authority into its host and, when it names one, its port. An IPv6
+/// address loses the brackets that keep it apart from the port, and one
+/// without them is no authority.
+pub(crate) fn split_authority(authority: &str) -> Option<(&str, Option<&str>)> {
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let (host, rest) = rest.split_once(']')?;
+        match rest {
+            "" => (host, None),
+            _ => (host, Some(rest.strip_prefix(':')?)),
+        }
+    } else {
+        match authority.split_once(':') {
+            Some((host, port)) if !port.contains(':') => (host, Some(port)),
+            Some(_) => return None,
+            None => (authority, None),
+        }
+    };
+    (!host.is_empty()).then_some((host, port))
+}
+
 /// Split an absolute-form target into the authority it names, host and
 /// port with the default applied, and the origin-form target forwarded in
 /// its place. A target that names no path names the root; a query with no
@@ -424,27 +459,8 @@ fn split_absolute(target: &str) -> Result<(&str, u16, String), RequestError> {
     if authority.contains('@') {
         return Err(RequestError::Line("the request-target carries userinfo"));
     }
-    let (host, port) = if authority.starts_with('[') {
-        // A bracketed literal keeps its brackets: they belong to the name
-        // the `Host` is regenerated with and the address is dialled by.
-        let Some(end) = authority.find(']') else {
-            return Err(RequestError::Line("the request-target host is not a host"));
-        };
-        if end == 1 {
-            return Err(RequestError::Line("the request-target host is not a host"));
-        }
-        (&authority[..=end], authority[end + 1..].strip_prefix(':'))
-    } else {
-        match authority.rsplit_once(':') {
-            Some((host, port)) => (host, Some(port)),
-            None => (authority, None),
-        }
-    };
-    if host.is_empty() {
-        return Err(RequestError::Line(
-            "the request-target carries no authority",
-        ));
-    }
+    let (host, port) = split_authority(authority)
+        .ok_or(RequestError::Line("the request-target host is not a host"))?;
     let port = match port {
         None => 80,
         Some("") => return Err(RequestError::Line("the request-target port is not a port")),
@@ -855,12 +871,14 @@ mod tests {
             "GET / HTTP/1.1\r\nHost: example.com:8080\r\n\r\n"
         );
 
-        // An IPv6 literal keeps its brackets, in the authority and in the
+        // An IPv6 literal loses its brackets in the authority, not in the
         // `Host` agreement.
         let mut reader = "GET http://[::1]:8080/x HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n".as_bytes();
         let head = read_request(&mut reader, Form::Absolute).unwrap();
-        assert_eq!(head.authority, Some(("[::1]".to_owned(), 8080)));
-        head.check_host("[::1]", 8080, 80).unwrap();
+        assert_eq!(head.authority, Some(("::1".to_owned(), 8080)));
+        head.check_host("::1", 8080, 80).unwrap();
+        let forwarded = String::from_utf8(head.serialise("::1", 8080, 80)).unwrap();
+        assert!(forwarded.contains("Host: [::1]:8080\r\n"), "{forwarded}");
     }
 
     /// Absolute-form targets that fail the authority checks are refused,

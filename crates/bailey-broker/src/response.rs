@@ -188,13 +188,26 @@ pub fn read_step(reader: &mut impl Read, method: &str) -> Result<Step, ResponseE
         "transfer-encoding",
         "content-length",
     ];
-    let kept = listed
+    // The length a `HEAD` or `304` response names is that of the body it goes
+    // without, which is what the client asked to know.
+    let absent = if status == 304 || (status != 204 && method.eq_ignore_ascii_case("HEAD")) {
+        match framing_of(&listed) {
+            Ok(BodyKind::Length(length)) => Some(length),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let mut kept: Vec<(String, Vec<u8>)> = listed
         .into_iter()
         .filter(|(name, _)| {
             let lower = name.to_ascii_lowercase();
             !hop_by_hop.contains(&lower.as_str()) && !dropped.contains(&lower)
         })
         .collect();
+    if let Some(length) = absent {
+        kept.push(("Content-Length".to_owned(), length.to_string().into_bytes()));
+    }
     Ok(Step::Final(ResponseHead {
         status,
         reason: response.reason.unwrap_or("").to_owned(),
@@ -473,6 +486,8 @@ mod tests {
         let head = final_for("HEAD", "HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n");
         assert_eq!(head.body, BodyKind::None);
         assert!(head.keep_alive(false), "HEAD keeps the connection alive");
+        let sent = String::from_utf8(head.serialise()).unwrap();
+        assert!(sent.contains("Content-Length: 500\r\n"), "{sent}");
         let mut reader = &b""[..];
         assert_eq!(relay_body(&mut reader, &mut Vec::new(), head.body), Ok(()));
     }
@@ -485,6 +500,7 @@ mod tests {
                 "HTTP/1.1 {status}\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"
             ));
             assert_eq!(head.body, BodyKind::None, "{status}");
+            assert!(head.headers.is_empty(), "{status}");
         }
     }
 
