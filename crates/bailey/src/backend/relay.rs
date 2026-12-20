@@ -12,10 +12,17 @@
 
 use std::io;
 use std::io::{Read, Write};
-use std::net::TcpStream;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
 use std::thread;
+
+use super::fdpass;
+
+/// How many connections one relay carries at a time. A desktop program opens a
+/// handful, and each takes threads of the process outside the sandbox.
+const CONNECTIONS: usize = 64;
 
 /// The prefix of the per-run directories holding staged relay sockets.
 const PREFIX: &str = ".bailey-sock.";
@@ -44,10 +51,10 @@ pub(crate) enum Destination {
 impl Relay {
     /// Serve connections until the process ends.
     ///
-    /// Each accepted connection is handled in its own thread, connected
-    /// lazily: a client that opens and closes without speaking never touches
-    /// the real service. The threads are detached; they end when their
-    /// sockets do, and the sockets end with the run.
+    /// Each accepted connection is handled in its own thread, up to
+    /// [`CONNECTIONS`] at a time, and one beyond that is closed. The threads
+    /// are detached; they end when their sockets do, and the sockets end with
+    /// the run.
     pub(crate) fn serve(&self, destination: Destination) {
         let listener = match self.listener.try_clone() {
             Ok(listener) => listener,
@@ -59,75 +66,56 @@ impl Relay {
                 return;
             }
         };
+        let carried = Arc::new(());
         thread::spawn(move || {
             while let Ok((client, _addr)) = listener.accept() {
+                if Arc::strong_count(&carried) > CONNECTIONS {
+                    continue;
+                }
+                let held = Arc::clone(&carried);
                 let destination = match &destination {
                     Destination::Socket(host) => Destination::Socket(host.clone()),
                     Destination::OpenUrl => Destination::OpenUrl,
                 };
-                thread::spawn(move || match destination {
-                    Destination::Socket(host) => forward(client, host),
-                    Destination::OpenUrl => open_url(client),
+                thread::spawn(move || {
+                    match destination {
+                        Destination::Socket(host) => forward(client, host),
+                        Destination::OpenUrl => open_url(client),
+                    }
+                    drop(held);
                 });
             }
         });
     }
 }
 
-/// One end of a relayed connection: what a socket on either side can do.
-pub(crate) trait Duplex: Read + Write + Sized {
-    /// A second handle to the same connection.
-    fn try_duplicate(&self) -> io::Result<Self>;
-    /// Refuse further writes, which the peer reads as an end.
-    fn halt_writes(&self) -> io::Result<()>;
-}
-
-impl Duplex for UnixStream {
-    fn try_duplicate(&self) -> io::Result<Self> {
-        self.try_clone()
-    }
-
-    fn halt_writes(&self) -> io::Result<()> {
-        self.shutdown(std::net::Shutdown::Write)
-    }
-}
-
-impl Duplex for TcpStream {
-    fn try_duplicate(&self) -> io::Result<Self> {
-        self.try_clone()
-    }
-
-    fn halt_writes(&self) -> io::Result<()> {
-        self.shutdown(std::net::Shutdown::Write)
-    }
-}
-
-/// Carry bytes in both directions between two connected sockets.
+/// Carry bytes and file descriptors in both directions between two sockets.
 ///
 /// Each direction propagates the end it sees: when one side stops writing, the
 /// other learns the request is complete. Without the shutdown, the pipe's own
 /// held descriptors would keep both sides waiting forever.
-pub(crate) fn pipe<A: Duplex + Send + 'static, B: Duplex + Send + 'static>(client: A, service: B) {
-    let Ok(mut client_out) = client.try_duplicate() else {
+fn pipe(client: UnixStream, service: UnixStream) {
+    let (Ok(from_client), Ok(to_service)) = (client.try_clone(), service.try_clone()) else {
         return;
     };
-    let Ok(mut service_out) = service.try_duplicate() else {
-        return;
-    };
-    let up = thread::spawn(move || {
-        let copied = io::copy(&mut client_out, &mut service_out);
-        let _ = service_out.halt_writes();
-        copied
-    });
-    let down = thread::spawn(move || {
-        let mut service = service;
-        let mut client = client;
-        let copied = io::copy(&mut service, &mut client);
-        let _ = client.halt_writes();
-        copied
-    });
+    let up = thread::spawn(move || carry(&from_client, &to_service));
+    carry(&service, &client);
     let _ = up.join();
-    let _ = down.join();
+}
+
+/// Carry one direction to its end.
+///
+/// Descriptors travel with the bytes they arrived with. A display server gets
+/// the memory a window is drawn in this way, and a relay of bytes alone would
+/// leave it without.
+fn carry(from: &UnixStream, to: &UnixStream) {
+    let mut buffer = [0u8; 16 * 1024];
+    while let Ok((count, fds)) = fdpass::recv_with_fds(from, &mut buffer) {
+        if count == 0 || fdpass::send_all_with_fds(to, &buffer[..count], &fds).is_err() {
+            break;
+        }
+    }
+    let _ = to.shutdown(std::net::Shutdown::Write);
 }
 
 /// Carry one connection between the sandbox side and the host socket.
@@ -196,6 +184,9 @@ fn open_on_host(url: &str) -> bool {
     };
     std::process::Command::new(program)
         .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
         .map(|status| status.success())
         .unwrap_or(false)
@@ -216,9 +207,7 @@ impl RelayGuard {
 
 impl Drop for RelayGuard {
     fn drop(&mut self) {
-        // Dropping the listeners closes them; a socket file left behind in a
-        // directory of our own is removed with the directory.
-        let _ = std::fs::remove_dir_all(&self.dir);
+        remove_staged(&self.dir);
     }
 }
 
@@ -249,8 +238,7 @@ pub(crate) fn run_dir() -> PathBuf {
 
 /// Remove the run directory of runs that are over.
 ///
-/// The staged sockets are the only contents, so an empty-directory removal
-/// cannot catch anything else. A leftover from a crashed run holds a socket
+/// A leftover from a crashed run holds a socket
 /// no one listens on, which connecting to reports as refused.
 pub(crate) fn sweep_stale() {
     let Ok(entries) = std::fs::read_dir("/tmp") else {
@@ -268,8 +256,21 @@ pub(crate) fn sweep_stale() {
         if Path::new("/proc").join(owner.to_string()).exists() {
             continue;
         }
-        let _ = std::fs::remove_dir_all(entry.path());
+        remove_staged(&entry.path());
     }
+}
+
+/// Remove the sockets in `dir`, and `dir` itself once that leaves it empty. A
+/// directory that holds anything else is not one of a run's, whatever its name.
+fn remove_staged(dir: &Path) {
+    use std::os::unix::fs::FileTypeExt;
+
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_socket()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
 }
 
 #[cfg(test)]
@@ -327,6 +328,47 @@ mod tests {
                 .map(|n| n == 0)
                 .unwrap_or_else(|err| err.kind() == io::ErrorKind::ConnectionReset),
             "the relay must not answer for a missing service"
+        );
+    }
+
+    #[test]
+    fn a_descriptor_travels_with_its_bytes() {
+        use std::os::fd::{AsFd, AsRawFd};
+
+        let (client, relay_client) = UnixStream::pair().unwrap();
+        let (relay_service, service) = UnixStream::pair().unwrap();
+        let carried = thread::spawn(move || pipe(relay_client, relay_service));
+
+        let (mut read, write) = io::pipe().unwrap();
+        for (from, to) in [(&client, &service), (&service, &client)] {
+            let sent = write.as_fd().try_clone_to_owned().unwrap();
+            fdpass::send_all_with_fds(from, b"take this", &[sent]).unwrap();
+            let mut buffer = [0u8; 64];
+            let (count, fds) = fdpass::recv_with_fds(to, &mut buffer).unwrap();
+            assert_eq!(&buffer[..count], b"take this");
+            assert_eq!(fds.len(), 1);
+            assert_ne!(fds[0].as_raw_fd(), write.as_raw_fd());
+            std::fs::File::from(fds.into_iter().next().unwrap())
+                .write_all(b"through")
+                .unwrap();
+        }
+        drop((client, service, write));
+        carried.join().unwrap();
+        let mut said = String::new();
+        read.read_to_string(&mut said).unwrap();
+        assert_eq!(said, "throughthrough");
+    }
+
+    #[test]
+    fn a_directory_that_holds_something_else_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("staged");
+        let guard = listen_all(&[PathBuf::from("/run/user/1000/bus")], &staged).unwrap();
+        std::fs::write(staged.join("notes"), "mine").unwrap();
+        drop(guard);
+        assert_eq!(
+            std::fs::read_to_string(staged.join("notes")).unwrap(),
+            "mine"
         );
     }
 
