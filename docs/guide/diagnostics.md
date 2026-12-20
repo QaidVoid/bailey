@@ -107,6 +107,14 @@ The summary lists the layers that applied, and any the host took away:
 bailey: not enforced, resource limits: Permission denied (os error 13)
 ```
 
+`--verbose` adds how each layer is set up:
+
+```
+bailey: enforced: landlock, seccomp, network namespace, namespace isolation
+bailey:   network mode: isolated (the policy denies egress: ...)
+bailey:   nested namespaces: refused (kernel limit, seccomp)
+```
+
 A layer you turned off is not listed. `--no-isolate` is a choice, not a gap, and
 restating your command line would bury the things that are.
 

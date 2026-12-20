@@ -305,10 +305,83 @@ fn a_project_no_environment_can_hold_is_refused() {
     }
 }
 
+/// Flags given to `create` hold for each start, until `update` replaces them.
+#[test]
+fn grants_and_network_flags_are_kept_until_updated() {
+    if !environments() {
+        return;
+    }
+    let user = User::without_environment();
+    let tools = user.path("work/tools");
+    fs::create_dir(&tools).unwrap();
+    fs::write(tools.join("tool"), "tool\n").unwrap();
+    let mut create = user.command(&["env", "create", "work", "--allow-read", "../tools"]);
+    Outcome::of(create.output().unwrap()).succeeded();
+    let read = format!("cat {}/tool", tools.display());
+    user.enter(&read).succeeded().prints("tool\n");
+    user.env(&["stop", "work"]).succeeded();
+    user.enter(&read).succeeded().prints("tool\n");
+
+    let _session = user.stay();
+    user.env(&["update", "work"])
+        .exited(1)
+        .says("`work` is running");
+    user.env(&["stop", "work"]).succeeded();
+    user.env(&["update", "work", "--no-proxy-net", "--allow-net", "443"])
+        .succeeded();
+    user.enter("true").exited(1).says("flag --no-proxy-net");
+    user.env(&["update", "work"]).succeeded();
+    user.enter(&format!("! {read}")).succeeded().prints("");
+}
+
+#[test]
+fn familiar_names_of_commands_work() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    assert_eq!(user.env(&["ls"]).succeeded().stdout, user.listed());
+    user.env(&["exec", "work", "echo", "--quiet"])
+        .succeeded()
+        .prints("--quiet\n");
+    user.env(&["rm", "work"]).succeeded();
+    user.env(&["ls"])
+        .succeeded()
+        .prints("there are no environments\n");
+}
+
+#[test]
+fn a_running_environment_is_listed_and_ended_with_the_runs() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    let ps = || Outcome::of(user.command(&["ps", "--json"]).output().unwrap()).succeeded();
+    ps().prints("[]\n");
+    let _session = user.stay();
+    let listed: Value = serde_json::from_str(&ps().stdout).unwrap();
+    assert_eq!(listed[0]["kind"], "environment");
+    assert_eq!(listed[0]["name"], "work");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let started = listed[0]["started"].as_u64().unwrap();
+    assert!(now.abs_diff(started) < 60, "{started} against {now}");
+    let kill = |args: &[&str]| Outcome::of(user.command(args).output().unwrap());
+    kill(&["kill", "--signal", "TERM", "work"])
+        .exited(1)
+        .says("bailey env stop work");
+    kill(&["kill", "work"]).succeeded().says("stopped `work`");
+    ps().prints("[]\n");
+}
+
 #[test]
 fn an_unknown_environment_is_named() {
     let user = User::without_environment();
-    for command in ["enter", "diff", "apply", "reset", "stop", "remove"] {
+    for command in [
+        "update", "enter", "diff", "apply", "reset", "stop", "remove",
+    ] {
         user.env(&[command, "other"])
             .exited(1)
             .says("no environment is called `other`");
@@ -322,7 +395,7 @@ fn an_unknown_environment_is_named() {
 fn a_caller_inside_a_sandbox_is_refused() {
     let user = User::without_environment();
     let named = [
-        "create", "enter", "diff", "apply", "reset", "stop", "remove",
+        "create", "update", "enter", "diff", "apply", "reset", "stop", "remove",
     ];
     let named = named.map(|command| vec!["env", command, "work"]);
     for command in named.iter().chain([&vec!["env", "list"]]) {

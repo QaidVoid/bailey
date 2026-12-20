@@ -23,7 +23,7 @@ use crate::backend::enforce::{
 use crate::backend::network::NetworkMode;
 use crate::backend::pidfd::PidFd;
 use crate::backend::world::{self, World};
-use crate::cli::{self, NetworkArgs, QuickGrants};
+use crate::cli;
 use crate::policy::ResourceLimits;
 use crate::workspace;
 use crate::workspace::layer::size;
@@ -106,7 +106,7 @@ fn attempt(
     let stopped = environment.hold_stopped()?.map(|(_life, record)| record);
     let launch = stopped
         .as_ref()
-        .map(|record| resolve(environment, project, &record.profile))
+        .map(|record| resolve(environment, project, record))
         .transpose()?;
 
     let entry = environment.share(Lock::Entry)?;
@@ -127,9 +127,12 @@ fn attempt(
             return Ok(None);
         }
         let mut record = environment.read()?;
-        if record.baseline.project != project || record.profile != stopped.profile {
+        if record.baseline.project != project
+            || record.profile != stopped.profile
+            || record.flags != stopped.flags
+        {
             anyhow::bail!(
-                "`{}` was replaced meanwhile; enter it again",
+                "`{}` was changed meanwhile; enter it again",
                 environment.name
             );
         }
@@ -165,10 +168,10 @@ fn attempt(
 
 /// Resolve what the environment is to be started with, and refuse what it
 /// could not hold.
-fn resolve(environment: &Environment, project: &Path, profile: &str) -> anyhow::Result<Launch> {
+fn resolve(environment: &Environment, project: &Path, record: &Record) -> anyhow::Result<Launch> {
     let shell = cli::resolve_shell(None)?;
-    let mut resolved =
-        cli::resolve_for_shell(profile, &shell, project, None, &QuickGrants::default())?;
+    let grants = record.flags.grants.as_deref();
+    let mut resolved = cli::resolve_for_shell(&record.profile, &shell, project, None, grants)?;
     cli::report_untrusted(&shell, None);
     let policy = &mut resolved.policy;
     policy.home = Some(environment.home());
@@ -179,7 +182,8 @@ fn resolve(environment: &Environment, project: &Path, profile: &str) -> anyhow::
         .insert("BAILEY_SANDBOX_DIR".into(), project.display().to_string());
     let refused = |reason| anyhow::anyhow!("`{}` cannot be entered: {reason}", environment.name);
     accept::check(policy, project, &shell).map_err(refused)?;
-    let network = cli::network_decision_for_show(policy, &NetworkArgs::default())?;
+    cli::apply_network_flags(policy, &record.flags.network)?;
+    let network = cli::network_decision_for_show(policy, &record.flags.network)?;
     if network.mode == NetworkMode::LandlockOnly {
         return Err(refused(format!(
             "its network would be the host's ({}: {}), and an environment needs one of its own",

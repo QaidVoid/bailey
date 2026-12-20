@@ -254,6 +254,8 @@ pub struct EnforceBackend {
     pub stop_before_exec: bool,
     /// How to report what the run enforced.
     pub summary: Summary,
+    /// Whether a printed summary also says how each layer is set up.
+    pub verbose: bool,
     /// Put the target in a cgroup of its own even when the policy sets no
     /// limits, so something else can scope to it. The cgroup is then asked to
     /// carry the measuring controllers too, so the run's `memory.peak` and
@@ -385,7 +387,7 @@ impl EnforceBackend {
                     .into(),
             ));
         }
-        let mut report = RunReport::announcing();
+        let mut report = RunReport::announcing(self.verbose);
         note_runtime_dir_grant(policy, &mut report);
         // Publication is arranged by the proxy network setup above this
         // backend. A policy that still asks for it here was never set up, and
@@ -500,19 +502,24 @@ impl EnforceBackend {
         // project config or a flag reads differently from one the automatic
         // choice fell into, and a caller parsing the JSON sees the same line.
         if let Some(decision) = &self.network {
-            report.applied(&format!(
+            let chosen = format!(
                 "network mode: {} ({}: {})",
                 decision.mode.name(),
                 decision.source,
                 decision.reason
-            ));
+            );
+            if decision.mode == NetworkMode::LandlockOnly {
+                report.applied(&chosen);
+            } else {
+                report.detail(chosen);
+            }
             // The destination rules are the private namespace's boundary, so
             // the run names what it admits and drops: a summary that only
             // named the mode would leave a policy naming ten hosts
             // indistinguishable from one naming none. A brokered run enforces
             // none of them, and its reason above says so.
             if decision.mode == NetworkMode::Private {
-                report.applied(&format!(
+                report.detail(format!(
                     "egress destinations: {}; {}",
                     egress_destinations_report(policy, &self.pins).join("; "),
                     dns_destinations_report(policy)
@@ -525,7 +532,7 @@ impl EnforceBackend {
             // they need the namespace it could not build, and the decision
             // refuses them before the run starts.
             if decision.mode == NetworkMode::LandlockOnly {
-                report.applied(&format!(
+                report.detail(format!(
                     "egress destinations (Landlock): {}",
                     egress_destinations_report(policy, &self.pins).join("; ")
                 ));
@@ -602,19 +609,16 @@ impl EnforceBackend {
             .prepare(nested, &mut report)
             .map_err(BackendError::Io)?;
         if isolated && !world.kept_invocation_dir {
-            // Naming the host path matters: inside the sandbox the private home
-            // sits at the real home's path, so printing that would read as
-            // "it started in your home directory", which is the opposite of
-            // what happened.
             let landed = world
                 .home_host
                 .as_deref()
                 .unwrap_or(world.cwd.as_path())
                 .display();
             report.note(format!(
-                "warning: the working directory is not granted, so it is \
-                 absent under isolation; starting in the private home instead \
-                 ({landed}). Grant the directory to keep it."
+                "warning: the target cannot see the current directory, so it \
+                 starts in its private home, {landed}. Pass `--allow-read .` \
+                 to show it the directory, and `--allow-write .` to let it \
+                 change files there."
             ));
         }
 
@@ -891,9 +895,9 @@ impl EnforceBackend {
         // in the proxy namespace, carries the guard user namespace, and the
         // rest rely on the filter alone.
         if isolation.is_some() || network_only || self.guard_in_place {
-            report.applied("nested namespaces: refused (kernel limit, seccomp)");
+            report.detail("nested namespaces: refused (kernel limit, seccomp)".to_owned());
         } else {
-            report.applied("nested namespaces: refused (seccomp only)");
+            report.detail("nested namespaces: refused (seccomp only)".to_owned());
         }
 
         // The cgroup is created before the fork so the target can join it from
@@ -2591,6 +2595,7 @@ fn build_isolation_plan(
     read_only.extend(metadata_read_only(policy));
     read_only.sort_by(|a, b| a.visible.cmp(&b.visible));
     read_only.dedup_by(|a, b| a.visible == b.visible);
+    let writable = writable_beneath(policy, &read_only);
 
     // The interception bundle: bound read-only over every
     // system trust path the reconstructed root carries, and the host's own
@@ -2649,6 +2654,7 @@ fn build_isolation_plan(
         links,
         conceal,
         read_only,
+        writable,
         network: mode == NetworkMode::Isolated,
         home: world
             .home_host
@@ -2778,6 +2784,31 @@ fn unwritable_beneath_implicit(
             })
         })
         .collect()
+}
+
+/// Writable grants beneath a path in `read_only` that the policy does not name
+/// as an island, as the target sees them. An island holds for all beneath it.
+fn writable_beneath(policy: &Policy, read_only: &[ReadOnly]) -> Vec<PathBuf> {
+    let islands: Vec<PathBuf> = policy
+        .read_only
+        .iter()
+        .map(|path| to_visible_path(policy, path))
+        .collect();
+    let mut writable: Vec<PathBuf> = policy
+        .filesystem
+        .iter()
+        .filter(|rule| rule.access.contains(policy::Access::WRITE))
+        .map(|rule| rule.visible().clone())
+        .filter(|path| !islands.iter().any(|island| path.starts_with(island)))
+        .filter(|path| {
+            read_only
+                .iter()
+                .any(|entry| path.starts_with(&entry.visible))
+        })
+        .collect();
+    writable.sort();
+    writable.dedup();
+    writable
 }
 
 /// Read-only grants that no writable grant overlaps, so the path is read-only

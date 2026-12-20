@@ -108,6 +108,8 @@ pub struct IsolationPlan {
     pub conceal: Vec<Conceal>,
     /// Paths to re-mount read-only after binding.
     pub read_only: Vec<ReadOnly>,
+    /// Paths beneath those that stay writable, as the target sees them.
+    pub writable: Vec<PathBuf>,
     /// Whether to also take the target out of the host's network namespace.
     pub network: bool,
     /// The private home: where it lives on the host, and where it appears
@@ -779,6 +781,7 @@ fn setup_root(plan: &IsolationPlan, handoff: RawFd) -> io::Result<()> {
             ));
         }
     }
+    keep_mounts(&new_root, &plan.writable)?;
     remount_read_only(&new_root, &plan.read_only)?;
 
     // A fresh /proc, meaningful because we are in a new PID namespace.
@@ -954,6 +957,31 @@ fn mount_tmpfs(target: &Path, size_bytes: u64, mode: &str) -> io::Result<()> {
         Some(format!("size={size_bytes},{mode}").as_str()),
     )
     .map_err(errno)
+}
+
+/// Give each path a mount of its own, which a read-only remount of a directory
+/// above it leaves alone. A link has none: what it leads to is granted, or not,
+/// by its own path.
+fn keep_mounts(new_root: &Path, paths: &[PathBuf]) -> io::Result<()> {
+    for path in paths {
+        let named = path.strip_prefix("/").unwrap_or(path);
+        let resolved = parent_in_root(new_root, named)?;
+        let Some((target, held)) = resolve_beneath(new_root, &resolved)? else {
+            continue;
+        };
+        if fs::File::from(held.try_clone()?).metadata()?.is_symlink() {
+            continue;
+        }
+        mount(
+            Some(&target),
+            &target,
+            None::<&str>,
+            MsFlags::MS_BIND | MsFlags::MS_REC,
+            None::<&str>,
+        )
+        .map_err(errno)?;
+    }
+    Ok(())
 }
 
 /// Re-mount each read-only path over itself, read-only.

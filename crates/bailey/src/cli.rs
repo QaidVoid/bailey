@@ -50,13 +50,13 @@ enum Command {
     Shell(ShellArgs),
     /// Run a target under audit, recording its access and reconciling it.
     Audit(AuditArgs),
-    /// List the runs that are live, by name.
+    /// List the runs and environments that are live, by name.
     Ps {
         /// Print the runs as a JSON array.
         #[arg(long)]
         json: bool,
     },
-    /// End a live run by name, with every process in it.
+    /// End a live run or environment by name, with every process in it.
     Kill {
         /// The name `bailey ps` lists the run under.
         name: String,
@@ -488,6 +488,10 @@ struct RunArgs {
     /// Do not print what the run enforced.
     #[arg(long, conflicts_with = "json")]
     quiet: bool,
+    /// Also print how each layer is set up: what chose the network mode, what
+    /// egress it admits, and what refuses nested namespaces.
+    #[arg(short, long, conflicts_with_all = ["quiet", "json"])]
+    verbose: bool,
     /// Print what the run enforced as JSON.
     #[arg(long)]
     json: bool,
@@ -505,7 +509,9 @@ struct RunArgs {
     command: Vec<String>,
 }
 
-#[derive(Debug, Default, clap::Args)]
+#[derive(
+    Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, clap::Args,
+)]
 pub(crate) struct NetworkArgs {
     /// Route egress through a private network namespace, so the session sees a
     /// synthetic address and MAC rather than the host's. Needs pasta and user
@@ -561,6 +567,9 @@ struct ShellArgs {
     /// Run without namespace isolation, leaving only Landlock and seccomp.
     #[arg(long)]
     no_isolate: bool,
+    /// Also print how each layer is set up.
+    #[arg(short, long)]
+    verbose: bool,
     #[command(flatten)]
     network: NetworkArgs,
     #[command(flatten)]
@@ -699,11 +708,19 @@ enum EnvCommand {
     Create {
         /// What to call it.
         name: String,
-        /// Profile to use as the base. Defaults to the untrusted floor.
-        #[arg(short, long)]
-        profile: Option<String>,
+        #[command(flatten)]
+        choices: EnvChoices,
+    },
+    /// Change what an environment is started with. The grants and network
+    /// flags given here replace all it had; the profile stays unless named.
+    Update {
+        /// The environment to change, which must be stopped.
+        name: String,
+        #[command(flatten)]
+        choices: EnvChoices,
     },
     /// Run a command in an environment, or a shell, starting it if needed.
+    #[command(visible_alias = "exec")]
     Enter {
         /// The environment to enter.
         name: String,
@@ -711,10 +728,11 @@ enum EnvCommand {
         #[arg(long)]
         quiet: bool,
         /// The command and its arguments. Defaults to your shell.
-        #[arg(last = true)]
+        #[arg(trailing_var_arg = true)]
         command: Vec<String>,
     },
     /// List the environments, with what they use and whether they run.
+    #[command(visible_alias = "ls")]
     List,
     /// Show how the project's files would change.
     Diff {
@@ -737,10 +755,32 @@ enum EnvCommand {
         name: String,
     },
     /// Delete an environment with its project changes and its home.
+    #[command(visible_alias = "rm")]
     Remove {
         /// The environment to delete, which must be stopped.
         name: String,
     },
+}
+
+/// What an environment is started with, beside the config files.
+#[derive(Debug, clap::Args)]
+struct EnvChoices {
+    /// Profile to use as the base. Defaults to the untrusted floor.
+    #[arg(short, long)]
+    profile: Option<String>,
+    #[command(flatten)]
+    quick_grants: QuickGrants,
+    #[command(flatten)]
+    network: NetworkArgs,
+}
+
+impl EnvChoices {
+    fn flags(self) -> anyhow::Result<environment::Flags> {
+        Ok(environment::Flags {
+            grants: self.quick_grants.layer()?,
+            network: self.network,
+        })
+    }
 }
 
 fn cmd_env(args: EnvArgs) -> anyhow::Result<i32> {
@@ -749,7 +789,14 @@ fn cmd_env(args: EnvArgs) -> anyhow::Result<i32> {
         end_with_the_reader();
     }
     match args.command {
-        EnvCommand::Create { name, profile } => environment::create(&name, profile.as_deref())?,
+        EnvCommand::Create { name, mut choices } => {
+            let profile = choices.profile.take();
+            environment::create(&name, profile.as_deref(), choices.flags()?)?;
+        }
+        EnvCommand::Update { name, mut choices } => {
+            let profile = choices.profile.take();
+            environment::update(&name, profile, choices.flags()?)?;
+        }
         EnvCommand::Enter {
             name,
             quiet,
@@ -877,10 +924,23 @@ pub fn run() -> ExitCode {
     match dispatch(cli.command) {
         Ok(code) => ExitCode::from(code as u8),
         Err(err) => {
-            eprintln!("bailey: {err:#}");
+            eprintln!("bailey: {}", explained(&err));
             ExitCode::FAILURE
         }
     }
+}
+
+/// An error with its causes, leaving out any the text before it already says.
+fn explained(error: &anyhow::Error) -> String {
+    let mut text = String::new();
+    for cause in error.chain().map(ToString::to_string) {
+        if !text.contains(cause.trim_end()) {
+            let separator = if text.is_empty() { "" } else { ": " };
+            text.push_str(separator);
+            text.push_str(cause.trim_end());
+        }
+    }
+    text
 }
 
 /// Undo a caller's choice to ignore `SIGCHLD`, which is inherited and has the
@@ -1667,7 +1727,7 @@ fn egress_ruleset(
 /// policy a `show` reports is the one this invocation resolves. Whatever a
 /// config layer set, a flag passed to this run replaces or extends it, and
 /// the source names the flag so the summary says what chose the mode.
-fn apply_network_flags(policy: &mut Policy, args: &NetworkArgs) -> anyhow::Result<()> {
+pub(crate) fn apply_network_flags(policy: &mut Policy, args: &NetworkArgs) -> anyhow::Result<()> {
     for port in &args.publish_port {
         if !policy.network.publish_ports.contains(port) {
             policy.network.publish_ports.push(*port);
@@ -2100,7 +2160,6 @@ fn wrap_in_private_namespace(
     broker: Option<crate::policy::Broker>,
     forwards: &[PortForward],
     publishes: &[u16],
-    announce: bool,
     guard_limit: u32,
     dns_forward: bool,
 ) -> anyhow::Result<(Wrapped, Option<u16>)> {
@@ -2110,13 +2169,6 @@ fn wrap_in_private_namespace(
     // missing, so the lookups here cannot fail honestly. Resolving again in
     // an error would be a race with the decision, not a second opinion.
     let pasta = resolve_helper("pasta")?;
-
-    if announce {
-        eprintln!(
-            "bailey: egress runs through a private namespace; the host address \
-             and MAC are not exposed"
-        );
-    }
 
     // Private addresses, so the host's own are not copied in. Its global IPv6
     // encodes the interface MAC, so a private one is given in its place rather
@@ -3136,7 +3188,6 @@ pub(crate) fn prepare_network(
                     policy.network.broker,
                     &forwards,
                     &publishes,
-                    announce,
                     guard_limit,
                     dns_forward,
                 )?
@@ -3299,6 +3350,7 @@ fn cmd_run(args: RunArgs) -> anyhow::Result<i32> {
         } else {
             Summary::Text
         },
+        verbose: args.verbose,
         always_cgroup: false,
         implicit_write: Vec::new(),
         network: decision,
@@ -3335,7 +3387,7 @@ fn cmd_shell(args: ShellArgs) -> anyhow::Result<i32> {
         &shell,
         &dir,
         args.config.as_deref(),
-        &args.quick_grants,
+        args.quick_grants.layer()?.as_deref(),
     )?;
     args.workspace.apply(&mut resolved.policy.workspace)?;
     report_untrusted(&shell, args.config.as_deref());
@@ -3384,6 +3436,7 @@ fn cmd_shell(args: ShellArgs) -> anyhow::Result<i32> {
         stop_before_exec: false,
         // Before the shell takes the terminal, rather than as the user leaves.
         summary: Summary::Established,
+        verbose: args.verbose,
         always_cgroup: false,
         // The launch directory is granted for writing on the user's behalf, so
         // a narrower grant their config makes beneath it is kept narrow.
@@ -3453,7 +3506,7 @@ pub(crate) fn resolve_for_shell(
     shell: &Path,
     dir: &Path,
     explicit: Option<&Path>,
-    grants: &QuickGrants,
+    grants: Option<&str>,
 ) -> anyhow::Result<Resolved> {
     let implicit_shell = implicit_target_layer(shell);
     let implicit_dir = implicit_dir_layer(dir);
@@ -3477,24 +3530,20 @@ pub(crate) fn resolve_for_shell(
             config::Origin::Profile,
         )
     }));
-    let overrides = override_layers(grants)?;
-    let override_refs: Vec<(&str, &str)> = overrides
-        .iter()
-        .map(|(label, text)| (*label, text.as_str()))
-        .collect();
+    let overrides: Vec<(&str, &str)> = grants.map(|text| (GRANTS, text)).into_iter().collect();
     Ok(config::resolve_with_bases(
-        &bases,
-        shell,
-        explicit,
-        &override_refs,
+        &bases, shell, explicit, &overrides,
     )?)
 }
+
+/// What the layer of command-line grants is called.
+const GRANTS: &str = "command-line grants";
 
 /// The command-line grants as `(label, toml)` pairs, empty when none were
 /// given.
 fn override_layers(grants: &QuickGrants) -> anyhow::Result<Vec<(&'static str, String)>> {
     match grants.layer()? {
-        Some(text) => Ok(vec![("command-line grants", text)]),
+        Some(text) => Ok(vec![(GRANTS, text)]),
         None => Ok(Vec::new()),
     }
 }
@@ -3727,39 +3776,52 @@ fn unregistered(reason: &str) {
     );
 }
 
-/// A live run as `bailey ps` reports it.
+/// A live run or environment as `bailey ps` reports it.
 #[derive(serde::Serialize)]
-struct Listed<'a> {
-    name: &'a str,
-    pid: u32,
-    target_pid: Option<u32>,
-    started: u64,
-    deadline: Option<u64>,
-    isolated: Option<bool>,
-    command: &'a [String],
-    cwd: &'a str,
+pub(crate) struct Listed {
+    pub kind: Kind,
+    pub name: String,
+    /// The process that started a run, or the first one of an environment.
+    pub pid: u32,
+    pub target_pid: Option<u32>,
+    pub started: u64,
+    pub deadline: Option<u64>,
+    pub isolated: Option<bool>,
+    pub command: Vec<String>,
+    pub cwd: String,
 }
 
-impl<'a> From<&'a Live> for Listed<'a> {
-    fn from(live: &'a Live) -> Self {
-        let record = &live.record;
+/// What a [`Listed`] is.
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Kind {
+    Run,
+    Environment,
+}
+
+impl From<Live> for Listed {
+    fn from(live: Live) -> Self {
+        let record = live.record;
         let running = record.running.as_ref();
         Self {
-            name: &live.name,
+            kind: Kind::Run,
+            name: live.name,
             pid: record.owner.pid,
             target_pid: running.map(|running| running.target.pid),
             started: record.started,
             deadline: running.and_then(|running| running.deadline),
             isolated: running.map(|running| running.init.is_some()),
-            command: &record.command,
-            cwd: &record.cwd,
+            command: record.command,
+            cwd: record.cwd,
         }
     }
 }
 
 fn cmd_ps(json: bool) -> anyhow::Result<i32> {
-    let runs = registry::list()?;
-    let runs: Vec<Listed> = runs.iter().map(Listed::from).collect();
+    let mut runs: Vec<Listed> = registry::list()?.into_iter().map(Listed::from).collect();
+    if environment::refuse_caller().is_ok() {
+        runs.extend(environment::running()?);
+    }
     if json {
         println!("{}", serde_json::to_string(&runs)?);
         return Ok(0);
@@ -3770,9 +3832,20 @@ fn cmd_ps(json: bool) -> anyhow::Result<i32> {
         "NAME", "PID", "TARGET", "UPTIME", "LEFT", "ISOLATED"
     );
     for run in &runs {
-        let target = run
-            .target_pid
-            .map_or("starting".into(), |pid| pid.to_string());
+        let environment = run.kind == Kind::Environment;
+        let target = match run.target_pid {
+            Some(pid) => pid.to_string(),
+            None if environment => "-".into(),
+            None => "starting".into(),
+        };
+        let command = if environment {
+            format!(
+                "(environment for {})",
+                workspace::layer::shown(Path::new(&run.cwd))
+            )
+        } else {
+            printable(&run.command)
+        };
         let left = run
             .deadline
             .map_or("-".into(), |at| rough_duration(at.saturating_sub(now)));
@@ -3786,7 +3859,7 @@ fn cmd_ps(json: bool) -> anyhow::Result<i32> {
             run.name,
             run.pid,
             rough_duration(now.saturating_sub(run.started)),
-            printable(run.command)
+            command
         );
     }
     Ok(0)
@@ -3816,8 +3889,19 @@ fn printable(command: &[String]) -> String {
 }
 
 fn cmd_kill(name: &str, signal: Option<Signal>) -> anyhow::Result<i32> {
-    let run =
-        registry::find(name).ok_or_else(|| anyhow::anyhow!("no live run is named {name:?}"))?;
+    let Some(run) = registry::find(name) else {
+        if !environment::exists(name) {
+            anyhow::bail!("no live run or environment is named {name:?}");
+        }
+        if signal.is_some() {
+            anyhow::bail!(
+                "{name:?} is an environment, whose processes cannot be signalled by its name; \
+                 end them all with `bailey env stop {name}`"
+            );
+        }
+        environment::stop(name)?;
+        return Ok(0);
+    };
     let refused = |refusal| anyhow::anyhow!("{name:?} was not signalled: {refusal}");
     if let Some(signal) = signal {
         run.signal(signal as i32).map_err(refused)?;
@@ -3945,6 +4029,7 @@ fn cmd_trust(args: TrustArgs) -> anyhow::Result<i32> {
     // A config is not only a policy: its hooks are commands that run as the
     // caller, unconfined, before the sandbox exists. Trusting the file is
     // trusting those too, so they are named rather than left to be discovered.
+    config::check(&path)?;
     report_hooks(&mut io::stdout(), &path);
     let recorded = store.record(&path).map_err(|err| anyhow::anyhow!(err))?;
     store.save().map_err(|err| anyhow::anyhow!(err))?;
@@ -4297,7 +4382,7 @@ fn resolve_target(name: &str) -> anyhow::Result<PathBuf> {
         if !path.is_file() {
             anyhow::bail!("`{name}` does not exist");
         }
-        return Ok(path);
+        return Ok(absolute(&path));
     }
 
     let paths = std::env::var_os("PATH").unwrap_or_default();

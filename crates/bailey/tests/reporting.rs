@@ -176,6 +176,37 @@ fn a_run_reports_what_it_enforced() {
     );
 }
 
+/// The summary names the layers. How each is set up is for whoever asks.
+#[test]
+fn details_are_printed_on_request() {
+    let details = ["network mode: ", "nested namespaces: "];
+    let short = run(&["run", "/bin/true"]);
+    let short = String::from_utf8_lossy(&short.stderr);
+    let long = run(&["run", "--verbose", "/bin/true"]);
+    let long = String::from_utf8_lossy(&long.stderr);
+    let json = run(&["run", "--json", "/bin/true"]);
+    let json = String::from_utf8_lossy(&json.stdout);
+    let expected = if bailey::backend::isolation::available() {
+        details.as_slice()
+    } else {
+        &details[1..]
+    };
+    for detail in expected {
+        assert!(!short.contains(detail), "{short}");
+        assert!(long.contains(detail), "{long}");
+        assert!(json.contains(detail), "{json}");
+    }
+}
+
+/// An error names its cause once.
+#[test]
+fn an_error_is_not_repeated() {
+    let (output, _) = run_with_config("[network]\negress_allow = [443]\n", &[], &[]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr.matches("TOML parse error").count(), 1, "{stderr}");
+}
+
 /// A mode a config chose is reported with the file that chose it, in the
 /// summary and in the JSON a caller parses.
 #[test]
@@ -272,7 +303,7 @@ fn a_private_run_reports_its_destination_rules() {
          \x20 { host = \"169.254.169.254\", port = 80 },\n\
          ]\n\
          egress_deny = [{ host = \"203.0.113.0/24\", port = 443 }]\n",
-        &[],
+        &["--verbose"],
         &[],
     );
     assert!(
@@ -698,7 +729,7 @@ fn an_isolated_run_reports_the_kernel_limit_and_the_filter() {
         common::skip("isolation unavailable on this host");
         return;
     }
-    let output = run(&["run", "--isolate", "/bin/true"]);
+    let output = run(&["run", "--verbose", "/bin/true"]);
     assert!(output.status.success());
     let summary = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -722,7 +753,7 @@ fn a_no_isolate_run_reports_the_filter_as_the_only_layer() {
     )
     .unwrap();
     let output = Command::new(bailey())
-        .args(["run", "--no-isolate", "-c"])
+        .args(["run", "--no-isolate", "--verbose", "-c"])
         .arg(&config)
         .arg("/bin/true")
         .output()

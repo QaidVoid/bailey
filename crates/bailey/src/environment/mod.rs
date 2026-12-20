@@ -19,11 +19,12 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub(crate) use store::Flags;
 use store::{Environment, Lock, Record, Run};
 
 use crate::backend::world::{World, inside_sandbox};
 use crate::backend::{isolation, random_suffix};
-use crate::cli::refuse_root;
+use crate::cli::{Kind, Listed, refuse_root};
 use crate::policy::Policy;
 use crate::profiles;
 use crate::workspace::layer::{shown, size};
@@ -55,7 +56,7 @@ pub(crate) struct Place {
 }
 
 /// Create an environment called `name` for the current directory.
-pub(crate) fn create(name: &str, profile: Option<&str>) -> anyhow::Result<()> {
+pub(crate) fn create(name: &str, profile: Option<&str>, flags: Flags) -> anyhow::Result<()> {
     let profile = profile.unwrap_or(profiles::DEFAULT);
     profiles::base_layers(profile).map_err(|error| anyhow::anyhow!(error))?;
     let project = std::env::current_dir()?.canonicalize()?;
@@ -77,12 +78,28 @@ pub(crate) fn create(name: &str, profile: Option<&str>) -> anyhow::Result<()> {
         workspace::check(&policy, &project, &world, host, store.as_deref())
             .map_err(|reason| anyhow::anyhow!("{reason}"))?;
     }
-    let made = Environment::create(name, Baseline::of(&project)?, profile.to_owned())?;
+    let made = Environment::create(name, Baseline::of(&project)?, profile.to_owned(), flags)?;
     eprintln!(
         "bailey: created `{name}` for {}; enter it with `bailey env enter {name}`",
         shown(&project)
     );
     eprintln!("bailey: its home is {}", shown(&made.home()));
+    Ok(())
+}
+
+/// Have the environment called `name` start with `flags`, and with `profile`
+/// as its base when one is given.
+pub(crate) fn update(name: &str, profile: Option<String>, flags: Flags) -> anyhow::Result<()> {
+    if let Some(profile) = &profile {
+        profiles::base_layers(profile).map_err(|error| anyhow::anyhow!(error))?;
+    }
+    let (environment, _life, mut record) = hold(name)?;
+    record.flags = flags;
+    if let Some(profile) = profile {
+        record.profile = profile;
+    }
+    environment.write(&record)?;
+    eprintln!("bailey: updated `{name}`");
     Ok(())
 }
 
@@ -98,6 +115,38 @@ pub(crate) fn refuse_caller() -> anyhow::Result<()> {
         anyhow::bail!("environments cannot be used from inside a sandbox");
     }
     Ok(())
+}
+
+/// Whether an environment is called `name`.
+pub(crate) fn exists(name: &str) -> bool {
+    Environment::find(name).is_ok()
+}
+
+/// The environments that run.
+pub(crate) fn running() -> anyhow::Result<Vec<Listed>> {
+    let mut running = Vec::new();
+    for environment in Environment::all()? {
+        let Ok(record) = environment.read() else {
+            continue;
+        };
+        let Run::Running(holder) = &record.run else {
+            continue;
+        };
+        if holder.open().is_some() {
+            running.push(Listed {
+                kind: Kind::Environment,
+                name: environment.name,
+                pid: holder.init.pid,
+                target_pid: None,
+                started: holder.init.started()?,
+                deadline: None,
+                isolated: Some(true),
+                command: Vec::new(),
+                cwd: record.baseline.project.to_string_lossy().into_owned(),
+            });
+        }
+    }
+    Ok(running)
 }
 
 /// Print every environment.

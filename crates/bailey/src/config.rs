@@ -129,6 +129,16 @@ pub fn resolve_with_bases(
     merge(&layers)
 }
 
+/// Check that the file at `path` can apply where discovery finds it.
+pub(crate) fn check(path: &Path) -> Result<(), ConfigError> {
+    let origin = if global_config_path().as_deref() == Some(&absolute(path)) {
+        Origin::Global
+    } else {
+        Origin::WorkingDir
+    };
+    merge(&[load_layer(path, origin)?]).map(drop)
+}
+
 /// List the config layers that contribute to `target`, lowest precedence first.
 /// Bundled profile bases are not included.
 pub fn sources(target: &Path, explicit: Option<&Path>) -> Vec<Source> {

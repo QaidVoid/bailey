@@ -142,6 +142,7 @@ impl AuditBackend {
             // The audit output is the point of the run; a layer summary on top
             // of it would bury the findings.
             summary: enforce::Summary::Quiet,
+            verbose: false,
             // Scoping observation to a cgroup is race-free, so a run gets one
             // whether or not the policy sets limits.
             always_cgroup: true,
@@ -178,6 +179,7 @@ impl AuditBackend {
             // ptrace stop to wait for.
             stop_before_exec: false,
             summary: enforce::Summary::Quiet,
+            verbose: false,
             always_cgroup: true,
             implicit_write: Vec::new(),
             network: None,

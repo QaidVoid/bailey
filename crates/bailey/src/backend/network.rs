@@ -473,17 +473,13 @@ impl Inherited {
 ///
 /// A run that fully denies the network says nothing, in keeping with the rest of
 /// the tool: output means something needs attention.
-///
-/// Private mode stays in scope on purpose: its namespace carries allowed egress,
-/// but the run's own rules still gate TCP ports only, so a partial allowance
-/// leaves every other protocol free to leave through pasta.
 pub(crate) fn report(
     mode: NetworkMode,
     policy: &Policy,
     inherited: Inherited,
     report: &mut RunReport,
 ) {
-    if matches!(mode, NetworkMode::Isolated | NetworkMode::Brokered) {
+    if mode != NetworkMode::LandlockOnly {
         return;
     }
     if inherited == Inherited::Brokered {

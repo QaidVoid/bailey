@@ -156,6 +156,7 @@ the sandbox if the policy grants it; where it does not, the target starts in its
 private home and the run says so:
 
 ```
-bailey: warning: the working directory is not granted, so it is absent under
-isolation; starting in /home/you instead
+bailey: warning: the target cannot see the current directory, so it starts in its
+private home, /home/you/.local/share/bailey/tool/home. Pass `--allow-read .` to show it the
+directory, and `--allow-write .` to let it change files there.
 ```

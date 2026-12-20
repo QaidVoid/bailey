@@ -411,7 +411,7 @@ fn a_name_no_live_run_holds_is_refused() {
     for name in ["nosuchrun", "../one"] {
         let output = user.kill(&[name]);
         assert!(!output.status.success());
-        assert!(stderr(&output).contains("no live run is named"));
+        assert!(stderr(&output).contains("no live run or environment is named"));
     }
 }
 

@@ -324,7 +324,7 @@ fn an_inner_run_with_a_port_only_allowance_reports_its_ports() {
     let output = outer(
         store.path(),
         &dir,
-        "./bailey-bin run -c ports.toml /bin/true\n",
+        "./bailey-bin run -v -c ports.toml /bin/true\n",
     );
 
     assert!(
@@ -356,7 +356,8 @@ fn a_nested_forward_is_refused() {
     let (_root, dir) = project(store.path());
     fs::write(
         dir.join("forward.toml"),
-        "[filesystem]\nread = [\".\"]\n\nforward = [{ port = 8080, host_port = 9090 }]\n",
+        "[filesystem]\nread = [\".\"]\n\n[network]\negress = \"allow\"\n\n\
+         [[forward]]\nport = 8080\nhost_port = 9090\n",
     )
     .unwrap();
 

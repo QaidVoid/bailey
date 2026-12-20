@@ -64,6 +64,16 @@ impl Process {
         }
         Ok(Self { pid, start })
     }
+
+    /// When the process started, in seconds since the Unix epoch.
+    pub(crate) fn started(&self) -> io::Result<u64> {
+        let uptime = fs::read_to_string("/proc/uptime")?;
+        let uptime = uptime.split('.').next().and_then(|secs| secs.parse().ok());
+        let uptime: u64 = uptime.ok_or(io::ErrorKind::InvalidData)?;
+        let hertz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
+        let age = uptime.saturating_sub(self.start / hertz);
+        Ok(unix_time(SystemTime::now()).saturating_sub(age))
+    }
 }
 
 /// What a run says about itself.

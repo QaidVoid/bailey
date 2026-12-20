@@ -7,8 +7,8 @@ Commands:
   run      Run a target under enforcement
   shell    Run a shell confined to this directory, covering everything it starts
   audit    Run a target under audit, recording its access and reconciling it
-  ps       List the runs that are live, by name
-  kill     End a live run by name, with every process in it
+  ps       List the runs and environments that are live, by name
+  kill     End a live run or environment by name, with every process in it
   changes  Review, commit or drop the workspace changes that runs kept
   env      Give coding agents environments that persist, in which they can run sandboxes of their own
   show     Resolve and print the effective policy for a target
@@ -55,6 +55,7 @@ exit status.
 | `--overlay <PATH>` | Work on this directory copy-on-write, in place of the one the policy names. See [a copy-on-write workspace](/guide/workspace) |
 | `--dry-run` | List what the target would change and drop it. Uses the overlay the policy names, or the working directory |
 | `--quiet` | Do not print what the run enforced |
+| `-v, --verbose` | Also print how each layer is set up: what chose the network mode, what egress it admits, and what refuses nested namespaces |
 | `--json` | Print what the run enforced as JSON |
 | `--timeout <DURATION>` | End the run once this long has passed since the target was executed, and exit with 124. Seconds, or a number followed by `s`, `m` or `h`. See [timeouts](/guide/enforcement#timeouts) |
 
@@ -136,6 +137,7 @@ the same policy without being invoked through bailey.
 | `--no-proxy-net` | Share the host's network namespace, with Landlock's TCP rules as the only restriction |
 | `--egress-proxy <ADDR:PORT\|builtin>` | Restrict egress to a broker: one on the host at ADDR:PORT, or `builtin` for bailey's own broker, with the `--http-*` flags as its rules |
 | `--no-isolate` | Run without namespace isolation, leaving Landlock and seccomp |
+| `-v, --verbose` | Also print how each layer is set up |
 | `--overlay <PATH>` | Work on this directory copy-on-write, in place of the one the policy names. See [a copy-on-write workspace](/guide/workspace) |
 | `--dry-run` | List what the target would change and drop it. Uses the overlay the policy names, or the working directory |
 
@@ -219,8 +221,12 @@ target's process, how long the run has lasted, how long its timeout leaves it,
 whether it is isolated, and its command. A run whose hooks or helpers are still
 starting has no target yet and shows as `starting`.
 
-`--json` prints one array with an object per run, with the fields `name`,
+Running [environments](#bailey-env) are listed too, with the process that holds
+them and their project.
+
+`--json` prints one array with an object per run, with the fields `kind`, `name`,
 `pid`, `target_pid`, `started`, `deadline`, `isolated`, `command` and `cwd`.
+`kind` is `run` or `environment`.
 Times are seconds since the Unix epoch. `target_pid` and `isolated` are null
 while the run is starting, and `deadline` is null without a timeout.
 
@@ -263,7 +269,10 @@ the command warns that processes the target started may survive.
 `--signal` delivers a signal to the target alone instead, so it can shut down on
 its own terms. The signal is a name such as `TERM` or `SIGTERM`, or a number.
 
-A run that is still starting is refused. So is a name no live run holds.
+A run that is still starting is refused. So is a name nothing live holds.
+
+Where no run holds the name and an environment does, the environment is stopped,
+as `bailey env stop` would. It cannot be sent a signal.
 
 ## `bailey changes`
 
@@ -296,7 +305,8 @@ can be shown, compared and discarded, and it cannot be committed.
 ## `bailey env`
 
 ```
-bailey env create [--profile <PROFILE>] <NAME>
+bailey env create [OPTIONS] <NAME>
+bailey env update [OPTIONS] <NAME>
 bailey env enter [--quiet] <NAME> [-- <COMMAND>...]
 bailey env list
 bailey env diff <NAME>
@@ -312,16 +322,21 @@ which programs may build sandboxes of their own.
 | Command | Description |
 | --- | --- |
 | `create` | Create one for the current directory. `--profile` names the base of its policy, `untrusted` by default |
-| `enter` | Run a command in it, or your shell, starting it if needed. Exits with the command's status |
-| `list` | List each with its state, its disk use, its project, and why it stopped |
+| `update` | Change what it is started with. The flags given replace all it had. The profile stays unless one is named |
+| `enter`, `exec` | Run a command in it, or your shell, starting it if needed. Exits with the command's status |
+| `list`, `ls` | List each with its state, its disk use, its project, and why it stopped |
 | `diff` | Compare the changed files with the project, using the system `diff` |
 | `apply` | Write the changes to the project. Refused, with nothing written, where a path it touches changed too |
 | `reset` | Drop the changes and keep the home |
 | `stop` | End every process in it |
-| `remove` | Delete it with its changes and its home |
+| `remove`, `rm` | Delete it with its changes and its home |
 
-`apply`, `reset` and `remove` need the environment stopped. A name holds letters,
-digits, dots, dashes and underscores.
+`update`, `apply`, `reset` and `remove` need the environment stopped. A name holds
+letters, digits, dots, dashes and underscores.
+
+`create` and `update` take the grant and network flags of [`bailey run`](#bailey-run),
+such as `--allow-read`, `--allow-net` and `--publish-port`. They are kept with the
+environment and apply above every config file each time it starts.
 
 `enter` says what holds in the environment and what does not. `--quiet` leaves that
 out. The session starts in the directory you are in when that is within the
@@ -362,6 +377,7 @@ discovery may apply it. With `--list`, prints each accepted path and whether it
 still applies: `ok`, `changed`, `not yours`, `writable`, or `unreadable`.
 
 A file owned by another user, or writable by group or by everyone, is refused.
+So is one that could not apply, with what is wrong in it.
 
 The commands a config will run outside the sandbox are printed before the file
 is accepted: its `pre_launch` and `post_exit` hooks, named by key. A hook runs

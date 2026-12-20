@@ -50,7 +50,7 @@ fn run_python_with_args(config_body: &str, program: &str, args: &[&str]) -> std:
     fs::write(&config, config_body).unwrap();
 
     isolated_command(dir.path())
-        .arg("run")
+        .args(["run", "--verbose"])
         .args(args)
         .arg("-c")
         .arg(&config)
@@ -814,7 +814,7 @@ fn run_with_env(
         command.env(key, value);
     }
     command
-        .arg("run")
+        .args(["run", "--verbose"])
         .args(args)
         .arg("-c")
         .arg(&config)
@@ -871,6 +871,7 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         stderr.contains("network mode: private"),
         "the summary must name the private mode: {stderr}"
     );
+    assert!(!stderr.contains("not restricted"), "{stderr}");
 }
 
 /// A forward under allowed egress makes automatic mode need the private
@@ -1004,7 +1005,7 @@ fn configured_broker_confines_the_run() {
     )
     .unwrap();
     let output = isolated_command(dir.path())
-        .arg("run")
+        .args(["run", "--verbose"])
         .arg("-c")
         .arg(&config)
         .args([

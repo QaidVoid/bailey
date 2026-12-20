@@ -187,6 +187,82 @@ fn private_home_persists_and_the_real_home_stays_out_of_reach() {
     );
 }
 
+/// A user whose project is in their home, with `config` as its policy file.
+fn project_in_home(config: &str) -> (tempfile::TempDir, PathBuf) {
+    let home = tempfile::tempdir().unwrap();
+    let project = home.path().canonicalize().unwrap().join("project");
+    fs::create_dir_all(project.join("data/inner")).unwrap();
+    fs::write(project.join("policy.toml"), config).unwrap();
+    (home, project)
+}
+
+fn run_in_project(home: &Path, project: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(bailey())
+        .args(args)
+        .current_dir(project)
+        .env("HOME", home)
+        .env("XDG_DATA_HOME", home.join("store"))
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn a_write_grant_inside_a_read_grant_holds_in_the_home() {
+    if !isolation_active() {
+        common::skip("isolation unavailable on this host");
+        return;
+    }
+    let (home, project) =
+        project_in_home("[filesystem]\nread = [\".\", \"data/inner\"]\nwrite = [\"data\"]\n");
+    let script = "echo x > data/out && (echo x > out) 2>/dev/null; (echo x > data/inner/out) 2>/dev/null; true";
+    let output = run_in_project(
+        home.path(),
+        &project,
+        &["run", "-c", "policy.toml", "/bin/sh", "-c", script],
+    );
+    assert!(project.join("data/out").exists(), "{output:?}");
+    assert!(!project.join("out").exists());
+    assert!(!project.join("data/inner/out").exists());
+}
+
+#[test]
+fn a_read_only_island_covers_a_write_grant_inside_it() {
+    if !isolation_active() {
+        common::skip("isolation unavailable on this host");
+        return;
+    }
+    let (home, project) = project_in_home(
+        "[filesystem]\nread = [\".\"]\nwrite = [\"data/inner\"]\nread_only = [\"data\"]\n",
+    );
+    let output = run_in_project(
+        home.path(),
+        &project,
+        &[
+            "run",
+            "-c",
+            "policy.toml",
+            "/bin/sh",
+            "-c",
+            "echo x > data/inner/out",
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(!project.join("data/inner/out").exists());
+}
+
+#[test]
+fn a_program_named_relatively_starts_where_it_is_not_granted() {
+    let (home, project) = project_in_home("");
+    fs::copy("/bin/true", project.join("program")).unwrap();
+    let output = run_in_project(home.path(), &project, &["run", "./program"]);
+    assert!(output.status.success(), "{output:?}");
+    if isolation_active() {
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(said.contains("--allow-read ."), "{said}");
+    }
+}
+
 #[test]
 fn working_directory_is_kept_under_isolation_when_granted() {
     if !isolation_active() {

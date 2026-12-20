@@ -41,6 +41,14 @@ keeps it running until `bailey env stop`.
 The policy is read when the environment starts. After you change it, stop the
 environment and enter it again.
 
+A one-off need takes no config file. Flags given to `create` are kept with the
+environment, and `update` replaces them:
+
+```sh
+bailey env create thing --profile ai-agent --allow-read ~/.local/share/mise
+bailey env update thing --allow-net 443 --publish-port 3000
+```
+
 ## Sandboxes inside
 
 Up to 63 user namespaces may exist inside at a time. That is enough for tools

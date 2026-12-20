@@ -90,6 +90,8 @@ pub enum Entry {
     /// report exists to surface what was taken away, not to restate what was
     /// asked for.
     Degraded(Layer, String),
+    /// How a layer that holds is set up, for whoever asks.
+    Detail(String),
     /// Something the caller should know.
     Note(String),
 }
@@ -99,15 +101,18 @@ pub enum Entry {
 pub struct RunReport {
     entries: Vec<Entry>,
     announce: bool,
+    verbose: bool,
     pub(crate) workspace: Option<workspace::Outcome>,
 }
 
 impl RunReport {
     /// A report that also prints each note to standard error as it is made,
-    /// for a run a person started.
-    pub(crate) fn announcing() -> Self {
+    /// for a run a person started. With `verbose`, its summary has the details
+    /// too.
+    pub(crate) fn announcing(verbose: bool) -> Self {
         Self {
             announce: true,
+            verbose,
             ..Self::default()
         }
     }
@@ -157,6 +162,10 @@ impl RunReport {
         ));
     }
 
+    pub(crate) fn detail(&mut self, detail: String) {
+        self.push(Entry::Detail(detail));
+    }
+
     pub(crate) fn note(&mut self, note: impl Into<String>) {
         let note = note.into();
         if self.announce {
@@ -172,6 +181,13 @@ impl RunReport {
         })
     }
 
+    fn details(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().filter_map(|entry| match entry {
+            Entry::Detail(detail) => Some(detail.as_str()),
+            _ => None,
+        })
+    }
+
     pub(crate) fn degraded_layers(&self) -> impl Iterator<Item = (String, &str)> {
         self.entries.iter().filter_map(|entry| match entry {
             Entry::Degraded(layer, reason) => Some((layer.to_string(), reason.as_str())),
@@ -183,6 +199,9 @@ impl RunReport {
     pub(crate) fn print_established(&self) {
         let enforced: Vec<String> = self.enforced_layers().collect();
         tell!("bailey: enforced: {}", enforced.join(", "));
+        for detail in self.details().filter(|_| self.verbose) {
+            tell!("bailey:   {detail}");
+        }
         for (layer, reason) in self.degraded_layers() {
             tell!("bailey: not enforced, {layer}: {reason}");
         }
@@ -200,6 +219,7 @@ impl RunReport {
     pub fn to_json(&self, exit: Exit) -> String {
         let applied: Vec<String> = self
             .enforced_layers()
+            .chain(self.details().map(str::to_owned))
             .map(|layer| json_string(&layer))
             .collect();
         let skipped: Vec<String> = self

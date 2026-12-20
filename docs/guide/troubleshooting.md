@@ -180,8 +180,9 @@ directory only exists inside the sandbox if the policy grants it. Where it does
 not, the run says so and starts in the private home instead:
 
 ```
-bailey: warning: the working directory is not granted, so it is absent under
-isolation; starting in /home/you instead
+bailey: warning: the target cannot see the current directory, so it starts in its
+private home, /home/you/.local/share/bailey/tool/home. Pass `--allow-read .` to show it the
+directory, and `--allow-write .` to let it change files there.
 ```
 
 Grant the directory, and the relative path resolves.

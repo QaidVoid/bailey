@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use super::{owner, usage};
 use crate::backend::pidfd::PidFd;
 use crate::backend::random_suffix;
+use crate::cli::NetworkArgs;
 use crate::hooks::Hooks;
 use crate::policy::Policy;
 use crate::registry::{self, Process, check_name, flock, names_inode};
@@ -35,11 +36,21 @@ pub(super) struct Record {
     /// The project, as it was when the layer was last empty.
     pub baseline: Baseline,
     pub profile: String,
+    /// What the command line adds to the profile and the config files.
+    pub flags: Flags,
     pub run: Run,
     /// Whether an apply of the layer stopped part way.
     pub apply: State,
     pub usage: Option<Usage>,
     pub launch: Option<Launch>,
+}
+
+/// What the command line asked of an environment, kept for each start.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Flags {
+    /// The grants, as a config layer above every file.
+    pub grants: Option<String>,
+    pub network: NetworkArgs,
 }
 
 /// Whether an environment runs, as far as its record knows.
@@ -150,7 +161,12 @@ pub(super) struct Environment {
 
 impl Environment {
     /// Create an environment called `name` for the project of `baseline`.
-    pub(super) fn create(name: &str, baseline: Baseline, profile: String) -> anyhow::Result<Self> {
+    pub(super) fn create(
+        name: &str,
+        baseline: Baseline,
+        profile: String,
+        flags: Flags,
+    ) -> anyhow::Result<Self> {
         check_name(name).map_err(|reason| anyhow::anyhow!("`{name}` cannot be used: {reason}"))?;
         let root = prepare()?;
         sweep();
@@ -162,7 +178,7 @@ impl Environment {
             name: name.to_owned(),
             dir: root.join(format!(".incoming-{}", random_suffix())),
         };
-        let written = incoming.fill(baseline, profile).and_then(|()| {
+        let written = incoming.fill(baseline, profile, flags).and_then(|()| {
             if made.dir.symlink_metadata().is_ok() {
                 return Err(io::ErrorKind::DirectoryNotEmpty.into());
             }
@@ -178,7 +194,7 @@ impl Environment {
         anyhow::bail!("`{name}` could not be created: {error}")
     }
 
-    fn fill(&self, baseline: Baseline, profile: String) -> io::Result<()> {
+    fn fill(&self, baseline: Baseline, profile: String, flags: Flags) -> io::Result<()> {
         make_private(&self.dir)?;
         crate::backend::isolation::keeps_user_attributes(File::open(&self.dir)?.as_fd()).map_err(
             |error| {
@@ -200,6 +216,7 @@ impl Environment {
             version: VERSION,
             baseline,
             profile,
+            flags,
             run: Run::Stopped(Reason::Created),
             apply: State::Kept,
             usage: None,

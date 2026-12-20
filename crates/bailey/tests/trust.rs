@@ -188,3 +188,24 @@ fn a_run_reports_a_skipped_config_without_waiting() {
         "the run must name the file and the command that would accept it: {stderr}"
     );
 }
+
+/// A file that could not apply is refused when it is accepted, not on the next
+/// run.
+#[test]
+fn a_config_that_could_not_apply_is_not_trusted() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let config = dir.path().join("bailey.toml");
+    for (text, reason) in [
+        ("[network]\negress_allow = [443]\n", "TOML parse error"),
+        ("[resources]\nmemory = \"lots\"\n", "invalid config"),
+    ] {
+        fs::write(&config, text).unwrap();
+        let output = run(store.path(), dir.path(), &["trust", "bailey.toml"]);
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(said.contains(reason), "{said}");
+    }
+    let listed = run(store.path(), dir.path(), &["trust", "--list"]);
+    assert!(stdout(&listed).contains("no config files have been trusted"));
+}
