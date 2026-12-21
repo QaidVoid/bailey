@@ -609,7 +609,10 @@ fn discover(target: &Path, explicit: Option<&Path>) -> Vec<Source> {
 
     if let Some(explicit) = explicit {
         let explicit = absolute(explicit);
-        sources.retain(|source| source.path != explicit);
+        let named = file_identity(&explicit);
+        sources.retain(|source| {
+            source.path != explicit && (named.is_none() || file_identity(&source.path) != named)
+        });
         sources.push(Source {
             path: explicit,
             origin: Origin::Explicit,
@@ -619,6 +622,14 @@ fn discover(target: &Path, explicit: Option<&Path>) -> Vec<Source> {
     }
 
     sources
+}
+
+/// The device and inode of the file at `path`, which has them under any name.
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
 }
 
 fn merge(layers: &[Layer]) -> Result<Resolved, ConfigError> {
