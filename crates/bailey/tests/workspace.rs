@@ -650,14 +650,14 @@ fn a_refused_commit_exits_one_and_keeps() {
         .exited(1)
         .says("hook 0")
         .says("were not committed")
-        .says("a: changed since the run started")
+        .says("a: changed in the project too")
         .says("bailey changes");
     assert_eq!(user.read("a"), "mine\n");
     let layers = user.layers();
     assert_eq!(layers.len(), 1);
     user.changes(&["commit", &layers[0]])
         .exited(1)
-        .says("changed since the run started");
+        .says("changed in the project too");
     assert_eq!(user.layers(), layers);
 }
 
@@ -1083,7 +1083,7 @@ fn commits_to_one_project_are_serialised() {
         .filter(|outcome| outcome.code != Some(0))
         .collect();
     assert_eq!(refused.len(), 1);
-    assert!(refused[0].stderr.contains("a: changed since"));
+    assert!(refused[0].stderr.contains("a: changed in the project too"));
     assert_eq!(user.layers().len(), 1);
 }
 
@@ -1315,6 +1315,23 @@ fn a_target_cannot_forge_what_the_layer_records() {
     assert_eq!(user.read("dir/new"), "x");
 }
 
+/// A program that fails on a terminal is met with the command that explains it.
+#[test]
+fn a_failed_program_is_followed_by_the_audit_to_run() {
+    if !overlays() {
+        return;
+    }
+    let user = User::new();
+    let failing = ["run", "/bin/sh", "-c", "exit 3"];
+    let (code, said) = Terminal::start(user.command(&failing)).finish();
+    assert_eq!(code, Some(3), "{said}");
+    assert!(said.contains("bailey audit /bin/sh -c 'exit 3'"), "{said}");
+    let quiet = ["run", "--quiet", "/bin/sh", "-c", "exit 3"];
+    let (code, said) = Terminal::start(user.command(&quiet)).finish();
+    assert_eq!(code, Some(3), "{said}");
+    assert!(!said.contains("bailey audit"), "{said}");
+}
+
 #[test]
 fn a_file_removed_during_the_run_is_not_restored() {
     if !overlays() {
@@ -1327,8 +1344,8 @@ fn a_file_removed_during_the_run_is_not_restored() {
     }
     user.changes(&["commit", &layer])
         .exited(1)
-        .says("a: not there any more")
-        .says("b: not there any more");
+        .says("a: not in the project any more")
+        .says("b: not in the project any more");
     assert!(!user.project("a").exists() && !user.project("new").exists());
 }
 
@@ -1400,7 +1417,7 @@ fn a_session_with_an_edit_beside_it_is_refused_from_a_shell() {
     drop(input);
     Outcome::of(child.wait_with_output().unwrap())
         .exited(1)
-        .says("a: changed since the run started");
+        .says("a: changed in the project too");
     assert_eq!(user.read("a"), "mine\n");
 }
 

@@ -54,9 +54,6 @@ pub(crate) fn random_suffix() -> String {
 /// An error produced while establishing a sandbox or running a target.
 #[derive(Debug, thiserror::Error)]
 pub enum BackendError {
-    /// The backend or a required feature is not yet implemented.
-    #[error("not yet implemented: {0}")]
-    Unimplemented(&'static str),
     /// A required kernel feature is unavailable.
     #[error("required kernel feature unavailable: {0}")]
     Unsupported(String),

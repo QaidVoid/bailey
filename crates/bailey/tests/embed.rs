@@ -155,9 +155,10 @@ fn a_program_that_cannot_be_executed_fails_the_spawn() {
 
 #[test]
 fn what_needs_isolation_is_refused() {
-    let asking: [fn(&mut Policy); 6] = [
+    let asking: [fn(&mut Policy); 7] = [
         |policy| policy.filesystem[0].at = Some("/elsewhere".into()),
         |policy| policy.resources.tmp_bytes = Some(1 << 20),
+        |policy| policy.resources.disk_bytes = Some(1 << 20),
         |policy| policy.self_fuse = true,
         |policy| policy.network.mode = NetworkMode::Private,
         |policy| {

@@ -729,12 +729,8 @@ fn a_suggestion_parses_and_applies_nothing() {
         .unwrap();
     let report = String::from_utf8_lossy(&shown.stdout);
     assert!(
-        report.contains("memory_bytes: None"),
-        "saving the output applies no memory limit: {report}"
-    );
-    assert!(
-        report.contains("pids_max: None"),
-        "saving the output applies no process limit: {report}"
+        report.contains("resources:\n  (no limits)"),
+        "saving the output applies no limit: {report}"
     );
 
     // A person who read the block uncomments it deliberately.
@@ -762,13 +758,12 @@ fn a_suggestion_parses_and_applies_nothing() {
         .output()
         .unwrap();
     let report = String::from_utf8_lossy(&shown.stdout);
-    let expected = 600 * mib;
     assert!(
-        report.contains(&format!("memory_bytes: Some({expected})")),
+        report.contains("  memory: 600 MiB\n"),
         "uncommenting applies the suggested memory: {report}"
     );
     assert!(
-        report.contains("pids_max: Some(80)"),
+        report.contains("  pids_max: 80\n"),
         "uncommenting applies the suggested pids_max: {report}"
     );
 }

@@ -18,7 +18,8 @@ pub const NATIVE_GAME: &str = include_str!("profiles/native-game.toml");
 /// Additive profile for a desktop application (display, audio, fonts).
 pub const DESKTOP_APP: &str = include_str!("profiles/desktop-app.toml");
 
-/// Additive profile for a coding agent: its project and outbound HTTPS.
+/// Additive profile for a coding agent: outbound HTTPS, beside a grant on its
+/// project.
 pub const AI_AGENT: &str = include_str!("profiles/ai-agent.toml");
 
 /// Additive profile for a tool that only fetches over the network.
@@ -56,7 +57,7 @@ pub const ALL: &[Profile] = &[
     },
     Profile {
         name: "ai-agent",
-        description: "A coding agent: its project and outbound HTTPS, no home, no devices",
+        description: "A coding agent: outbound HTTPS, no home, no devices; grant its project beside it",
         toml: AI_AGENT,
     },
     Profile {

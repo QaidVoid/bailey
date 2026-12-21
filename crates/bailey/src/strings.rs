@@ -35,9 +35,25 @@ pub fn quoted(value: &str) -> String {
     out
 }
 
+/// Quote a word for a shell, leaving one that needs no quotes as it is.
+pub(crate) fn shell_quoted(word: &str) -> String {
+    let plain = |ch: char| ch.is_ascii_alphanumeric() || "-_./:=@%+,".contains(ch);
+    if !word.is_empty() && word.chars().all(plain) {
+        return word.to_owned();
+    }
+    format!("'{}'", word.replace('\'', "'\\''"))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::quoted;
+    use super::{quoted, shell_quoted};
+
+    #[test]
+    fn a_word_is_quoted_for_a_shell_when_it_needs_it() {
+        assert_eq!(shell_quoted("./a-b_c=1"), "./a-b_c=1");
+        assert_eq!(shell_quoted(""), "''");
+        assert_eq!(shell_quoted("it's $HOME"), r"'it'\''s $HOME'");
+    }
 
     /// The whole point of the helper: a value that would end the string, or
     /// carry a newline into the document, comes back as one string that

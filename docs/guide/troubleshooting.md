@@ -216,9 +216,11 @@ want the fuller trace, or pass `--observer seccomp` deliberately. Use
 
 ## A network rule seems to do nothing
 
-The traffic is probably not TCP. Only TCP connect and bind are restricted; other
-protocols, UDP, QUIC, SCTP, and DNS among them, are not. See
-[known limitations](/security/limitations).
+Look at the `mode` line of `bailey show`. In a network of the run's own, which is the
+default where the kernel allows one, the rules hold for every protocol. With
+`mode = "host"`, or where bailey had to fall back to it, only TCP connections and
+ports to bind are restricted, and UDP, QUIC and DNS are not. See
+[network modes](/guide/network).
 
 A rule with no `port` no longer fails quietly: it is a resolution error naming
 the layer.

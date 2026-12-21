@@ -144,22 +144,27 @@ fn an_isolated_run_is_handed_over_while_its_target_runs() {
         common::skip("needs user namespaces");
         return;
     }
-    let started = Instant::now();
-    let mut run = start(true, "sleep 1; exit 3");
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "the spawn returned only once the target had ended"
+    let dir = tempfile::tempdir().unwrap();
+    let told = dir.path().join("told");
+    let script = format!(
+        "until test -e {}; do sleep 0.05; done; exit 3",
+        told.display()
     );
+    let mut run = backend(true)
+        .spawn(&policy(Some(dir.path())), &shell(&script))
+        .expect("the run starts");
+    assert_eq!(run.try_wait().unwrap(), None);
     let shown = || fs::read_to_string(format!("/proc/{}/cmdline", run.pid())).unwrap();
     wait_until("the target shows its command line", || !shown().is_empty());
     let line = shown();
-    assert!(line.starts_with("/bin/sh\0-c\0sleep 1"), "{line:?}");
+    assert!(line.starts_with("/bin/sh\0-c\0until"), "{line:?}");
     let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", run.pidfd().as_raw_fd()));
     assert!(
         info.unwrap()
             .lines()
             .any(|line| line == format!("Pid:\t{}", run.pid()))
     );
+    fs::write(&told, "").unwrap();
     assert_eq!(run.wait().unwrap().exit.code, 3);
 }
 

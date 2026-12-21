@@ -772,6 +772,9 @@ enum EnvCommand {
     Remove {
         /// The environment to delete, which must be stopped.
         name: String,
+        /// Delete it even if it holds project changes that were not applied.
+        #[arg(short, long)]
+        force: bool,
     },
 }
 
@@ -820,7 +823,7 @@ fn cmd_env(args: EnvArgs) -> anyhow::Result<i32> {
         EnvCommand::Apply { name } => environment::apply(&name)?,
         EnvCommand::Reset { name } => environment::reset(&name)?,
         EnvCommand::Stop { name } => environment::stop(&name)?,
-        EnvCommand::Remove { name } => environment::remove(&name)?,
+        EnvCommand::Remove { name, force } => environment::remove(&name, force)?,
     }
     Ok(0)
 }
@@ -3316,6 +3319,7 @@ fn cmd_run(args: RunArgs) -> anyhow::Result<i32> {
     args.workspace.apply(&mut resolved.policy.workspace)?;
     report_untrusted(&program, args.config.as_deref());
     warn_if_target_denied(&resolved.policy, &program);
+    warn_if_only_writable(&resolved.policy);
     let claim = register(args.name.as_deref(), &program, &args.command)?;
 
     // The bundle directory is made before the fork, so the creator inherits
@@ -3370,7 +3374,17 @@ fn cmd_run(args: RunArgs) -> anyhow::Result<i32> {
     };
     let outcome = backend.spawn(&resolved.policy, &target)?.wait()?;
     hooks.exited(outcome.exit.code);
-    Ok(outcome.code())
+    let code = outcome.code();
+    let ended_itself = outcome.exit.signal.is_none() && outcome.exit.timed_out.is_none();
+    if code != 0
+        && ended_itself
+        && !args.quiet
+        && !args.json
+        && std::io::IsTerminal::is_terminal(&std::io::stderr())
+    {
+        suggest_audit(&args, code);
+    }
+    Ok(code)
 }
 
 /// Run a shell under the policy for the directory it was launched from.
@@ -4450,6 +4464,45 @@ fn warn_if_target_denied(policy: &crate::policy::Policy, target: &Path) {
     }
 }
 
+/// Say that the directory a run starts in can be written and not read, which is
+/// rarely what `--allow-write .` was meant to ask for.
+fn warn_if_only_writable(policy: &crate::policy::Policy) {
+    let Ok(dir) = std::env::current_dir() else {
+        return;
+    };
+    let granted = |access: Access| {
+        let mut rules = policy.filesystem.iter();
+        rules.any(|rule| rule.access.contains(access) && dir.starts_with(&rule.path))
+    };
+    if granted(Access::WRITE) && !granted(Access::READ) {
+        eprintln!(
+            "bailey: warning: the target may write the current directory and not read it; pass \
+             `--allow-read .` too to let it do both"
+        );
+    }
+}
+
+/// Name the command that says what a failed program was refused.
+fn suggest_audit(args: &RunArgs, code: i32) {
+    let config = args.config.as_ref().map(|path| path.display().to_string());
+    let mut words = vec!["bailey", "audit"];
+    if let Some(config) = &config {
+        words.extend(["-c", config]);
+    }
+    if let Some(profile) = &args.profile {
+        words.extend(["-p", profile]);
+    }
+    words.extend(args.command.iter().map(String::as_str));
+    let command: Vec<_> = words
+        .into_iter()
+        .map(crate::strings::shell_quoted)
+        .collect();
+    eprintln!(
+        "bailey: the program exited {code}; this shows what the policy did not grant it: {}",
+        command.join(" ")
+    );
+}
+
 /// The directory the target actually lives in.
 ///
 /// Resolved rather than taken as written: a program on `PATH` is often a symlink
@@ -4562,9 +4615,14 @@ fn print_policy_to(
         writeln!(out, "  (none)").expect("writing the policy report");
     }
     for rule in &policy.filesystem {
+        let placed = rule
+            .at
+            .as_ref()
+            .map(|at| format!(" -> {}", at.display()))
+            .unwrap_or_default();
         writeln!(
             out,
-            "  {} {}",
+            "  {} {}{placed}",
             access_flags(rule.access),
             rule.path.display()
         )
@@ -4768,7 +4826,7 @@ fn print_policy_to(
         .expect("writing the policy report");
     }
 
-    writeln!(out, "resources: {:?}", policy.resources).expect("writing the policy report");
+    print_resources(out, policy);
     print_workspace(out, policy);
 
     print_hooks(out, &resolved.hooks);
@@ -4964,6 +5022,38 @@ fn describe(finding: &Finding) -> String {
             Some(host) => format!("{host}:{port}"),
             None => format!("port {port}"),
         },
+    }
+}
+
+/// Print each limit that is set, by the name a config gives it. The one on a
+/// workspace's storage is printed with the workspace.
+fn print_resources(out: &mut impl io::Write, policy: &Policy) {
+    let limits = &policy.resources;
+    let shown_later = policy.workspace.overlay.is_some();
+    let disk = limits.disk_bytes.filter(|_| !shown_later);
+    let bytes = |limit: Option<u64>| limit.map(workspace::layer::size);
+    let count = |limit: Option<u64>| limit.map(|count| count.to_string());
+    let dir = limits.tmp_dir.as_ref();
+    let set = [
+        ("memory", bytes(limits.memory_bytes)),
+        ("address_space", bytes(limits.address_space_bytes)),
+        ("pids_max", count(limits.pids_max)),
+        ("open_files", count(limits.open_files)),
+        ("cpu_percent", count(limits.cpu_percent.map(u64::from))),
+        ("file_max", bytes(limits.file_bytes)),
+        ("tmp_size", bytes(limits.tmp_bytes)),
+        ("shm_size", bytes(limits.shm_bytes)),
+        ("tmp_dir", dir.map(|dir| dir.display().to_string())),
+        ("disk", bytes(disk)),
+    ];
+    writeln!(out, "resources:").expect("writing the policy report");
+    if set.iter().all(|(_, limit)| limit.is_none()) {
+        writeln!(out, "  (no limits)").expect("writing the policy report");
+    }
+    for (name, limit) in set {
+        if let Some(limit) = limit {
+            writeln!(out, "  {name}: {limit}").expect("writing the policy report");
+        }
     }
 }
 

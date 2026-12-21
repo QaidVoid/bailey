@@ -98,7 +98,7 @@ bailey run ./program
 bailey shell
 
 # See what is running, and end a run with everything it started.
-bailey run --name build --timeout 30m make
+bailey run --allow-read . --allow-write . --name build --timeout 30m make
 bailey ps
 bailey kill build
 

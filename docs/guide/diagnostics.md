@@ -139,8 +139,14 @@ bailey run --json ./program      # one line of JSON on stdout
 ```
 
 ```json
-{"applied":["landlock","seccomp","network namespace"],"skipped":[],"exit_code":0}
+{"applied":["landlock","seccomp","network namespace"],"skipped":[],"exit_code":0,"signal":null,"timed_out":false}
 ```
+
+`signal` is the number of the signal that ended the program, and `timed_out` says
+whether `--timeout` did.
+
+When a program fails on a terminal, bailey names the `bailey audit` command that shows
+what the policy did not grant it. `--quiet` leaves that out.
 
 ## Shell completions and a man page
 

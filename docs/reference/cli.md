@@ -64,8 +64,9 @@ the target, so `bailey run ./tool -c ./tool.conf` gives `-c ./tool.conf` to
 `./tool`. Bailey's own options go before the target.
 
 The `--http-*` flags describe the same layer as the `[http]` keys of the
-[configuration reference](/reference/config.md), and share their grammar: a
-rule is `[METHOD] HOST[:PORT][/PATH]`, a binding is `HOST AUTH SOURCE`. A
+[configuration reference](/reference/config.md), and set the same things: a
+rule is `[METHOD] HOST[:PORT][/PATH]`, and a binding is one argument of the form
+`HOST AUTH SOURCE`, where a config names each part in a key. A
 credential or log passed here stands where you stand, so it is accepted
 outright; the same keys in a project's `bailey.toml`, found by walking up the
 directory tree, are refused even when that file is trusted, because the file
@@ -292,7 +293,7 @@ Works on the layers that runs with a
 | `list` | List every kept layer, newest first |
 | `show` | List every path the layer changes, and where it is stored |
 | `diff` | Compare its files with the project, using the system `diff` |
-| `commit` | Write it to the project and drop it. Refused, with nothing written, where a path it touches changed since the run started |
+| `commit` | Write it to the project and drop it. Refused, with nothing written, where a path it touches changed in the project too |
 | `discard` | Delete it |
 
 `ID` is a name from `list`. Without it, the newest layer made from the current
@@ -313,7 +314,7 @@ bailey env diff <NAME>
 bailey env apply <NAME>
 bailey env reset <NAME>
 bailey env stop <NAME>
-bailey env remove <NAME>
+bailey env remove [--force] <NAME>
 ```
 
 Keeps [environments](/guide/agent-environments) that persist between sessions, in
@@ -329,7 +330,7 @@ which programs may build sandboxes of their own.
 | `apply` | Write the changes to the project. Refused, with nothing written, where a path it touches changed too |
 | `reset` | Drop the changes and keep the home |
 | `stop` | End every process in it |
-| `remove`, `rm` | Delete it with its changes and its home |
+| `remove`, `rm` | Delete it with its home. Refused while it holds changes that were not applied, unless `--force` is given |
 
 `update`, `apply`, `reset` and `remove` need the environment stopped. A name holds
 letters, digits, dots, dashes and underscores.

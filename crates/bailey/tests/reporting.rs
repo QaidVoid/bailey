@@ -1226,3 +1226,42 @@ fn a_grant_flag_for_a_missing_path_is_reported() {
         "{stderr}"
     );
 }
+
+/// `show` names where a grant is placed, and only the limits that are set.
+#[test]
+fn show_prints_placements_and_the_limits_that_are_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = "[filesystem]\nread = [{ path = \"/opt\", at = \"/elsewhere\" }]\n\
+                   [resources]\nmemory = \"2GiB\"\npids_max = 9\n";
+    write_profile(dir.path(), "placed", profile);
+    let shown = with_profiles(dir.path(), &["show", "-p", "placed", "/bin/true"]);
+    let shown = String::from_utf8_lossy(&shown.stdout).into_owned();
+    assert!(shown.contains("/opt -> /elsewhere\n"), "{shown}");
+    let limits = "resources:\n  memory: 2 GiB\n  pids_max: 9\n";
+    assert!(shown.contains(limits), "{shown}");
+    assert!(!shown.contains("cpu_percent"), "{shown}");
+    let bare = with_profiles(dir.path(), &["show", "/bin/true"]);
+    assert!(String::from_utf8_lossy(&bare.stdout).contains("resources:\n  (no limits)\n"));
+}
+
+/// Being let write a directory does not let a program read it, which is said.
+#[test]
+fn a_directory_that_can_only_be_written_is_pointed_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |grants: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_bailey"))
+            .current_dir(dir.path())
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .env("XDG_DATA_HOME", dir.path())
+            .arg("run")
+            .args(grants)
+            .arg("/bin/true")
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let said = "write the current directory and not read it";
+    assert!(run(&["--allow-write", "."]).contains(said));
+    assert!(!run(&["--allow-write", ".", "--allow-read", "."]).contains(said));
+}

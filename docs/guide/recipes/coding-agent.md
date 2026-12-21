@@ -18,8 +18,8 @@ execute = ["/usr/bin/git", "/usr/bin/cargo", "/usr/bin/rustc", "/usr/bin/sh"]
 deny = ["./.env", "./secrets"]
 
 [network]
-# An agent that cannot reach its model is not an agent. This costs the network
-# namespace: see /guide/network.
+# An agent that cannot reach its model is not an agent. The rule holds in a
+# network of the run's own: see /guide/network.
 egress_allow = [{ host = "*", port = 443 }]
 
 [resources]

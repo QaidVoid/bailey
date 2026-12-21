@@ -35,10 +35,10 @@ bailey: enforced: landlock, seccomp, network namespace, namespace isolation
 
 ```
 filesystem:
-  rwx /home/you/projects/thing      <- implicit
-  r-x /usr, /lib, /bin, ...         <- the untrusted floor
+  rwx- /home/you/projects/thing     <- implicit
+  r-x- /usr, /lib, /bin, ...        <- the untrusted floor
 network:
-  egress: DenyAll
+  egress: denied
 ```
 
 The implicit grant sits beneath the profile and every config layer, so any of

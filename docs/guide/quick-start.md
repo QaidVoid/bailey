@@ -16,27 +16,30 @@ profile base: untrusted
 config layers: (none)
 
 filesystem:
-  r-x /bin
-  r-- /etc
-  r-x /lib
-  r-x /lib64
-  r-- /proc
-  r-x /sbin
-  r-- /sys
-  r-x /home/you/programs/program
-  r-x /usr
+  r-x- /bin
+  r--- /etc
+  r-x- /lib
+  r-x- /lib64
+  r--- /proc
+  r-x- /sbin
+  r--- /sys
+  r-x- /home/you/programs/program
+  r-x- /usr
 network:
-  egress: DenyAll
+  egress: denied
+  dns: auto (dropped)
   bind_ports: []
-  mode: isolated (own namespace, loopback only, no route off the host)
+  publish_ports: []
+  mode: isolated (the policy denies egress: ...)
 devices:
-  rw- /dev/full
-  rw- /dev/null
-  r-- /dev/random
-  rw- /dev/tty
-  r-- /dev/urandom
-  r-- /dev/zero
-resources: ResourceLimits { memory_bytes: None, pids_max: None, cpu_percent: None, tmp_bytes: None, shm_bytes: None }
+  rw-- /dev/full
+  rw-- /dev/null
+  r--- /dev/random
+  rw-- /dev/tty
+  r--- /dev/urandom
+  r--- /dev/zero
+resources:
+  (no limits)
 home: /home/you/.local/share/bailey/program/home
   (private; the real home is not granted)
 environment:
