@@ -112,15 +112,20 @@ pub(crate) fn differences(
                 entry.permissions()
             );
         }
-        if !matches!(entry.kind, Kind::File(_)) || entry.is_unreadable() {
+        let was_file = real.is_some_and(|real| real.meta.is_file());
+        let deleted = entry.kind == Kind::Deletion && was_file;
+        let is_file = matches!(entry.kind, Kind::File(_)) && !entry.is_unreadable();
+        if !is_file {
             println!("{entry}");
-            continue;
+            if !deleted {
+                continue;
+            }
         }
-        let old = match real {
-            Some(real) if real.meta.is_file() => open_file(project, &entry.path).map(Some),
-            _ => Ok(None),
-        };
-        match old.and_then(|old| Ok((old, open_file(files, &entry.path)?))) {
+        let old = was_file
+            .then(|| open_file(project, &entry.path))
+            .transpose();
+        let new = is_file.then(|| open_file(files, &entry.path)).transpose();
+        match old.and_then(|old| Ok((old, new?))) {
             Ok((old, new)) => {
                 if !compare(program, entry, old, new)? {
                     break;
@@ -142,18 +147,25 @@ fn open_file(dir: &File, path: &Path) -> io::Result<OwnedFd> {
     }
 }
 
-/// Print how `new` differs from `old`. Returns whether anything still reads what
-/// is printed.
-fn compare(program: &Path, entry: &Entry, old: Option<OwnedFd>, new: OwnedFd) -> io::Result<bool> {
+/// Print how `new` differs from `old`, where either may be no file. Returns
+/// whether anything still reads what is printed.
+fn compare(
+    program: &Path,
+    entry: &Entry,
+    old: Option<OwnedFd>,
+    new: Option<OwnedFd>,
+) -> io::Result<bool> {
     let name = shown(&entry.path);
-    let (label, old) = match old {
-        Some(old) => (format!("a/{name}"), old),
-        None => ("/dev/null".to_owned(), File::open("/dev/null")?.into()),
+    let side = |prefix: &str, file: Option<OwnedFd>| match file {
+        Some(file) => Ok((format!("{prefix}/{name}"), file)),
+        None => File::open("/dev/null").map(|none| ("/dev/null".to_owned(), none.into())),
     };
+    let (before, old) = side("a", old)?;
+    let (after, new) = side("b", new)?;
     let passed = [old.as_raw_fd(), new.as_raw_fd()];
     let mut command = Command::new(program);
     command
-        .args(["-u", "--label", &label, "--label", &format!("b/{name}")])
+        .args(["-u", "--label", &before, "--label", &after])
         .args(passed.map(|fd| format!("/dev/fd/{fd}")));
     unsafe {
         command.pre_exec(move || {
@@ -166,9 +178,9 @@ fn compare(program: &Path, entry: &Entry, old: Option<OwnedFd>, new: OwnedFd) ->
         });
     }
     let ended = command.status()?;
-    match ended.signal() {
-        None => Ok(true),
-        Some(libc::SIGPIPE) => Ok(false),
-        Some(_) => Err(io::Error::other(format!("`diff` failed on {name}"))),
+    match (ended.code(), ended.signal()) {
+        (Some(0 | 1), _) => Ok(true),
+        (_, Some(libc::SIGPIPE)) => Ok(false),
+        _ => Err(io::Error::other(format!("`diff` failed on {name}"))),
     }
 }

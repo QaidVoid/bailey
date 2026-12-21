@@ -1288,6 +1288,7 @@ fn a_diff_lists_each_kind_while_sessions_run() {
         "1 added, 1 modified, 1 deleted",
         "-a\n+changed",
         "deleted   b",
+        "+++ /dev/null",
         "+c",
     ] {
         assert!(seen.contains(line), "no `{line}` in {seen}");
