@@ -207,7 +207,10 @@ impl RelayGuard {
 
 impl Drop for RelayGuard {
     fn drop(&mut self) {
-        remove_staged(&self.dir);
+        for relay in &self.relays {
+            let _ = std::fs::remove_file(&relay.listener_path);
+        }
+        let _ = std::fs::remove_dir(&self.dir);
     }
 }
 
@@ -215,20 +218,20 @@ impl Drop for RelayGuard {
 /// `dir`, in order.
 pub(crate) fn listen_all(at_paths: &[PathBuf], dir: &Path) -> io::Result<RelayGuard> {
     std::fs::create_dir_all(dir)?;
-    let mut relays = Vec::new();
+    let mut guard = RelayGuard {
+        dir: dir.to_path_buf(),
+        relays: Vec::new(),
+    };
     for (index, at) in at_paths.iter().enumerate() {
         let listener_path = dir.join(index.to_string());
         let listener = UnixListener::bind(&listener_path)?;
-        relays.push(Relay {
+        guard.relays.push(Relay {
             at: at.clone(),
             listener_path,
             listener,
         });
     }
-    Ok(RelayGuard {
-        dir: dir.to_path_buf(),
-        relays,
-    })
+    Ok(guard)
 }
 
 /// The per-run directory holding this run's staged relay sockets.
@@ -260,15 +263,27 @@ pub(crate) fn sweep_stale() {
     }
 }
 
-/// Remove the sockets in `dir`, and `dir` itself once that leaves it empty. A
-/// directory that holds anything else is not one of a run's, whatever its name.
+/// Remove the staging directory `dir` with its sockets. One that holds anything
+/// else is not a run's, whatever its name, and is left as it is.
 fn remove_staged(dir: &Path) {
     use std::os::unix::fs::FileTypeExt;
 
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        if entry.file_type().is_ok_and(|kind| kind.is_socket()) {
-            let _ = std::fs::remove_file(entry.path());
-        }
+    let Ok(entries) = std::fs::read_dir(dir).and_then(Iterator::collect::<io::Result<Vec<_>>>)
+    else {
+        return;
+    };
+    let staged = |entry: &std::fs::DirEntry| {
+        let numbered = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.parse::<usize>().is_ok());
+        numbered && entry.file_type().is_ok_and(|kind| kind.is_socket())
+    };
+    if !entries.iter().all(staged) {
+        return;
+    }
+    for entry in entries {
+        let _ = std::fs::remove_file(entry.path());
     }
     let _ = std::fs::remove_dir(dir);
 }
@@ -277,6 +292,25 @@ fn remove_staged(dir: &Path) {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    #[test]
+    fn only_the_sockets_of_a_run_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("staged");
+        let at = [PathBuf::from("/run/one")];
+        let guard = listen_all(&at, &staged).unwrap();
+        let _other = UnixListener::bind(staged.join("editor.sock")).unwrap();
+        drop(guard);
+        assert!(!staged.join("0").exists() && staged.join("editor.sock").exists());
+
+        let _numbered = UnixListener::bind(staged.join("0")).unwrap();
+        remove_staged(&staged);
+        assert!(staged.join("0").exists() && staged.join("editor.sock").exists());
+
+        std::fs::remove_file(staged.join("editor.sock")).unwrap();
+        remove_staged(&staged);
+        assert!(!staged.exists());
+    }
 
     /// A service listening on the host, a relay in front of it, and a client
     /// that only knows the relay: the bytes must make the round trip. This is

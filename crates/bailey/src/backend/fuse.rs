@@ -72,14 +72,15 @@ impl FuseGuard {
         for (index, mount) in mounts.iter().enumerate() {
             let host = guard.run_dir.join(index.to_string());
             std::fs::create_dir_all(&host).map_err(BackendError::Io)?;
-            if let Err(error) = run_mount(mount, &host) {
-                let _ = std::fs::remove_dir(&host);
-                return Err(error);
+            let ran = run_mount(mount, &host);
+            if ran.is_err() && std::fs::remove_dir(&host).is_ok() {
+                return ran.map(|()| guard);
             }
             guard.mounts.push(Mounted {
                 host,
                 at: mount.at.clone(),
             });
+            ran?;
         }
         Ok(guard)
     }
@@ -282,7 +283,7 @@ mod tests {
     fn a_failing_mount_takes_down_the_ones_before_it() {
         let dir = tempfile::tempdir().unwrap();
         let run_dir = dir.path().join("run");
-        let mounts = ["true", "false"].map(|command| FuseMount {
+        let mounts = ["true", "false", "true"].map(|command| FuseMount {
             command: command.into(),
             at: "/mnt/data".into(),
         });
