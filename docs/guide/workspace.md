@@ -148,7 +148,7 @@ the run started, naming each. Files the target did not touch do not matter.
 
 ```
 bailey: the changes to /home/you/projects/thing were not committed, because it changed too:
-  src/main.rs: changed since the run started
+  src/main.rs: changed in the project too
 ```
 
 A file the target moved to another name reads as one that was there before, so a

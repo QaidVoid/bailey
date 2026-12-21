@@ -108,7 +108,9 @@ fn own(
     };
     let mut record = environment.read()?;
     record.run = Run::Stopped(reason);
+    let emptied = environment.empty_tmp();
     environment.write(&record)?;
+    emptied?;
     Ok(())
 }
 
@@ -147,7 +149,11 @@ fn watch(environment: &Environment) -> anyhow::Result<bool> {
 
 /// The storage `environment` uses, in bytes.
 pub(super) fn measure(environment: &Environment) -> io::Result<u64> {
-    usage::measure(&[&environment.upper(), &environment.home()])
+    usage::measure(&[
+        &environment.upper(),
+        &environment.home(),
+        &environment.tmp(),
+    ])
 }
 
 /// Make the network, and hold the sandbox in it until it ends. Returns how it
@@ -202,6 +208,11 @@ fn keep(
     let place = Place {
         upper: environment.upper(),
         work: environment.work(),
+        tmp: policy
+            .resources
+            .tmp_bytes
+            .is_none()
+            .then(|| environment.tmp()),
         identity: (record.baseline.device, record.baseline.inode),
         lock: life.as_raw_fd(),
         entry: entry.as_raw_fd(),

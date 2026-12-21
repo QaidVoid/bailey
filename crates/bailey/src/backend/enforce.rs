@@ -559,7 +559,8 @@ impl EnforceBackend {
             }
             None => (policy, None),
         };
-        let world = World::derive(&target.program, policy, isolated);
+        let mut world = World::derive(&target.program, policy, isolated);
+        world.private_tmp |= environment.is_some();
         if let Some(exposure) = workspace::exposure(policy, isolated, nested) {
             report.note(exposure);
         }
@@ -834,7 +835,10 @@ impl EnforceBackend {
                         .chain(workspace::store::state_dir())
                         .collect::<Vec<_>>(),
                 )?;
-                plan.read_only_binds = environment.is_some();
+                if let Some(place) = environment {
+                    plan.read_only_binds = true;
+                    plan.tmp_dir = place.tmp.clone();
+                }
                 staging.dirs.push(plan.staging.clone());
                 // The bind source has to exist before it is bound at /tmp. It
                 // is created empty, which is what /tmp starts as anyway.

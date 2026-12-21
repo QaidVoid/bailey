@@ -47,6 +47,8 @@ pub(crate) struct Place {
     pub upper: PathBuf,
     /// The directory overlayfs prepares them in.
     pub work: PathBuf,
+    /// The directory on the disk that is its `/tmp`, unless that is in memory.
+    pub tmp: Option<PathBuf>,
     /// The device and inode of the project.
     pub identity: (u64, u64),
     /// The lock that says the environment runs.
@@ -321,12 +323,34 @@ pub(crate) fn stop(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Delete the environment called `name`.
-pub(crate) fn remove(name: &str) -> anyhow::Result<()> {
+/// Delete the environment called `name`. Project changes that were not applied
+/// go with it only when `force` is given.
+pub(crate) fn remove(name: &str, force: bool) -> anyhow::Result<()> {
     let (environment, _life, record) = hold(name)?;
+    let changes = usage::open_own(&environment.upper())
+        .and_then(|upper| workspace::pending(&record.baseline, &upper, &record.denied()));
+    let holds = match &changes {
+        Ok(changes) if changes.differing().next().is_none() => None,
+        Ok(changes) => Some(format!(
+            "changes its project does not: {}",
+            changes.counts()
+        )),
+        Err(error) => Some(format!("changes that cannot be read: {error}")),
+    };
+    if let Some(holds) = &holds
+        && !force
+    {
+        anyhow::bail!(
+            "`{name}` holds {holds}. Look at them with `bailey env diff {name}` and write them \
+             with `bailey env apply {name}`, or drop them with `bailey env remove --force {name}`"
+        );
+    }
     sweep(&environment, &record);
     environment.remove()?;
     eprintln!("bailey: removed `{name}`");
+    if let Some(holds) = holds {
+        eprintln!("bailey: it held {holds}");
+    }
     Ok(())
 }
 

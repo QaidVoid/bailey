@@ -187,7 +187,7 @@ impl Drop for User {
         {
             let name = entry.unwrap().file_name();
             self.env(&["stop", name.to_str().unwrap()]);
-            self.env(&["remove", name.to_str().unwrap()]);
+            self.env(&["remove", "--force", name.to_str().unwrap()]);
         }
     }
 }
@@ -630,6 +630,7 @@ fn a_failed_start_says_why() {
         return;
     }
     let user = User::new();
+    user.enter("echo changed > a").succeeded();
     let work = user.store("work");
     fs::rename(&work, user.store("aside")).unwrap();
     user.enter("true").exited(1).says("could not be started");
@@ -1374,11 +1375,78 @@ fn a_removed_environment_frees_its_name() {
     let user = User::new();
     user.enter("echo c > c; mkdir -p ~/closed/in; touch ~/closed/in/file; chmod 500 ~/closed/in")
         .succeeded();
-    user.env(&["remove", "work"]).succeeded();
+    user.env(&["remove", "work"])
+        .exited(1)
+        .says("1 added, 0 modified, 0 deleted")
+        .says("bailey env apply work");
+    assert_eq!(user.project_layer("c").metadata().unwrap().len(), 2);
+    user.env(&["remove", "--force", "work"])
+        .succeeded()
+        .says("1 added");
     let left = fs::read_dir(user.path("state/bailey/envs")).unwrap();
     assert_eq!(left.count(), 0);
     user.env(&["create", "work"]).succeeded();
     user.enter("ls -A ~; test ! -e c").succeeded().prints("");
+}
+
+/// What changed in the project while the layer held nothing is no conflict.
+#[test]
+fn an_unused_layer_starts_from_the_project_as_it_is() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.write("a", "mine\n");
+    user.enter("cat a; echo theirs >> a").prints("mine\n");
+    user.env(&["apply", "work"]).succeeded();
+    assert_eq!(user.read("a"), "mine\ntheirs\n");
+}
+
+/// `/tmp` is on the disk, where a browser or a build finds room, and goes when
+/// the environment stops. A size for it asks for memory instead.
+#[test]
+fn a_tmp_is_on_the_disk_until_the_environment_stops() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    let session = user.stay();
+    user.enter("echo kept > /tmp/file").succeeded();
+    let stored = user.store("tmp/file");
+    assert_eq!(fs::read_to_string(&stored).unwrap(), "kept\n");
+    session.leave().succeeded();
+    assert!(!stored.exists());
+    user.configure("[resources]\ntmp_size = \"16MiB\"\n");
+    user.enter("test ! -e /tmp/file; stat -f -c %T /tmp")
+        .succeeded()
+        .prints("tmpfs\n");
+}
+
+#[test]
+fn a_program_installed_in_the_home_is_found() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.enter(
+        "mkdir -p ~/.local/bin; printf '#!/bin/sh\\necho found\\n' > ~/.local/bin/tool; \
+         chmod +x ~/.local/bin/tool",
+    )
+    .succeeded();
+    user.enter("tool").succeeded().prints("found\n");
+    user.configure("[env.set]\nPATH = \"/usr/bin:/bin\"\n");
+    user.enter("command -v tool || echo gone").prints("gone\n");
+}
+
+#[test]
+fn a_program_can_open_a_terminal_of_its_own() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.python("import os; print(os.ttyname(os.openpty()[1]))")
+        .succeeded()
+        .prints("/dev/pts/0\n");
 }
 
 #[test]
@@ -1538,7 +1606,7 @@ fn a_removal_cleans_up_after_a_killed_apply() {
     });
     let left = user.project(".bailey-commit-work-0123456789abcdef");
     fs::write(&left, "").unwrap();
-    user.env(&["remove", "work"]).succeeded();
+    user.env(&["remove", "--force", "work"]).succeeded();
     assert!(!left.exists());
 }
 

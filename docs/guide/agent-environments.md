@@ -31,7 +31,11 @@ your disk, and the real directory stays as it is until you apply the layer.
   [trusted](/guide/trusting-a-config) project config.
 - **A network of its own**, as the policy says. A denied egress leaves only the
   loopback device.
-- **A private `/tmp`**, which is dropped when the environment stops.
+- **A private `/tmp`** on your disk, which is dropped when the environment stops. Set
+  `[resources] tmp_size` for one in memory.
+- **Terminals of its own**, so that tmux and test suites which open one work.
+
+Programs in `~/.local/bin` of its home are found by name.
 
 Several sessions can be open at once. They share processes, files and network, so
 a server started in one is reachable from another. The environment starts with the
@@ -88,7 +92,9 @@ to start instead, and names the rule:
 
 `bailey env diff` works at any time. `bailey env apply` needs the environment
 stopped. It checks everything first and writes nothing if you changed a path that
-the agent changed too. Afterwards the layer is empty, and the home is untouched.
+the agent changed too. Afterwards the layer is empty, and the home is untouched. While
+the layer is empty, each start takes the project as it is, so your own commits in
+between are no conflict.
 
 Read the diff with the care a patch from a stranger deserves. A script or a file
 in `.git` runs with your authority once it is in the project.
@@ -99,15 +105,18 @@ where a reset leaves it alone, then reset. An apply that stopped part way may ha
 written some of the changes to the project already, and a reset does not undo
 those.
 
+`bailey env remove` refuses while there are changes you did not apply. `--force` drops
+them.
+
 ## Disk use
 
-The layer and the home are on your disk, in `$XDG_STATE_HOME/bailey/envs`, or
+The layer, the home and `/tmp` are on your disk, in `$XDG_STATE_HOME/bailey/envs`, or
 `~/.local/state/bailey/envs`. `[resources] disk` caps them together, at 20 GiB by
 default. The cap is soft: bailey measures at intervals, stops an environment that
 is over it, and refuses to start it again until you make room. `bailey env reset`
 frees the layer. `bailey env list` shows the last measurement.
 
-The private `/tmp` and `/dev/shm` are in memory and count towards neither. Set
+The private `/dev/shm`, and a `/tmp` with a `tmp_size`, are in memory and do not count. Set
 `[resources] memory` beside `disk` to bound them.
 
 ## What it needs

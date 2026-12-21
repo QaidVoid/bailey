@@ -19,6 +19,7 @@ use crate::policy::Policy;
 use crate::registry::{self, Process, check_name, flock, names_inode};
 use crate::workspace::Baseline;
 use crate::workspace::store::{State, make_private, state_dir, sync_directory};
+use crate::workspace::tree::names;
 
 /// The record format this build reads and writes.
 const VERSION: u32 = 1;
@@ -211,6 +212,7 @@ impl Environment {
                 .open(self.lock_path(lock))?;
         }
         private_dir(&self.home())?;
+        self.empty_tmp()?;
         self.make_layer(&baseline)?;
         self.write(&Record {
             version: VERSION,
@@ -270,6 +272,11 @@ impl Environment {
     /// The directory overlayfs prepares changes in.
     pub(super) fn work(&self) -> PathBuf {
         self.dir.join("work")
+    }
+
+    /// What every session sees at `/tmp`.
+    pub(super) fn tmp(&self) -> PathBuf {
+        self.dir.join("tmp")
     }
 
     /// The home of every session.
@@ -398,9 +405,25 @@ impl Environment {
         })
     }
 
-    /// Drop the project's changes, so that the layer starts from the project
-    /// as it is now. The caller holds [`Lock::Life`].
-    pub(super) fn empty_layer(&self, record: &mut Record) -> io::Result<()> {
+    /// Drop what `/tmp` holds. The caller holds [`Lock::Life`].
+    pub(super) fn empty_tmp(&self) -> io::Result<()> {
+        usage::erase(&self.tmp())?;
+        private_dir(&self.tmp())?;
+        fs::set_permissions(self.tmp(), fs::Permissions::from_mode(0o1777))
+    }
+
+    /// Have a layer that holds nothing start from the project as it is now, so
+    /// that what changed in the project before is no conflict. The caller holds
+    /// [`Lock::Life`].
+    pub(super) fn renew_layer(&self, record: &mut Record) -> io::Result<()> {
+        let upper = usage::open_own(&self.upper())?;
+        if record.apply != State::Kept || !names(&upper)?.is_empty() {
+            return Ok(());
+        }
+        self.fresh_layer(record)
+    }
+
+    fn fresh_layer(&self, record: &mut Record) -> io::Result<()> {
         let project = &record.baseline.project;
         let baseline = Baseline::of(project).map_err(|error| {
             io::Error::new(error.kind(), format!("`{}`: {error}", project.display()))
@@ -410,6 +433,13 @@ impl Environment {
         }
         self.make_layer(&baseline)?;
         record.baseline = baseline;
+        Ok(())
+    }
+
+    /// Drop the project's changes, so that the layer starts from the project
+    /// as it is now. The caller holds [`Lock::Life`].
+    pub(super) fn empty_layer(&self, record: &mut Record) -> io::Result<()> {
+        self.fresh_layer(record)?;
         record.apply = State::Kept;
         record.usage = None;
         if let Ok(bytes) = owner::measure(self) {

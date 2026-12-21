@@ -157,6 +157,7 @@ mod tests {
 
     #[test]
     fn a_grant_that_holds_the_home_is_refused() {
+        let _env = crate::test_support::env_lock();
         let home = real_home().unwrap();
         let said = refusal(|policy| policy.filesystem.push(grant(&home, Access::READ)));
         assert!(said.unwrap().contains("home of its own"));

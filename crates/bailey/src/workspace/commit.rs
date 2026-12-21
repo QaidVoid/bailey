@@ -65,7 +65,7 @@ pub(super) fn conflicts(
         });
     };
     let changed = |node: &Node| node.changed_since(baseline.started);
-    const CHANGED: &str = "changed since the run started";
+    const CHANGED: &str = "changed in the project too";
 
     let mut counterparts = Counterparts::of(project);
     for (entry, differs) in changes.applied() {
@@ -73,10 +73,7 @@ pub(super) fn conflicts(
             Ok(Some(real)) => real,
             Ok(None) => {
                 if entry.copied {
-                    conflict(
-                        &entry.path,
-                        "not there any more, and its directory changed since the run started",
-                    );
+                    conflict(&entry.path, "not in the project any more");
                 }
                 continue;
             }

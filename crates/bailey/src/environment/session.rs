@@ -24,12 +24,16 @@ use crate::backend::network::NetworkMode;
 use crate::backend::pidfd::PidFd;
 use crate::backend::world::{self, World};
 use crate::cli;
-use crate::policy::ResourceLimits;
+use crate::policy::{Access, FsRule, Policy, ResourceLimits};
 use crate::workspace;
 use crate::workspace::layer::size;
 
 /// How long to wait for an environment to end with its last session.
 const LEAVING: Duration = Duration::from_millis(100);
+
+/// How long the holder may take to answer before it is asked again, since it may
+/// have looked just before the session was gone.
+const ASKING: Duration = Duration::from_millis(10);
 
 /// How long the processes that kept an ended environment may take to go.
 const CLEARING: Duration = Duration::from_secs(2);
@@ -78,8 +82,11 @@ pub(super) fn enter(
 /// Tell the holder that a session ended, and wait for the environment to stop
 /// if it was the last one, so that a command after this finds it stopped.
 fn leave(environment: &Environment, init: &PidFd) -> anyhow::Result<()> {
-    if init.signal(libc::SIGCHLD).is_ok() && !init.wait_exit(Some(Instant::now() + LEAVING))? {
-        return Ok(());
+    let patience = Instant::now() + LEAVING;
+    while init.signal(libc::SIGCHLD).is_ok() && !init.wait_exit(Some(Instant::now() + ASKING))? {
+        if Instant::now() > patience {
+            return Ok(());
+        }
     }
     let deadline = Instant::now() + CLEARING;
     while environment.hold_stopped()?.is_none() && Instant::now() < deadline {
@@ -136,6 +143,8 @@ fn attempt(
                 environment.name
             );
         }
+        environment.empty_tmp()?;
+        environment.renew_layer(&mut record)?;
         let earlier = record.launch.replace(launch);
         if let Err(full) = refuse_full(environment, &mut record) {
             record.launch = earlier;
@@ -182,6 +191,7 @@ fn resolve(environment: &Environment, project: &Path, record: &Record) -> anyhow
         .insert("BAILEY_SANDBOX_DIR".into(), project.display().to_string());
     let refused = |reason| anyhow::anyhow!("`{}` cannot be entered: {reason}", environment.name);
     accept::check(policy, project, &shell).map_err(refused)?;
+    furnish(policy, &shell);
     cli::apply_network_flags(policy, &record.flags.network)?;
     let network = cli::network_decision_for_show(policy, &record.flags.network)?;
     if network.mode == NetworkMode::LandlockOnly {
@@ -195,6 +205,21 @@ fn resolve(environment: &Environment, project: &Path, record: &Record) -> anyhow
         hooks: resolved.hooks,
         shell,
     })
+}
+
+/// Give `policy` what an environment has beyond an ordinary run: terminals of
+/// its own, and the programs installed in its home.
+fn furnish(policy: &mut Policy, shell: &Path) {
+    policy.filesystem.push(FsRule {
+        path: "/dev/pts".into(),
+        access: Access::READ | Access::WRITE,
+        at: None,
+    });
+    if !policy.env.passes("PATH") {
+        let home = World::derive(shell, policy, true).home_inside;
+        let path = format!("{}/.local/bin:{}", home.display(), world::SANDBOX_PATH);
+        policy.env.set.entry("PATH".into()).or_insert(path);
+    }
 }
 
 /// Measure the storage, and refuse to start over the cap.
@@ -267,7 +292,8 @@ fn run(
         Some((program, arguments)) => (OsStr::new(program), arguments),
         None => (shell, command),
     };
-    let world = World::derive(&launch.shell, policy, true);
+    let mut world = World::derive(&launch.shell, policy, true);
+    world.private_tmp = true;
     let visible = workspace::visible(policy, project);
     let started_in = caller.canonicalize().ok().and_then(|caller| {
         caller
