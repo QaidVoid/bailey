@@ -745,9 +745,9 @@ fn handle_notification(reads: &mut Reads, pid: u32, nr: i64, args: [u64; 6], fir
             Err(err) => failed(err),
         },
         libc::SYS_execveat => {
-            if args[4] & AT_EMPTY_PATH != 0 {
-                // The kernel opens the file `dirfd` names; the path argument
-                // is ignored.
+            let unnamed = args[4] & AT_EMPTY_PATH != 0
+                && reads.read(pid, args[1], 1).is_ok_and(|first| first == [0]);
+            if unnamed {
                 return match base_directory_path(pid, int_arg(args[0])) {
                     Some(path) => Step::Recorded(vec![event(
                         AccessKind::Execute,
@@ -1132,6 +1132,14 @@ mod tests {
             let arguments = [name.as_ptr(), std::ptr::null()];
             libc::syscall(
                 libc::SYS_execveat,
+                libc::open(c"/usr".as_ptr(), libc::O_PATH | libc::O_CLOEXEC),
+                c"no-such-program".as_ptr(),
+                arguments.as_ptr(),
+                arguments[1..].as_ptr(),
+                libc::AT_EMPTY_PATH,
+            );
+            libc::syscall(
+                libc::SYS_execveat,
                 fd,
                 c"".as_ptr(),
                 arguments.as_ptr(),
@@ -1139,14 +1147,14 @@ mod tests {
                 libc::AT_EMPTY_PATH,
             );
         });
-        assert!(
-            outcome.events.iter().any(|event| {
-                event.kind == AccessKind::Execute
-                    && event.resource == Resource::Path(program.clone())
-            }),
-            "{:?}",
-            outcome.events
-        );
+        let executed: Vec<_> = outcome
+            .events
+            .iter()
+            .filter(|event| event.kind == AccessKind::Execute)
+            .map(|event| event.resource.clone())
+            .collect();
+        let named = Resource::Path("/usr/no-such-program".into());
+        assert_eq!(executed, [named, Resource::Path(program)]);
     }
 
     /// A relative open naming `..` cannot be placed by joining: the kernel

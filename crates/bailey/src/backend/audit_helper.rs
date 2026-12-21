@@ -19,9 +19,11 @@ use std::ffi::OsStr;
 use std::io::{self, BufReader, Read, Write};
 use std::mem::size_of;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use bailey_common::{
@@ -50,7 +52,8 @@ pub struct Recorder {
     process: Child,
     handle: PidFd,
     stdin: Option<std::process::ChildStdin>,
-    stdout: ChildStdout,
+    stdout: Option<ChildStdout>,
+    reader: Option<JoinHandle<(Trace, bool)>>,
 }
 
 impl Drop for Recorder {
@@ -83,7 +86,8 @@ impl Recorder {
             process,
             handle,
             stdin,
-            stdout,
+            stdout: Some(stdout),
+            reader: None,
         };
 
         let mut hello = [0u8; 2];
@@ -119,7 +123,20 @@ impl Recorder {
     }
 
     fn read_by(&mut self, buf: &mut [u8], deadline: Instant) -> io::Result<()> {
-        Bounded::new(&mut self.stdout, &self.handle, deadline)?.read_exact(buf)
+        let stdout = self.stdout.as_mut().expect("nothing reads the trace yet");
+        Bounded::new(stdout, &self.handle, deadline)?.read_exact(buf)
+    }
+
+    /// Take the trace off the helper's hands from now on, since it stops
+    /// observing while what it sends has no room.
+    fn read_trace(&mut self) {
+        let Some(mut stdout) = self.stdout.take() else {
+            return;
+        };
+        self.reader = Some(std::thread::spawn(move || {
+            set_blocking(&stdout);
+            read_frames(&mut BufReader::new(&mut stdout))
+        }));
     }
 
     /// Tell the helper what to observe, and wait for it to confirm.
@@ -147,6 +164,7 @@ impl Recorder {
                 "audit helper sent an unrecognised acknowledgement".into(),
             ));
         }
+        self.read_trace();
         Ok(())
     }
 
@@ -156,12 +174,11 @@ impl Recorder {
         // Closing stdin is the stop signal; the helper drains, writes its
         // summary, and exits.
         drop(self.stdin.take());
+        self.read_trace();
         let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-        let (mut trace, complete) = match Bounded::new(&mut self.stdout, &self.handle, deadline) {
-            Ok(stdout) => read_frames(&mut BufReader::new(stdout)),
-            Err(_) => (Trace::new(Vec::new(), 0), false),
-        };
         let ended = self.handle.reap_by(&mut self.process, deadline);
+        let read = self.reader.take().and_then(|reader| reader.join().ok());
+        let (mut trace, complete) = read.unwrap_or_else(|| (Trace::new(Vec::new(), 0), false));
         if !complete || ended.is_err() {
             lose(
                 &mut trace,
@@ -275,6 +292,15 @@ fn resume(pid: u32) -> Result<(), BackendError> {
         return Err(BackendError::Io(std::io::Error::last_os_error()));
     }
     Ok(())
+}
+
+/// Have reads from `stream` wait again, after a bounded one.
+fn set_blocking(stream: &ChildStdout) {
+    let fd = stream.as_raw_fd();
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+    }
 }
 
 /// Read the helper's framed stream into a trace, and say whether it reached the
@@ -480,7 +506,8 @@ mod tests {
         Recorder {
             handle: PidFd::of_child(&mut process).unwrap(),
             stdin: process.stdin.take(),
-            stdout: process.stdout.take().unwrap(),
+            stdout: process.stdout.take(),
+            reader: None,
             process,
         }
     }
@@ -532,6 +559,30 @@ mod tests {
         assert_eq!(trace.dropped, 1);
         let kinds: Vec<_> = trace.events.iter().map(|event| event.kind).collect();
         assert_eq!(kinds, [AccessKind::Read, AccessKind::Write]);
+    }
+
+    /// A pipe holds a small part of a busy trace, and a helper that waits for
+    /// room in it observes nothing.
+    #[test]
+    fn a_trace_is_read_while_the_target_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let sent = dir.path().join("sent");
+        let frame = 1 + size_of::<AccessRecord>();
+        let script = format!(
+            "head -c 12 > /dev/null; printf '\\{ACK:03o}'; \
+             head -c {} /dev/zero | tr '\\0' '\\{FRAME_RECORD:03o}'; : > {}; cat",
+            2000 * frame,
+            sent.display()
+        );
+        let mut recorder = recorder(&script);
+        recorder.observe(1, NO_CGROUP).unwrap();
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        while !sent.exists() {
+            assert!(Instant::now() < deadline, "the helper waits for a reader");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let trace = recorder.finish();
+        assert_eq!(trace.events.len() as u64 + trace.dropped, 2000);
     }
 
     #[test]
