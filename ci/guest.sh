@@ -27,7 +27,8 @@
 #   route to configure the private namespace from.
 #
 #   The guest reads the host's /etc/resolv.conf, which often names a resolver
-#   on the host's loopback. QEMU's user networking answers on 10.0.2.3.
+#   on the host's loopback. QEMU's user networking answers on 10.0.2.3. The
+#   file can also be a link into the guest's empty /run.
 set -eu
 
 if [ "$#" -lt 1 ]; then
@@ -47,7 +48,12 @@ ip link set eth0 up 2>/dev/null || true
 ip addr add 10.0.2.15/24 dev eth0 2>/dev/null || true
 ip route add default via 10.0.2.2 2>/dev/null || true
 echo 'nameserver 10.0.2.3' > /run/bailey-resolv.conf
-mount --bind /run/bailey-resolv.conf /etc/resolv.conf || true
+resolv_conf=$(readlink -m /etc/resolv.conf)
+if [ ! -e "$resolv_conf" ]; then
+    mkdir -p "$(dirname "$resolv_conf")"
+    : > "$resolv_conf"
+fi
+mount --bind /run/bailey-resolv.conf "$resolv_conf"
 truncate -s 2G /run/bailey-tmp.ext4
 mkfs.ext4 -q /run/bailey-tmp.ext4
 mount -o loop /run/bailey-tmp.ext4 /tmp
