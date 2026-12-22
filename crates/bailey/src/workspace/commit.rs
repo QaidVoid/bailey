@@ -401,14 +401,27 @@ fn unlink(parent: &File, name: &OsStr, flags: libc::c_int) -> io::Result<()> {
 }
 
 /// Have two names in `parent` trade places, so that neither is ever missing.
+/// The system call is made directly, since musl has no function for it.
 fn exchange(parent: &File, one: &OsStr, other: &OsStr) -> io::Result<()> {
     let (one, other) = (
         CString::new(one.as_bytes())?,
         CString::new(other.as_bytes())?,
     );
     let dir = parent.as_raw_fd();
-    let flags = libc::RENAME_EXCHANGE;
-    done(unsafe { libc::renameat2(dir, one.as_ptr(), dir, other.as_ptr(), flags) })
+    let exchanged = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            dir,
+            one.as_ptr(),
+            dir,
+            other.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    if exchanged != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn rename(parent: &File, from: &OsStr, to: &OsStr) -> io::Result<()> {
