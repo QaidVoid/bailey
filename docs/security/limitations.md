@@ -61,9 +61,7 @@ to reach the helpers it started.
 
 A policy that denies egress keeps its own network namespace even when it binds a
 port. Loopback is up in there, so the service can be reached by anything else in
-the same sandbox, and the ports the policy binds are also the ports it may
-connect to, since a port bound and then not connectable is a port bound for
-nothing.
+the same sandbox, on whatever port it listens.
 
 Nothing outside can reach it. Publishing the port would mean using the host's
 network namespace, and that hands the run UDP, QUIC, DNS and ICMP as well, none
@@ -540,8 +538,8 @@ reach it. What cleans up depends on the network:
 - In a private network namespace that carries egress, a second bailey process
   remains until the target exits and cleans up after it. The name stays taken
   until then.
-- Otherwise nothing cleans up. The name is free at once, the run's cgroup stays
-  behind, and the next run removes the leftover staging directory.
+- Otherwise nothing cleans up. The name is free at once. The next run removes the
+  leftover staging directory, and the cgroup once the target is gone.
 
 ### A target that can write the registry can hide runs
 
@@ -700,6 +698,23 @@ enforcement gives you its own error and nothing more.
 
 `bailey audit` is the answer to "what was it trying to reach", and it records
 every access rather than only the denied ones.
+
+### An open descriptor of the caller is passed on
+
+A target inherits the descriptors that are open where bailey was started, as any
+program does. That is what makes `bailey run cat <(command)` work. Landlock checks a
+file when it is opened, so what the target can do with such a descriptor does not
+depend on the policy. A shell has none beyond its three streams unless you opened
+one. An environment passes on the three streams alone.
+
+### A write grant beneath the home can also be read
+
+In an isolated run the private home takes the place of your home, and the target
+may read and write it. Landlock extends that right to everything mounted beneath
+it, so a directory in your home that was granted with `--allow-write` alone can be
+read too. Denied paths stay closed, read-only paths stay read-only, and nothing
+becomes executable. Outside the home, and with `--no-isolate`, a write grant does
+not include reading. Use `--deny` for what the target must not read.
 
 ### The seccomp filter is a denylist
 

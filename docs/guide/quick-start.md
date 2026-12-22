@@ -40,10 +40,10 @@ devices:
   r--- /dev/zero
 resources:
   (no limits)
-home: /home/you/.local/share/bailey/program/home
-  (private; the real home is not granted)
+home: /home/you
+  (private; kept in /home/you/.local/share/bailey/program/home)
 environment:
-  HOME=/home/you/.local/share/bailey/program/home  (base)
+  HOME=/home/you  (base)
   LANG=C.UTF-8  (base)
   ...
 ```

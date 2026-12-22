@@ -219,8 +219,8 @@ over IPv4 is published, never UDP or IPv6. See
 Destination rules, UDP rules and `dns = "deny"` are enforced by netfilter in
 the private namespace, so they need it: under `auto` they make the namespace
 required, and with `mode = "host"` resolution refuses the run naming the layer
-that set the rule. A port-only TCP rule needs no namespace, because Landlock
-enforces it wherever the run lands.
+that set the rule. A port-only TCP rule needs no namespace: with
+`mode = "host"` Landlock enforces it.
 
 `egress_deny` entries drop traffic to a destination ahead of every allowance,
 so `egress = "allow"` with a deny entry is the usual "everything except"

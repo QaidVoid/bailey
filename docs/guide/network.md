@@ -87,8 +87,8 @@ refused, naming the layers that set them.
 `mode = "private"` gives the target its own network namespace after all, with
 connectivity supplied by [pasta](https://passt.top). The target sees a private
 address and a synthetic MAC in place of the host's; egress still leaves over the
-host's connection, and the policy's TCP ports are enforced by Landlock inside
-the namespace exactly as they are without it.
+host's connection, and nftables rules inside the namespace hold it to what the
+policy allows.
 
 ```sh
 bailey run /usr/bin/ip -o addr show scope global
