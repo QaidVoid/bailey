@@ -602,6 +602,8 @@ struct AuditArgs {
     /// target, or to the untrusted floor.
     #[arg(short, long)]
     profile: Option<String>,
+    #[command(flatten)]
+    quick_grants: QuickGrants,
     /// Write the recorded access trace to this file as JSON.
     #[arg(long)]
     save_trace: Option<PathBuf>,
@@ -822,7 +824,11 @@ fn cmd_env(args: EnvArgs) -> anyhow::Result<i32> {
         EnvCommand::Diff { name } => environment::diff(&name, &resolve_helper("diff")?)?,
         EnvCommand::Apply { name } => environment::apply(&name)?,
         EnvCommand::Reset { name } => environment::reset(&name)?,
-        EnvCommand::Stop { name } => environment::stop(&name)?,
+        EnvCommand::Stop { name } => {
+            if !environment::stop(&name)? {
+                eprintln!("bailey: `{name}` is not running");
+            }
+        }
         EnvCommand::Remove { name, force } => environment::remove(&name, force)?,
     }
     Ok(0)
@@ -3319,7 +3325,6 @@ fn cmd_run(args: RunArgs) -> anyhow::Result<i32> {
     args.workspace.apply(&mut resolved.policy.workspace)?;
     report_untrusted(&program, args.config.as_deref());
     warn_if_target_denied(&resolved.policy, &program);
-    warn_if_only_writable(&resolved.policy);
     let claim = register(args.name.as_deref(), &program, &args.command)?;
 
     // The bundle directory is made before the fork, so the creator inherits
@@ -3328,7 +3333,7 @@ fn cmd_run(args: RunArgs) -> anyhow::Result<i32> {
     let ca_bundle = ca_bundle_for(&resolved.policy)?;
     let ca_bundle_file = ca_bundle.as_ref().map(|dir| dir.0.join("ca-bundle.pem"));
 
-    let hooks = Lifecycle::of(&resolved.hooks);
+    let hooks = Lifecycle::of(&resolved.hooks)?;
     let (wrapped, guard_in_place, decision, pins) = prepare_network(
         &mut resolved.policy,
         &args.network,
@@ -3338,7 +3343,6 @@ fn cmd_run(args: RunArgs) -> anyhow::Result<i32> {
         &hooks,
     )?;
     if let Wrapped::Parent(code) = wrapped {
-        hooks.exited(code);
         return Ok(code);
     }
 
@@ -3432,7 +3436,7 @@ fn cmd_shell(args: ShellArgs) -> anyhow::Result<i32> {
     apply_network_flags(&mut resolved.policy, &args.network)?;
     let ca_bundle = ca_bundle_for(&resolved.policy)?;
     let ca_bundle_file = ca_bundle.as_ref().map(|dir| dir.0.join("ca-bundle.pem"));
-    let hooks = Lifecycle::of(&resolved.hooks);
+    let hooks = Lifecycle::of(&resolved.hooks)?;
     let (wrapped, guard_in_place, decision, pins) = prepare_network(
         &mut resolved.policy,
         &args.network,
@@ -3442,7 +3446,6 @@ fn cmd_shell(args: ShellArgs) -> anyhow::Result<i32> {
         &hooks,
     )?;
     if let Wrapped::Parent(code) = wrapped {
-        hooks.exited(code);
         return Ok(code);
     }
 
@@ -3620,7 +3623,7 @@ fn cmd_audit(args: AuditArgs) -> anyhow::Result<i32> {
         &profile,
         &program,
         args.config.as_deref(),
-        &QuickGrants::default(),
+        &args.quick_grants,
     )?;
     if let Some(project) = &resolved.policy.workspace.overlay {
         anyhow::bail!(
@@ -3710,14 +3713,14 @@ fn cmd_audit(args: AuditArgs) -> anyhow::Result<i32> {
                 .map(drop)
         } else {
             nix::unistd::access(
-                parent.unwrap_or(Path::new(".")),
+                &parent.unwrap_or(Path::new(".")).join("."),
                 nix::unistd::AccessFlags::W_OK,
             )
             .map_err(Into::into)
         };
         writable.map_err(|error: io::Error| unwritable(path, &error))?;
     }
-    let hooks = Lifecycle::of(&resolved.hooks);
+    let hooks = Lifecycle::of(&resolved.hooks)?;
     hooks.begin()?;
     let (exit, trace) = backend.run_and_record(&resolved.policy, &target)?;
     hooks.exited(exit.code);
@@ -3865,7 +3868,12 @@ impl From<Live> for Listed {
 fn cmd_ps(json: bool) -> anyhow::Result<i32> {
     let mut runs: Vec<Listed> = registry::list()?.into_iter().map(Listed::from).collect();
     if environment::refuse_caller().is_ok() {
-        runs.extend(environment::running()?);
+        match environment::running() {
+            Ok(running) => runs.extend(running),
+            Err(error) => {
+                eprintln!("bailey: warning: the environments cannot be listed: {error}");
+            }
+        }
     }
     if json {
         println!("{}", serde_json::to_string(&runs)?);
@@ -3944,7 +3952,9 @@ fn cmd_kill(name: &str, signal: Option<Signal>) -> anyhow::Result<i32> {
                  end them all with `bailey env stop {name}`"
             );
         }
-        environment::stop(name)?;
+        if !environment::stop(name)? {
+            anyhow::bail!("the environment {name:?} is not running");
+        }
         return Ok(0);
     };
     let refused = |refusal| anyhow::anyhow!("{name:?} was not signalled: {refusal}");
@@ -4464,24 +4474,6 @@ fn warn_if_target_denied(policy: &crate::policy::Policy, target: &Path) {
     }
 }
 
-/// Say that the directory a run starts in can be written and not read, which is
-/// rarely what `--allow-write .` was meant to ask for.
-fn warn_if_only_writable(policy: &crate::policy::Policy) {
-    let Ok(dir) = std::env::current_dir() else {
-        return;
-    };
-    let granted = |access: Access| {
-        let mut rules = policy.filesystem.iter();
-        rules.any(|rule| rule.access.contains(access) && dir.starts_with(&rule.path))
-    };
-    if granted(Access::WRITE) && !granted(Access::READ) {
-        eprintln!(
-            "bailey: warning: the target may write the current directory and not read it; pass \
-             `--allow-read .` too to let it do both"
-        );
-    }
-}
-
 /// Name the command that says what a failed program was refused.
 fn suggest_audit(args: &RunArgs, code: i32) {
     let config = args.config.as_ref().map(|path| path.display().to_string());
@@ -4492,6 +4484,20 @@ fn suggest_audit(args: &RunArgs, code: i32) {
     if let Some(profile) = &args.profile {
         words.extend(["-p", profile]);
     }
+    let grants = &args.quick_grants;
+    let paths = [
+        ("--allow-read", &grants.allow_read),
+        ("--allow-write", &grants.allow_write),
+        ("--allow-exec", &grants.allow_exec),
+        ("--read-only", &grants.read_only),
+        ("--deny", &grants.deny),
+        ("--allow-connect", &grants.allow_connect),
+    ];
+    for (flag, values) in paths {
+        words.extend(values.iter().flat_map(|value| [flag, value.as_str()]));
+    }
+    let ports: Vec<_> = grants.allow_net.iter().map(u16::to_string).collect();
+    words.extend(ports.iter().flat_map(|port| ["--allow-net", port.as_str()]));
     words.extend(args.command.iter().map(String::as_str));
     let command: Vec<_> = words
         .into_iter()
@@ -5958,7 +5964,7 @@ mod tests {
             proxy_guard_limit(true),
             false,
             None,
-            &Lifecycle::of(&Hooks::default()),
+            &Lifecycle::of(&Hooks::default()).unwrap(),
         )
         .unwrap_err()
         .to_string();
@@ -5982,7 +5988,7 @@ mod tests {
             proxy_guard_limit(true),
             false,
             None,
-            &Lifecycle::of(&Hooks::default()),
+            &Lifecycle::of(&Hooks::default()).unwrap(),
         )
         .unwrap_err()
         .to_string();
@@ -6001,7 +6007,7 @@ mod tests {
             proxy_guard_limit(true),
             false,
             None,
-            &Lifecycle::of(&Hooks::default()),
+            &Lifecycle::of(&Hooks::default()).unwrap(),
         ) {
             assert!(!err.to_string().contains("--no-isolate"), "{err}");
         }

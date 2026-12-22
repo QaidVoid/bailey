@@ -661,6 +661,37 @@ fn a_refused_commit_exits_one_and_keeps() {
     assert_eq!(user.layers(), layers);
 }
 
+/// The hook hears of the target and not of the commit, also where another
+/// process of bailey than the one that runs it waited for the target.
+#[test]
+fn a_hook_is_told_the_status_of_the_target_in_a_private_network() {
+    if !overlays() {
+        return;
+    }
+    let user = User::new();
+    user.configure(
+        "[workspace]\non_exit = \"commit\"\n[hooks]\npost_exit = [\"echo hook $BAILEY_EXIT_CODE \
+         >&2\"]\n",
+    );
+    let changed = user.project("a");
+    let mut run = user.script(
+        &["--overlay", ".", "--allow-net", "443"],
+        "echo theirs > a; echo ready; read line",
+    );
+    run.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = run.spawn().unwrap();
+    let mut ready = [0; 6];
+    let stdout = child.stdout.as_mut().unwrap();
+    stdout.read_exact(&mut ready).unwrap();
+    fs::write(changed, "mine\n").unwrap();
+    child.stdin.take().unwrap().write_all(b"\n").unwrap();
+    Outcome::of(child.wait_with_output().unwrap())
+        .exited(1)
+        .says("hook 0");
+}
+
 #[test]
 fn a_failing_target_is_not_committed_and_keeps_its_status() {
     if !overlays() {

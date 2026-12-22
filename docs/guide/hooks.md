@@ -22,7 +22,8 @@ mounting something, checking that a dependency is present.
 ## `post_exit`
 
 Runs after the target terminates, whether it exited normally or was killed. The
-target's exit code is available as `BAILEY_EXIT_CODE`.
+target's exit code is available as `BAILEY_EXIT_CODE`. Once `pre_launch` succeeded,
+it also runs when the target could not be started, and the code is then 1.
 
 A failing `post_exit` hook does not change the run's exit status; the failure is
 reported and the target's status is still propagated.

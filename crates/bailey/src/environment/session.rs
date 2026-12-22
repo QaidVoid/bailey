@@ -177,7 +177,11 @@ fn attempt(
 
 /// Resolve what the environment is to be started with, and refuse what it
 /// could not hold.
-fn resolve(environment: &Environment, project: &Path, record: &Record) -> anyhow::Result<Launch> {
+pub(super) fn resolve(
+    environment: &Environment,
+    project: &Path,
+    record: &Record,
+) -> anyhow::Result<Launch> {
     let shell = cli::resolve_shell(None)?;
     let grants = record.flags.grants.as_deref();
     let mut resolved = cli::resolve_for_shell(&record.profile, &shell, project, None, grants)?;

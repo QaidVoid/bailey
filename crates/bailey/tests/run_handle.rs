@@ -147,7 +147,7 @@ fn an_isolated_run_is_handed_over_while_its_target_runs() {
     let dir = tempfile::tempdir().unwrap();
     let told = dir.path().join("told");
     let script = format!(
-        "until test -e {}; do sleep 0.05; done; exit 3",
+        "until test -e '{}'; do sleep 0.05; done; exit 3",
         told.display()
     );
     let mut run = backend(true)

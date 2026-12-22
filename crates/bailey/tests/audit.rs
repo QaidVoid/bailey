@@ -1238,13 +1238,16 @@ fn a_timed_out_audit_reports_what_it_recorded() {
 #[test]
 fn a_trace_that_cannot_be_written_is_refused_before_the_run() {
     let dir = tempfile::tempdir().unwrap();
-    let trace = dir.path().join("missing/trace.json");
-    let output = Command::new(bailey())
-        .args(["audit", "--save-trace", trace.to_str().unwrap()])
-        .args(["/bin/sh", "-c", "echo ran"])
-        .output()
-        .unwrap();
-    assert!(!output.status.success() && output.stdout.is_empty());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains(trace.to_str().unwrap()), "{stderr}");
+    std::fs::write(dir.path().join("regular"), "").unwrap();
+    for place in ["missing/trace.json", "regular/trace.json"] {
+        let trace = dir.path().join(place);
+        let output = Command::new(bailey())
+            .args(["audit", "--save-trace", trace.to_str().unwrap()])
+            .args(["/bin/sh", "-c", "echo ran"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success() && output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(trace.to_str().unwrap()), "{stderr}");
+    }
 }

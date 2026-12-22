@@ -38,6 +38,7 @@ pub(super) struct Record {
     pub baseline: Baseline,
     pub profile: String,
     /// What the command line adds to the profile and the config files.
+    #[serde(default)]
     pub flags: Flags,
     pub run: Run,
     /// Whether an apply of the layer stopped part way.
@@ -418,6 +419,10 @@ impl Environment {
     pub(super) fn renew_layer(&self, record: &mut Record) -> io::Result<()> {
         let upper = usage::open_own(&self.upper())?;
         if record.apply != State::Kept || !names(&upper)?.is_empty() {
+            return Ok(());
+        }
+        let changes = crate::workspace::pending(&record.baseline, &upper, &record.denied())?;
+        if changes.differing().next().is_some() {
             return Ok(());
         }
         self.fresh_layer(record)

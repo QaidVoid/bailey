@@ -81,6 +81,10 @@ pub(crate) fn create(name: &str, profile: Option<&str>, flags: Flags) -> anyhow:
             .map_err(|reason| anyhow::anyhow!("{reason}"))?;
     }
     let made = Environment::create(name, Baseline::of(&project)?, profile.to_owned(), flags)?;
+    if let Err(refused) = session::resolve(&made, &project, &made.read()?) {
+        made.remove()?;
+        return Err(refused);
+    }
     eprintln!(
         "bailey: created `{name}` for {}; enter it with `bailey env enter {name}`",
         shown(&project)
@@ -100,6 +104,7 @@ pub(crate) fn update(name: &str, profile: Option<String>, flags: Flags) -> anyho
     if let Some(profile) = profile {
         record.profile = profile;
     }
+    session::resolve(&environment, &record.baseline.project, &record)?;
     environment.write(&record)?;
     eprintln!("bailey: updated `{name}`");
     Ok(())
@@ -296,12 +301,11 @@ fn sweep(environment: &Environment, record: &Record) {
     }
 }
 
-/// End every process of the environment called `name`.
-pub(crate) fn stop(name: &str) -> anyhow::Result<()> {
+/// End every process of the environment called `name`. Returns whether it ran.
+pub(crate) fn stop(name: &str) -> anyhow::Result<bool> {
     let environment = Environment::find(name)?;
     if environment.hold_stopped()?.is_some() {
-        eprintln!("bailey: `{name}` is not running");
-        return Ok(());
+        return Ok(false);
     }
     let start = environment.take(Lock::Start)?;
     let running = match &environment.read()?.run {
@@ -311,8 +315,7 @@ pub(crate) fn stop(name: &str) -> anyhow::Result<()> {
     let _start = environment.still_there(Lock::Start, start)?;
     let Some(init) = running else {
         drop(environment.take(Lock::Life)?);
-        eprintln!("bailey: `{name}` is not running");
-        return Ok(());
+        return Ok(false);
     };
     match init.signal(libc::SIGKILL) {
         Err(error) if error.raw_os_error() != Some(libc::ESRCH) => return Err(error.into()),
@@ -320,7 +323,7 @@ pub(crate) fn stop(name: &str) -> anyhow::Result<()> {
     }
     drop(environment.take(Lock::Life)?);
     eprintln!("bailey: stopped `{name}`");
-    Ok(())
+    Ok(true)
 }
 
 /// Delete the environment called `name`. Project changes that were not applied

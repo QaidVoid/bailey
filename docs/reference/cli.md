@@ -183,6 +183,7 @@ accesses the current policy does not grant, split into high-risk and routine.
 | `--name <NAME>` | Name the run, for [`bailey ps`](#bailey-ps) and [`bailey kill`](#bailey-kill). Refused when a live run holds the name. Defaults to one derived from the target. Not available with `--unconfined` |
 | `-c, --config <FILE>` | Explicit config file |
 | `-p, --profile <NAME>` | Profile used as the base, as for `run` |
+| `--allow-read`, `--allow-write`, `--allow-exec`, `--allow-net`, `--allow-connect`, `--read-only`, `--deny` | The grant flags of [`bailey run`](#bailey-run), so that an audit sees the policy of a run that was given them |
 | `--save-trace <FILE>` | Write the recorded trace as JSON |
 | `--unconfined` | Run with no confinement at all, reported when used |
 | `--observer <AUTO\|EBPF\|SECCOMP>` | Who records. `auto` (the default) starts the privileged helper and falls back to the unprivileged seccomp observer, loudly, when it cannot run. `ebpf` fails without the helper. `seccomp` never uses the helper; it needs Linux 5.5+ and records less: no kernel-internal opens, and every observed open, exec and connect waits for bailey |
@@ -337,7 +338,8 @@ letters, digits, dots, dashes and underscores.
 
 `create` and `update` take the grant and network flags of [`bailey run`](#bailey-run),
 such as `--allow-read`, `--allow-net` and `--publish-port`. They are kept with the
-environment and apply above every config file each time it starts.
+environment and apply above every config file each time it starts. Flags that no
+start could use are refused.
 
 `enter` says what holds in the environment and what does not. `--quiet` leaves that
 out. The session starts in the directory you are in when that is within the

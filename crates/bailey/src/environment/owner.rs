@@ -180,7 +180,7 @@ fn keep(
         NAMESPACES,
         false,
         ca_bundle_file.as_deref(),
-        &Lifecycle::of(&Hooks::default()),
+        &Lifecycle::of(&Hooks::default())?,
     )?;
     if let Wrapped::Parent(code) = wrapped {
         return Ok(code);

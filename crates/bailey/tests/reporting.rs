@@ -1187,13 +1187,20 @@ fn the_smallest_documented_descriptor_limit_starts_a_target() {
     let config = dir.path().join("limits.toml");
     std::fs::write(&config, "[resources]\nopen_files = 4\n").unwrap();
     for isolation in ["--isolate", "--no-isolate"] {
-        let output = run(&[
-            "run",
-            isolation,
-            "-c",
-            config.to_str().unwrap(),
-            "/bin/true",
-        ]);
+        let mut limited = std::process::Command::new(env!("CARGO_BIN_EXE_bailey"));
+        limited
+            .args(["run", isolation, "-c"])
+            .arg(&config)
+            .arg("/bin/true");
+        let close_inherited = || match unsafe { libc::syscall(libc::SYS_close_range, 3, !0u32, 4) }
+        {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        };
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut limited, close_inherited);
+        }
+        let output = limited.output().unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{isolation}: {stderr}");
     }
@@ -1244,24 +1251,58 @@ fn show_prints_placements_and_the_limits_that_are_set() {
     assert!(String::from_utf8_lossy(&bare.stdout).contains("resources:\n  (no limits)\n"));
 }
 
-/// Being let write a directory does not let a program read it, which is said.
+/// A suggestion holds the grants of the run it follows, so the audit sees the
+/// policy that run had.
 #[test]
-fn a_directory_that_can_only_be_written_is_pointed_out() {
+fn an_audit_takes_the_grants_of_a_run() {
     let dir = tempfile::tempdir().unwrap();
-    let run = |grants: &[&str]| {
+    std::fs::write(dir.path().join("notes"), "granted\n").unwrap();
+    let audit = |grants: &[&str]| {
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_bailey"))
             .current_dir(dir.path())
             .env("HOME", dir.path())
             .env("XDG_CONFIG_HOME", dir.path())
             .env("XDG_DATA_HOME", dir.path())
-            .arg("run")
+            .args(["audit", "--observer", "seccomp"])
             .args(grants)
-            .arg("/bin/true")
+            .args(["/bin/cat", "notes"])
             .output()
             .unwrap();
-        String::from_utf8_lossy(&output.stderr).into_owned()
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
     };
-    let said = "write the current directory and not read it";
-    assert!(run(&["--allow-write", "."]).contains(said));
-    assert!(!run(&["--allow-write", ".", "--allow-read", "."]).contains(said));
+    let (read, said, warned) = audit(&["--allow-read", "."]);
+    if warned.contains("cannot run") || warned.contains("unavailable") {
+        common::skip("no fallback observer here");
+        return;
+    }
+    assert!(read, "{said}{warned}");
+    assert!(!said.contains("notes ("), "{said}");
+    let (read, said, _) = audit(&[]);
+    assert!(!read && said.contains("notes"), "{said}");
+}
+
+/// A file that is named and also found applies once, whatever it is called.
+#[test]
+fn a_config_named_another_way_applies_once() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    let hook = "[hooks]\npre_launch = [\"echo prepared\"]\n";
+    std::fs::write(dir.path().join("bailey.toml"), hook).unwrap();
+    let bailey = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_bailey"))
+            .current_dir(dir.path())
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .env("XDG_DATA_HOME", dir.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(bailey(&["trust", "bailey.toml"]).status.success());
+    let ran = bailey(&["run", "-c", "sub/../bailey.toml", "/bin/true"]);
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "prepared\n");
 }

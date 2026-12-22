@@ -328,8 +328,10 @@ fn grants_and_network_flags_are_kept_until_updated() {
         .says("`work` is running");
     user.env(&["stop", "work"]).succeeded();
     user.env(&["update", "work", "--no-proxy-net", "--allow-net", "443"])
-        .succeeded();
-    user.enter("true").exited(1).says("flag --no-proxy-net");
+        .exited(1)
+        .says("flag --no-proxy-net");
+    user.enter(&read).succeeded().prints("tool\n");
+    user.env(&["stop", "work"]).succeeded();
     user.env(&["update", "work"]).succeeded();
     user.enter(&format!("! {read}")).succeeded().prints("");
 }
@@ -1420,6 +1422,54 @@ fn a_tmp_is_on_the_disk_until_the_environment_stops() {
     user.enter("test ! -e /tmp/file; stat -f -c %T /tmp")
         .succeeded()
         .prints("tmpfs\n");
+}
+
+/// A record from before environments had flags, and one that asks for what no
+/// start allows.
+#[test]
+fn a_record_without_flags_is_read_and_unusable_flags_are_refused() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.set_record(|record| {
+        record.as_object_mut().unwrap().remove("flags");
+    });
+    user.enter("cat a").prints("a\n");
+    let refused = "outside its project";
+    user.env(&["update", "work", "--allow-write", ".."])
+        .exited(1)
+        .says(refused);
+    user.enter("cat a").prints("a\n");
+    user.env(&["create", "other", "--allow-write", ".."])
+        .exited(1)
+        .says(refused);
+    assert!(!user.listed().contains("other"));
+}
+
+#[test]
+fn a_mode_of_the_project_stays_pending() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.enter("chmod 750 .").succeeded();
+    user.enter("stat -c %a .").prints("750\n");
+    let seen = user.env(&["diff", "work"]).succeeded().stdout;
+    assert!(seen.contains("to 750"), "{seen}");
+}
+
+#[test]
+fn killing_a_stopped_environment_fails() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    let kill = user.command(&["kill", "work"]).output().unwrap();
+    Outcome::of(kill).exited(1).says("is not running");
+    user.env(&["stop", "work"])
+        .succeeded()
+        .says("is not running");
 }
 
 #[test]

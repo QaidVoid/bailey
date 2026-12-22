@@ -5,7 +5,10 @@
 //! best-effort and does not.
 
 use std::cell::Cell;
+use std::io;
 use std::process::Command;
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicI32, Ordering};
 
 /// Commands run at defined points in a sandbox run.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -72,16 +75,51 @@ impl Hooks {
 pub(crate) struct Lifecycle<'a> {
     hooks: &'a Hooks,
     owner: Cell<Option<u32>>,
-    code: Cell<i32>,
+    code: SharedCode,
+}
+
+/// The exit code the `post_exit` commands are told, in memory that a process
+/// forked meanwhile shares: the target may be that process's child.
+struct SharedCode(NonNull<AtomicI32>);
+
+impl SharedCode {
+    fn new(code: i32) -> io::Result<Self> {
+        let memory = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size_of::<AtomicI32>(),
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if memory == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let shared = Self(NonNull::new(memory.cast()).expect("a mapping has an address"));
+        shared.get().store(code, Ordering::SeqCst);
+        Ok(shared)
+    }
+
+    fn get(&self) -> &AtomicI32 {
+        unsafe { self.0.as_ref() }
+    }
+}
+
+impl Drop for SharedCode {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.0.as_ptr().cast(), size_of::<AtomicI32>()) };
+    }
 }
 
 impl<'a> Lifecycle<'a> {
-    pub(crate) fn of(hooks: &'a Hooks) -> Self {
-        Self {
+    pub(crate) fn of(hooks: &'a Hooks) -> io::Result<Self> {
+        Ok(Self {
             hooks,
             owner: Cell::new(None),
-            code: Cell::new(1),
-        }
+            code: SharedCode::new(1)?,
+        })
     }
 
     pub(crate) fn begin(&self) -> Result<(), HookError> {
@@ -93,14 +131,16 @@ impl<'a> Lifecycle<'a> {
     /// Note the exit code the `post_exit` commands are to be told. It is 1 for
     /// a run that never got that far.
     pub(crate) fn exited(&self, code: i32) {
-        self.code.set(code);
+        self.code.get().store(code, Ordering::SeqCst);
     }
 }
 
 impl Drop for Lifecycle<'_> {
     fn drop(&mut self) {
         if self.owner.get() == Some(std::process::id())
-            && let Err(error) = self.hooks.run_post_exit(self.code.get())
+            && let Err(error) = self
+                .hooks
+                .run_post_exit(self.code.get().load(Ordering::SeqCst))
         {
             tell!("bailey: post-exit hook failed: {error}");
         }
