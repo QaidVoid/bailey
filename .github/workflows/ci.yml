@@ -118,7 +118,7 @@ jobs:
       - name: Install the guest toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 passt nftables
+          sudo apt-get install -y qemu-system-x86 passt nftables bubblewrap
           python3 -m pip install --user --break-system-packages virtme-ng==1.42
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
