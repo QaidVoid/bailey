@@ -421,8 +421,9 @@ fn a_shell_process_reaches_a_socket_its_own_child_created() {
          s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n\
          s.bind(\"./shell.sock\")\n\
          s.listen(8)\n\
+         open(\"listening\", \"w\")\n\
          time.sleep(20)\n' &\n\
-         sleep 0.5\n\
+         for _ in $(seq 100); do test -e listening && break; sleep 0.1; done\n\
          /usr/bin/python3 -c 'import socket\n\
          c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n\
          c.connect(\"./shell.sock\")\n\

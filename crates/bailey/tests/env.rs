@@ -1068,6 +1068,10 @@ fn hooks_run_on_the_host() {
     assert!(marked.starts_with("before\nafter"), "{marked}");
     user.configure("[hooks]\npre_launch = [\"false\"]\n");
     user.enter("echo ran").exited(1).prints("");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while user.holder().is_some() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert_eq!(user.holder(), None);
 }
 

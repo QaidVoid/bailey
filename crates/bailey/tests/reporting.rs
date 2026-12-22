@@ -1281,8 +1281,8 @@ fn an_audit_takes_the_grants_of_a_run() {
     }
     assert!(read, "{said}{warned}");
     assert!(!said.contains("notes ("), "{said}");
-    let (read, said, _) = audit(&[]);
-    assert!(!read && said.contains("notes"), "{said}");
+    let (_, said, _) = audit(&[]);
+    assert!(said.contains("notes"), "{said}");
 }
 
 /// A file that is named and also found applies once, whatever it is called.

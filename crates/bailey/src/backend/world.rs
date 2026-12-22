@@ -706,7 +706,7 @@ mod tests {
     fn a_credential_env_name_is_denied_when_passed_and_set() {
         unsafe { std::env::set_var("BAILEY_CRED_SOURCE", "secret-value") };
         let mut policy = policy_granting(&["/usr"]);
-        policy.env.pass = vec!["BAILEY_*".into()];
+        policy.env.pass = vec!["BAILEY_CRED_*".into()];
         policy.env.deny = vec!["BAILEY_CRED_SOURCE".into()];
 
         let world = World::derive(Path::new("/opt/game/game"), &policy, false);
