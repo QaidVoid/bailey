@@ -17,7 +17,7 @@ use std::fs::{self, File};
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(crate) use store::Flags;
 use store::{Environment, Lock, Record, Run};
@@ -219,15 +219,26 @@ fn look(environment: &Environment) -> anyhow::Result<(&'static str, Record)> {
     Ok((state, record))
 }
 
+/// How long a command that needs a stopped environment waits for one that is
+/// about to end, as after its last session on a busy machine.
+const ENDING: Duration = Duration::from_secs(2);
+
 /// Hold `name` while it is stopped, refusing while it runs.
 fn hold(name: &str) -> anyhow::Result<(Environment, File, Record)> {
     let environment = Environment::find(name)?;
+    let patience = Instant::now() + ENDING;
     loop {
         if let Some((life, record)) = environment.hold_stopped()? {
             return Ok((environment, life, record));
         }
-        if matches!(look(&environment)?.0, "running" | "starting") {
+        let (state, record) = look(&environment)?;
+        if matches!(state, "running" | "starting") && Instant::now() > patience {
             anyhow::bail!("`{name}` is running; stop it first with `bailey env stop {name}`");
+        }
+        if let Run::Running(holder) = &record.run
+            && let Some(init) = holder.open()
+        {
+            let _ = init.signal(libc::SIGCHLD);
         }
         std::thread::sleep(RECHECK);
     }

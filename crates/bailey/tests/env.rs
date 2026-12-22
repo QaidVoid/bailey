@@ -1451,6 +1451,23 @@ fn a_record_without_flags_is_read_and_unusable_flags_are_refused() {
     assert!(!user.listed().contains("other"));
 }
 
+/// A session that has just ended is not a reason to refuse.
+#[test]
+fn a_command_waits_for_an_environment_that_is_ending() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    let session = user.stay();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(session);
+        });
+        user.env(&["update", "work"]).succeeded();
+    });
+}
+
 #[test]
 fn a_mode_of_the_project_stays_pending() {
     if !environments() {
