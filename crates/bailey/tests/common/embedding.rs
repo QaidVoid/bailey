@@ -38,12 +38,23 @@ pub fn confinement() -> Confinement {
 
 /// Allow what this kernel's Landlock lacks, so that a test of something else
 /// runs on it.
-pub fn tolerant(mut confinement: Confinement) -> Confinement {
+pub fn tolerant_of_landlock(mut confinement: Confinement) -> Confinement {
     confinement.allow_degraded.extend([
         Restriction::LandlockFilesystem,
         Restriction::LandlockNetwork,
         Restriction::LandlockScoping,
     ]);
+    confinement
+}
+
+/// Allow in addition what needs a user namespace, on a host that gives none.
+pub fn tolerant(confinement: Confinement) -> Confinement {
+    let mut confinement = tolerant_of_landlock(confinement);
+    if !bailey::backend::isolation::available() {
+        confinement
+            .allow_degraded
+            .extend([Restriction::OtherProtocols, Restriction::BoundingSet]);
+    }
     confinement
 }
 

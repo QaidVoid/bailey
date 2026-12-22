@@ -204,7 +204,7 @@ fn a_capability_that_undoes_the_confinement_is_refused() {
 
 #[test]
 fn a_gap_the_caller_did_not_allow_fails_the_spawn() {
-    let mut limited = tolerant(confinement());
+    let mut limited = tolerant_of_landlock(confinement());
     limited.policy.network.egress = connecting_to(443);
     assert_eq!(lost(&limited), [Restriction::OtherProtocols]);
 
@@ -212,14 +212,14 @@ fn a_gap_the_caller_did_not_allow_fails_the_spawn() {
     limited.allow_degraded.push(Restriction::OtherProtocols);
     assert_eq!(lost(&limited), [Restriction::ResourceLimits]);
 
-    let mut denying = tolerant(confinement());
+    let mut denying = tolerant_of_landlock(confinement());
     denying.policy.denied.push("/usr/share".into());
     assert_eq!(lost(&denying), [Restriction::BeneathGrant]);
 }
 
 #[test]
 fn a_caller_that_cannot_trim_the_bounding_set_is_told() {
-    let mut open = tolerant(confinement());
+    let mut open = tolerant_of_landlock(confinement());
     open.policy.network.egress = Egress::AllowAll;
     assert_eq!(lost(&open), [Restriction::BoundingSet]);
 
@@ -365,11 +365,11 @@ fn a_close_on_exec_pipe_closes_when_the_target_is_executed() {
     let (mut read, write) = std::io::pipe().unwrap();
     let confinement = tolerant(confinement());
     let dir = tempfile::tempdir().unwrap();
-    let pid_file = dir.path().join("pid");
+    let pid_file = &dir.path().join("pid");
     std::thread::scope(|scope| {
-        let launcher = scope.spawn(|| {
+        let launcher = scope.spawn(move || {
             in_child(|| {
-                fs::write(&pid_file, std::process::id().to_string()).unwrap();
+                fs::write(pid_file, std::process::id().to_string()).unwrap();
                 let confined = confine_in_place(&confinement, shell("exec sleep 60")).unwrap();
                 (&write).write_all(b"confined").unwrap();
                 confined.exec();
@@ -378,7 +378,7 @@ fn a_close_on_exec_pipe_closes_when_the_target_is_executed() {
         let mut text = [0; 8];
         read.read_exact(&mut text).unwrap();
         assert_eq!(&text, b"confined");
-        let pid = fs::read_to_string(&pid_file).unwrap().parse().unwrap();
+        let pid = fs::read_to_string(pid_file).unwrap().parse().unwrap();
         wait_until("the target is executed", || {
             fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|name| name == "sleep\n")
         });
@@ -412,9 +412,9 @@ fn a_process_with_threads_is_not_confined_in_place() {
 
 #[test]
 fn a_failure_in_place_says_whether_the_process_was_changed() {
-    let mut open = tolerant(confinement());
+    let mut open = tolerant_of_landlock(confinement());
     open.policy.network.egress = Egress::AllowAll;
-    let mut limited = tolerant(confinement());
+    let mut limited = tolerant_of_landlock(confinement());
     limited.policy.network.egress = connecting_to(443);
     let (_, said, status) = in_child(|| {
         match confine_in_place(&limited, shell("exit 0")) {
@@ -440,6 +440,7 @@ fn a_failure_in_place_says_whether_the_process_was_changed() {
 #[test]
 fn a_report_lists_each_restriction_asked_for_once() {
     let abi = bailey::backend::probe::landlock_abi().unwrap_or(0);
+    let namespaces = bailey::backend::isolation::available();
     let mut confinement = tolerant(confinement());
     confinement.policy.resources.open_files = Some(64);
     let mut run = spawn(&confinement, shell("exit 0")).unwrap();
@@ -448,9 +449,9 @@ fn a_report_lists_each_restriction_asked_for_once() {
     for (restriction, holds) in [
         (Restriction::LandlockFilesystem, abi >= 5),
         (Restriction::LandlockScoping, abi >= 6),
-        (Restriction::OtherProtocols, true),
+        (Restriction::OtherProtocols, namespaces),
         (Restriction::ResourceLimits, true),
-        (Restriction::BoundingSet, true),
+        (Restriction::BoundingSet, namespaces),
         (Restriction::Seccomp, true),
     ] {
         assert_eq!(report.is_enforced(restriction), holds, "{report:?}");
@@ -736,6 +737,8 @@ fn a_ruleset_that_cannot_be_installed_loses_all_it_carries() {
     confinement.allow_degraded = vec![
         Restriction::LandlockFilesystem,
         Restriction::LandlockNetwork,
+        Restriction::OtherProtocols,
+        Restriction::BoundingSet,
     ];
     let (_, said, status) = in_child(|| {
         unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };

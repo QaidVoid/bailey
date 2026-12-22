@@ -647,7 +647,7 @@ fn a_real_home_shown_elsewhere_is_the_home_there() {
         .env("HOME", &home)
         .output()
         .unwrap();
-    if !String::from_utf8_lossy(&output.stderr).contains("namespace isolation") {
+    if !bailey::backend::isolation::available() {
         common::skip("needs namespace isolation");
         return;
     }

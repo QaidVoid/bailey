@@ -442,8 +442,10 @@ fn a_run_that_cannot_hold_an_overlay_is_refused() {
     let mut nested = user.script(&["--overlay", "."], script);
     nested.env("BAILEY_SANDBOX", "1");
     refused(nested, "overlay");
-    user.configure("self_fuse = true\n");
-    refused(user.script(&["--overlay", "."], script), "self_fuse");
+    if bailey::backend::isolation::available() {
+        user.configure("self_fuse = true\n");
+        refused(user.script(&["--overlay", "."], script), "self_fuse");
+    }
     user.configure("[workspace]\noverlay = \"work/proj\"\n");
     let config = user.path("policy.toml");
     refused(
