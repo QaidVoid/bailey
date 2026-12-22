@@ -1094,23 +1094,55 @@ fn lend_cgroup(path: &Path) -> Result<(CgroupGuard, File), Error> {
 ///
 /// The inner error is a namespace that could not be made, which leaves the
 /// process as it was. A caller that is not root makes it in a user namespace of
-/// its own.
+/// its own, which it tries in another process first: a host can let it make
+/// one and not set it up, as AppArmor does, and there is no way back out.
 fn enter_empty_network() -> io::Result<io::Result<()>> {
-    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
-    let root = unsafe { libc::geteuid() } == 0;
-    let flags = if root {
-        CloneFlags::CLONE_NEWNET
-    } else {
-        CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWNET
+    if unsafe { libc::geteuid() } == 0 {
+        if let Err(errno) = unshare(CloneFlags::CLONE_NEWNET) {
+            return Ok(Err(io::Error::from_raw_os_error(errno as i32)));
+        }
+        return bring_loopback_up().map(Ok);
+    }
+    if let Err(error) = in_another_process(enter_own_network)? {
+        return Ok(Err(error));
+    }
+    enter_own_network().map(Ok)
+}
+
+/// Enter a network namespace in a user namespace made for it.
+fn enter_own_network() -> io::Result<()> {
+    let ids = unsafe { (libc::getuid(), libc::getgid()) };
+    unshare(CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWNET)
+        .map_err(|errno| io::Error::from_raw_os_error(errno as i32))?;
+    write_map(ids, ids)?;
+    bring_loopback_up()
+}
+
+/// Run `body` in a forked child and return how it went. The answer comes
+/// through a pipe, since a caller that ignores `SIGCHLD` gets no exit status.
+fn in_another_process(body: fn() -> io::Result<()>) -> io::Result<io::Result<()>> {
+    let (mut answer, mut tell) = io::pipe()?;
+    let child = match unsafe { libc::fork() } {
+        -1 => return Err(io::Error::last_os_error()),
+        0 => {
+            let code =
+                body().map_or_else(|error| error.raw_os_error().unwrap_or(libc::EPERM), |()| 0);
+            let _ = tell.write_all(&code.to_ne_bytes());
+            unsafe { libc::_exit(0) }
+        }
+        child => child,
     };
-    if let Err(errno) = unshare(flags) {
-        return Ok(Err(io::Error::from_raw_os_error(errno as i32)));
-    }
-    if !root {
-        write_map((uid, gid), (uid, gid))?;
-    }
-    bring_loopback_up()?;
-    Ok(Ok(()))
+    drop(tell);
+    let mut code = [0; size_of::<i32>()];
+    let answered = answer.read_exact(&mut code);
+    while unsafe { libc::waitpid(child, std::ptr::null_mut(), 0) } < 0
+        && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+    {}
+    answered?;
+    Ok(match i32::from_ne_bytes(code) {
+        0 => Ok(()),
+        code => Err(io::Error::from_raw_os_error(code)),
+    })
 }
 
 /// The id that asks the kernel to leave one as it is.
