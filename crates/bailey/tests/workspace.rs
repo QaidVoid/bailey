@@ -469,7 +469,7 @@ fn refused_when_tmpfs_lacks_user_attributes() {
         _ => return common::skip("this kernel's tmpfs holds user attributes"),
     }
     let user = User::new();
-    user.run(&[], "echo x > marker").exited(1).says("6.6");
+    user.run(&[], "echo x > marker").exited(125).says("6.6");
     assert!(!user.project("marker").exists());
 }
 

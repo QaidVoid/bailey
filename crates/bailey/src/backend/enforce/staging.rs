@@ -539,6 +539,7 @@ mod tests {
         pins: &[crate::launch::firewall::Pin],
         check: impl FnOnce(&[(PathBuf, PathBuf)]),
     ) {
+        let _env = crate::test_support::env_lock();
         let (dir, files) = write_generated_files(pins, true).unwrap().unwrap();
         let guard = StagingGuard {
             dirs: Vec::new(),
