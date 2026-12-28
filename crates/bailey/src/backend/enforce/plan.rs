@@ -8,6 +8,7 @@ use crate::backend::isolation::{self, BindMount, Conceal, IsolationPlan, ReadOnl
 use crate::backend::network::NetworkMode;
 use crate::backend::world::{self, World};
 use crate::backend::{BackendError, fuse, relay};
+use crate::engines;
 use crate::policy::{self, FsRule, Policy, behind_links};
 
 /// Default size of the private `/tmp` when the policy does not set one.
@@ -320,7 +321,8 @@ pub(super) fn build_isolation_plan(
         .chain(temporary.filter(|_| world.private_tmp))
         .chain(overlay.clone())
         .collect();
-    conceal.extend(reserved_covers(&shown, reserved));
+    conceal.extend(covers(&shown, &made(&shown, reserved)));
+    conceal.extend(covers(&shown, &engines::present()));
 
     // The remount happens inside the reconstructed root, so an island is named
     // where the target sees it. The host spelling travels with it, because the
@@ -444,14 +446,9 @@ pub(super) fn build_isolation_plan(
     })
 }
 
-/// Covers for every place a bind shows a directory bailey keeps for itself,
-/// such as the registry of runs or the store of kept layers.
-///
-/// Compared by resolved path, because a grant may reach the directory through
-/// an alias such as `/var/run`. The whole directory is covered, since a target
-/// could move it aside with a cover further down, and a missing one is created,
-/// since a later run may put something there.
-fn reserved_covers(binds: &[BindMount], reserved: &[PathBuf]) -> Vec<Conceal> {
+/// The `reserved` directories, made where a bind would show them, since a later
+/// run may put something there.
+fn made(binds: &[BindMount], reserved: &[PathBuf]) -> Vec<PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
 
     let shown = |dir: &Path| {
@@ -460,37 +457,44 @@ fn reserved_covers(binds: &[BindMount], reserved: &[PathBuf]) -> Vec<Conceal> {
             .filter_map(|bind| bind.source.canonicalize().ok());
         sources.into_iter().any(|source| dir.starts_with(source))
     };
-    let reserved: Vec<PathBuf> = reserved
-        .iter()
-        .filter_map(|dir| {
-            let nearest = dir
-                .ancestors()
-                .skip(1)
-                .find_map(|dir| dir.canonicalize().ok());
-            if nearest.is_some_and(|dir| shown(&dir)) {
-                let _ = std::fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(dir);
-            }
-            dir.canonicalize().ok().filter(|dir| dir.is_dir())
-        })
-        .collect();
+    let made = reserved.iter().filter_map(|dir| {
+        let nearest = dir
+            .ancestors()
+            .skip(1)
+            .find_map(|dir| dir.canonicalize().ok());
+        if nearest.is_some_and(|dir| shown(&dir)) {
+            let _ = std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir);
+        }
+        dir.canonicalize().ok().filter(|dir| dir.is_dir())
+    });
+    made.collect()
+}
+
+/// Covers for what no grant may show, such as the registry of runs, the store of
+/// kept layers or the socket of a container engine.
+///
+/// Compared by resolved path, because a grant may reach the place through an
+/// alias such as `/var/run`. A directory is covered whole, since a target could
+/// move it aside with a cover further down.
+fn covers(binds: &[BindMount], places: &[PathBuf]) -> Vec<Conceal> {
     let mut covers = Vec::new();
     for bind in binds {
         let Ok(source) = bind.source.canonicalize() else {
             continue;
         };
-        for reserved in &reserved {
-            if source.starts_with(reserved) {
+        for place in places {
+            if source.starts_with(place) {
                 covers.push(Conceal {
                     path: bind.at.clone(),
                     is_dir: bind.is_dir,
                 });
-            } else if let Ok(relative) = reserved.strip_prefix(&source) {
+            } else if let Ok(relative) = place.strip_prefix(&source) {
                 covers.push(Conceal {
                     path: bind.at.join(relative),
-                    is_dir: true,
+                    is_dir: place.is_dir(),
                 });
             }
         }

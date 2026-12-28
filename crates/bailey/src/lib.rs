@@ -26,6 +26,7 @@ pub mod broker;
 pub mod cli;
 pub mod config;
 pub mod embed;
+pub(crate) mod engines;
 pub(crate) mod environment;
 pub mod event;
 pub mod hook;

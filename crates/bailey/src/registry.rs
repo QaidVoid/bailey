@@ -120,7 +120,7 @@ pub(crate) fn unix_time(at: SystemTime) -> u64 {
 ///
 /// The session's is found without `XDG_RUNTIME_DIR` too, so a run started from
 /// cron and one started from a session share a registry.
-fn runtime_dirs() -> impl Iterator<Item = PathBuf> {
+pub(crate) fn runtime_dirs() -> impl Iterator<Item = PathBuf> {
     let session = PathBuf::from(format!("/run/user/{}", unsafe { libc::geteuid() }));
     runtime_dir_host()
         .into_iter()

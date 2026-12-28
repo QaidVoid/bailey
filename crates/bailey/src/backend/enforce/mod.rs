@@ -69,11 +69,12 @@ use crate::backend::enforce::prepare::Ground;
 use crate::backend::enforce::ruleset::fs_access_bits;
 use crate::backend::enforce::staging::{StagingGuard, write_generated_files};
 use crate::backend::network::{self, NetworkMode};
+use crate::backend::probe;
 use crate::backend::world::{self, World};
 use crate::backend::{Backend, BackendError, Target, fuse};
 use crate::policy::{self, Policy};
 use crate::registry::{self, Claim};
-use crate::{environment, workspace};
+use crate::{engines, environment, workspace};
 
 /// Deny-by-default enforcement backend.
 #[derive(Debug, Default)]
@@ -280,6 +281,13 @@ impl EnforceBackend {
                  --no-isolate, or clear `self_fuse`"
                     .into(),
             ));
+        }
+
+        if !isolated || policy.self_fuse {
+            let mediated = probe::landlock_abi().is_some_and(|abi| abi >= ABI_SOCKET_CONNECT);
+            if let Some(reason) = engines::exposed(&policy, mediated) {
+                return Err(BackendError::Command(reason));
+            }
         }
 
         let (policy, fuse) = prepare::mount_fuse(policy, &self.mounted, isolated, &mut report)?;

@@ -57,6 +57,17 @@ as one of its own servers, stays connectable without an entry; the kernel
 exempts sockets created inside the run, which is what keeps a compositor able
 to reach the helpers it started.
 
+### The host's container engine
+
+[Its socket is kept out](/reference/config#the-host-s-container-engine) of every sandbox,
+but only where bailey looks for it. Not found are:
+
+- an engine that listens at another path, or on TCP where the policy allows that
+  connection
+- one that starts at a path beneath a granted directory while the run is going on
+- with `--no-isolate` on a kernel before 7.1, one that no grant holds. No grant is needed
+  there to connect to a socket the user can reach
+
 ### A bound port is reachable only from inside the sandbox
 
 A policy that denies egress keeps its own network namespace even when it binds a

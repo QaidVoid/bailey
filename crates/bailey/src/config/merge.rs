@@ -10,6 +10,7 @@ use crate::config::values::{
     parse_destination, parse_size, resolve_named_path, resolve_path, search_dirs, size_value,
 };
 use crate::config::{ConfigError, Resolved};
+use crate::engines;
 use crate::hooks::Hooks;
 use crate::policy::{
     Access, DenyRule, EgressRule, EnvPolicy, FuseMount, PortForward, ResourceLimits, SocketRelay,
@@ -76,7 +77,11 @@ pub(super) fn merge(layers: &[Layer]) -> Result<Resolved, ConfigError> {
     for layer in layers {
         apply_layer(&mut acc, layer)?;
     }
-    finalize(acc)
+    let resolved = finalize(acc)?;
+    match engines::granted(&resolved.policy) {
+        Some(reason) => Err(ConfigError::Refused(reason)),
+        None => Ok(resolved),
+    }
 }
 
 fn apply_layer(acc: &mut Accumulator, layer: &Layer) -> Result<(), ConfigError> {

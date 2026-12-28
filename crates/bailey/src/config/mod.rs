@@ -74,6 +74,9 @@ pub enum ConfigError {
     /// A profile that was named cannot be used.
     #[error("{0}")]
     Profile(String),
+    /// The policy grants what none may grant.
+    #[error("{0}")]
+    Refused(String),
     /// A single layer both granted and denied the same path.
     #[error("conflicting directives in `{path}` for `{target}`: {reason}")]
     Conflict {
