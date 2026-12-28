@@ -164,6 +164,10 @@ fn keep(
     life: &File,
     mut ready: PipeWriter,
 ) -> anyhow::Result<i32> {
+    if let Some(range) = record.range.filter(|_| record.flags.containers) {
+        let entered = range.enter();
+        entered.map_err(|error| anyhow::anyhow!("the ids of its containers: {error}"))?;
+    }
     let Some(launch) = &mut record.launch else {
         anyhow::bail!("the record says nothing to start");
     };

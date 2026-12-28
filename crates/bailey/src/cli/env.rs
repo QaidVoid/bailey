@@ -23,16 +23,19 @@ enum EnvCommand {
         name: Option<String>,
         #[command(flatten)]
         choices: PolicyArgs,
+        #[command(flatten)]
+        containers: ContainerArgs,
     },
     /// Change what an environment is started with. The config file, grants and
-    /// network flags given here replace all it had. The profile stays unless
-    /// named.
+    /// flags given here replace all it had. The profile stays unless named.
     Update {
         /// The environment to change, which must be stopped. Defaults to
         /// the one of the current directory.
         name: Option<String>,
         #[command(flatten)]
         choices: PolicyArgs,
+        #[command(flatten)]
+        containers: ContainerArgs,
     },
     /// Run a command in an environment, or a shell, starting it if needed.
     #[command(visible_alias = "exec")]
@@ -85,20 +88,38 @@ enum EnvCommand {
     },
 }
 
+#[derive(Debug, clap::Args)]
+struct ContainerArgs {
+    /// Give programs in it the ids that the host assigns to you, which a
+    /// container engine such as Podman needs.
+    #[arg(long)]
+    containers: bool,
+}
+
 pub(crate) fn cmd_env(args: EnvArgs) -> anyhow::Result<i32> {
     environment::refuse_caller()?;
     if matches!(args.command, EnvCommand::List | EnvCommand::Diff { .. }) {
         end_with_the_reader();
     }
     match args.command {
-        EnvCommand::Create { name, mut choices } => {
+        EnvCommand::Create {
+            name,
+            mut choices,
+            containers,
+        } => {
             let profiles = std::mem::take(&mut choices.profile);
             let name = name.map_or_else(environment::name_here, Ok)?;
-            environment::create(&name, profiles, environment::Flags::of(choices)?)?;
+            let flags = environment::Flags::of(choices, containers.containers)?;
+            environment::create(&name, profiles, flags)?;
         }
-        EnvCommand::Update { name, mut choices } => {
+        EnvCommand::Update {
+            name,
+            mut choices,
+            containers,
+        } => {
             let profiles = std::mem::take(&mut choices.profile);
-            environment::update(&named(name)?, profiles, environment::Flags::of(choices)?)?;
+            let flags = environment::Flags::of(choices, containers.containers)?;
+            environment::update(&named(name)?, profiles, flags)?;
         }
         EnvCommand::Enter {
             name,

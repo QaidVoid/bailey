@@ -144,6 +144,7 @@ fn attempt(
                 environment.name
             );
         }
+        give_range(&mut record)?;
         environment.empty_tmp()?;
         environment.renew_layer(&mut record)?;
         let earlier = record.launch.replace(launch);
@@ -174,6 +175,25 @@ fn attempt(
     drop(entry);
     std::thread::sleep(RECHECK);
     Ok(None)
+}
+
+/// Have `record` name the ids its containers get. A range other than the one its
+/// storage was used with would leave files there that belong to nobody.
+fn give_range(record: &mut Record) -> anyhow::Result<()> {
+    if !record.flags.containers {
+        return Ok(());
+    }
+    let range = super::range()?;
+    match record.range.replace(range) {
+        Some(earlier) if earlier != range => anyhow::bail!(
+            "the host now assigns other ids to you than when this environment was last started, \
+             and files in it may belong to those. Have `/etc/subuid` assign {} and `/etc/subgid` \
+             assign {} again",
+            earlier.uids,
+            earlier.gids
+        ),
+        _ => Ok(()),
+    }
 }
 
 /// Resolve what the environment is to be started with, and refuse what it
@@ -263,6 +283,10 @@ fn announce(environment: &Environment, record: &Record, holder: &Holder) {
         "broker" => "its own, with egress through a broker only",
         _ => "its own, with no egress",
     };
+    let containers = match record.flags.containers {
+        true => "bailey: programs may use the ids the host assigns to you, for containers\n",
+        false => "",
+    };
     let used = record.usage.map_or(0, |usage| usage.bytes);
     let _ = writeln!(
         io::stderr(),
@@ -272,6 +296,7 @@ fn announce(environment: &Environment, record: &Record, holder: &Holder) {
          bailey: network: {network}\n\
          bailey: not enforced here: execute rights, rules on ports to bind, read against write \
          on devices, and connecting to a socket in a granted directory\n\
+         {containers}\
          bailey: storage: {} of {} (a soft cap)",
         environment.name,
         workspace::layer::shown(&record.baseline.project),

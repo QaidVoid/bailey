@@ -14,6 +14,7 @@ pub mod enforce;
 pub(crate) mod fdpass;
 pub mod forward;
 pub mod fuse;
+pub(crate) mod idmap;
 pub mod isolation;
 pub mod network;
 pub(crate) mod pidfd;

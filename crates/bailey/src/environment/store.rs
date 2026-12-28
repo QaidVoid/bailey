@@ -12,6 +12,7 @@ use anyhow::Context;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{owner, usage};
+use crate::backend::idmap::Range;
 use crate::backend::pidfd::PidFd;
 use crate::backend::random_suffix;
 use crate::cli::flags::{GRANTS, NetworkArgs, PolicyArgs};
@@ -49,6 +50,10 @@ pub(super) struct Record {
     pub apply: State,
     pub usage: Option<Usage>,
     pub launch: Option<Launch>,
+    /// The ids beside the user's own that files of its storage may belong to,
+    /// once it was started with them.
+    #[serde(default)]
+    pub range: Option<Range>,
 }
 
 fn one_or_several<'de, D: Deserializer<'de>>(record: D) -> Result<Vec<String>, D::Error> {
@@ -73,6 +78,9 @@ pub(crate) struct Flags {
     /// The grants, as a config layer above every file.
     pub grants: Option<String>,
     pub network: NetworkArgs,
+    /// Whether container engines are to work in it.
+    #[serde(default)]
+    pub containers: bool,
 }
 
 /// A config file as it was when the user named it.
@@ -86,7 +94,7 @@ pub(crate) struct NamedConfig {
 }
 
 impl Flags {
-    pub(crate) fn of(args: PolicyArgs) -> anyhow::Result<Self> {
+    pub(crate) fn of(args: PolicyArgs, containers: bool) -> anyhow::Result<Self> {
         let config = args.config.map(|path| {
             let text = fs::read_to_string(&path)
                 .with_context(|| format!("`{}` cannot be read", path.display()))?;
@@ -97,6 +105,7 @@ impl Flags {
             config: config.transpose()?,
             grants: args.quick_grants.layer()?,
             network: args.network,
+            containers,
         })
     }
 
@@ -276,6 +285,7 @@ impl Environment {
             apply: State::Kept,
             usage: None,
             launch: None,
+            range: None,
         })
     }
 

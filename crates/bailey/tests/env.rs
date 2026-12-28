@@ -794,6 +794,81 @@ fn sessions_hold_no_capability() {
     assert!(outcome.stdout.ends_with("NoNewPrivs:\t1\nrefused\n"));
 }
 
+/// Whether the host assigns ids to this user, which containers need.
+fn containers() -> bool {
+    let user = User::without_environment();
+    let said = Outcome::of(user.command(&["doctor"]).output().unwrap()).stdout;
+    let available = said.contains("containers in environments: available, with ");
+    if !available {
+        common::skip("no ids for containers on this host");
+    }
+    available
+}
+
+#[test]
+fn an_environment_for_containers_has_a_range_of_ids() {
+    if !environments() || !containers() {
+        return;
+    }
+    let maps = "cat /proc/self/uid_map /proc/self/gid_map | wc -l; cat /proc/self/setgroups";
+    let mut networks = vec!["", "[network]\negress = \"allow\"\nbroker = \"builtin\""];
+    if ["pasta", "nft"]
+        .iter()
+        .all(|helper| bailey::cli::resolve_helper(helper).is_ok())
+    {
+        networks.push("[network]\nmode = \"private\"\negress = \"allow\"");
+    }
+    for network in networks {
+        let user = User::without_environment();
+        user.configure(network);
+        user.env(&["create", "work", "--containers"]).succeeded();
+        user.enter(maps).succeeded().prints("4\nallow\n");
+        user.enter("id -u; echo mine > file; stat -c %u file")
+            .succeeded()
+            .prints(&format!("{0}\n{0}\n", unsafe { libc::getuid() }));
+        user.enter("grep ^CapEff /proc/self/status; chown 100000 file 2> /dev/null || echo kept")
+            .succeeded()
+            .prints("CapEff:\t0000000000000000\nkept\n");
+        assert!(user.listed().contains("containers can run in it"));
+        user.env(&["stop", "work"]);
+        user.env(&["update", "work"]).succeeded();
+        user.enter(maps).succeeded().prints("2\ndeny\n");
+    }
+}
+
+#[test]
+fn ids_the_host_no_longer_assigns_are_named() {
+    if !environments() || !containers() {
+        return;
+    }
+    let user = User::without_environment();
+    user.env(&["create", "work", "--containers"]).succeeded();
+    user.enter("true").succeeded();
+    user.env(&["stop", "work"]);
+    user.set_record(|record| record["range"]["uids"]["first"] = 7.into());
+    user.enter("true")
+        .exited(125)
+        .says("`/etc/subuid` assign 7:");
+}
+
+#[test]
+fn containers_are_refused_without_the_programs_that_map_ids() {
+    let user = User::without_environment();
+    fs::create_dir(user.path("none")).unwrap();
+    let mut create = user.command(&["env", "create", "work", "--containers"]);
+    create.env("BAILEY_HELPER_DIRS", user.path("none"));
+    let refused = Outcome::of(create.output().unwrap());
+    refused.exited(1).says("newuidmap");
+    assert!(!user.store("").exists());
+    let mut doctor = user.command(&["doctor"]);
+    doctor.env("BAILEY_HELPER_DIRS", user.path("none"));
+    let said = Outcome::of(doctor.output().unwrap()).stdout;
+    assert!(
+        said.contains("containers in environments: unavailable (`newuidmap`"),
+        "{said}"
+    );
+}
+
 #[test]
 fn programs_build_sandboxes_of_their_own() {
     if !environments() {

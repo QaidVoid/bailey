@@ -69,7 +69,9 @@ pub(crate) fn granted(policy: &Policy) -> Option<String> {
         engine.then(|| {
             format!(
                 "`{}` belongs to a container engine of this host. A program that reaches it can \
-                 have any file of the host mounted into a container, so it cannot be granted",
+                 have any file of the host mounted into a container, so it cannot be granted. An \
+                 environment made with `bailey env create --containers` can run an engine of its \
+                 own",
                 path.display()
             )
         })

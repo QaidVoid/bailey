@@ -82,6 +82,16 @@ pub(crate) fn cmd_doctor() -> anyhow::Result<i32> {
             println!("    `bailey env enter` fails");
         }
     }
+    match environment::containers() {
+        Ok(range) => println!(
+            "  containers in environments: available, with {} ids",
+            range.uids.count
+        ),
+        Err(reason) => {
+            println!("  containers in environments: unavailable ({reason})");
+            println!("    `bailey env create --containers` is refused");
+        }
+    }
 
     // The same decision a run makes from these facts, stated before anything
     // runs: automatic mode does one thing on this host and refuses another,

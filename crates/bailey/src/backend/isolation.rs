@@ -23,6 +23,7 @@ use nix::unistd::{chdir, pivot_root};
 
 use crate::backend::enforce::{reap, set_open_files_limit};
 use crate::backend::fdpass::send_fds;
+use crate::backend::idmap::Range;
 use crate::backend::pidfd::PidFd;
 
 /// Hostname a target sees, in place of the machine's own.
@@ -220,9 +221,24 @@ pub(crate) fn set_user_namespace_limit(limit: u32) -> io::Result<()> {
 /// from [`HOST_IDENTITY`], so a target built beneath a proxy namespace reads
 /// its caller's uid rather than the 0 the proxy mapped the caller to.
 pub(crate) fn write_identity_map(uid: u32, gid: u32) -> io::Result<()> {
-    let presented =
-        *HOST_IDENTITY.get_or_init(|| (unsafe { libc::getuid() }, unsafe { libc::getgid() }));
-    write_map(presented, (uid, gid))
+    write_map(host_identity(), (uid, gid))
+}
+
+/// The uid and gid the caller has on the host.
+pub(crate) fn host_identity() -> (u32, u32) {
+    *HOST_IDENTITY.get_or_init(|| (unsafe { libc::getuid() }, unsafe { libc::getgid() }))
+}
+
+/// Create a user namespace and those of `more`, in which this process has the
+/// uid and gid of `inside`, and the range of ids it has now if it has one.
+pub(crate) fn create_user_namespace(more: CloneFlags, inside: (u32, u32)) -> io::Result<()> {
+    let outside = (unsafe { libc::getuid() }, unsafe { libc::getgid() });
+    let flags = CloneFlags::CLONE_NEWUSER | more;
+    if let Some(range) = Range::entered() {
+        return range.pass_on(flags, inside, outside);
+    }
+    unshare(flags).map_err(errno)?;
+    write_map(inside, outside)
 }
 
 /// Map `outside`, the uid and gid of this process in the parent namespace, to
@@ -252,7 +268,7 @@ static HOST_IDENTITY: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new
 
 /// Record the caller's host identity before the first namespace remaps it.
 pub(crate) fn capture_host_identity() {
-    let _ = HOST_IDENTITY.set((unsafe { libc::getuid() }, unsafe { libc::getgid() }));
+    host_identity();
 }
 
 /// Create a guard user namespace beneath the current one: an identity map and
@@ -263,11 +279,7 @@ pub(crate) fn capture_host_identity() {
 /// failure is returned rather than skipped: continuing would drop a boundary
 /// the summary claims, and bailey does not run that way.
 pub(crate) fn create_guard_namespace(limit: u32) -> io::Result<()> {
-    let uid = unsafe { libc::getuid() };
-    let gid = unsafe { libc::getgid() };
-    capture_host_identity();
-    unshare(CloneFlags::CLONE_NEWUSER).map_err(errno)?;
-    write_identity_map(uid, gid)?;
+    create_user_namespace(CloneFlags::empty(), host_identity())?;
     set_user_namespace_limit(limit)
 }
 
@@ -324,7 +336,7 @@ pub(crate) fn probe_environment(dir: &Path, namespaces: u32) -> Result<(), Strin
 }
 
 /// Run `body` in a throwaway child.
-fn attempt(body: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+pub(crate) fn attempt(body: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
     let (mut answer, tell) = io::pipe().map_err(|error| error.to_string())?;
     match unsafe { libc::fork() } {
         -1 => Err(io::Error::last_os_error().to_string()),
@@ -445,9 +457,6 @@ fn try_overlay() -> Result<(), String> {
 /// With `guard`, that many user namespaces may exist beneath a guard namespace,
 /// and the one entered here is the first.
 pub fn enter(plan: &IsolationPlan, guard: Option<u32>, handoff: RawFd) -> io::Result<()> {
-    let uid = unsafe { libc::getuid() };
-    let gid = unsafe { libc::getgid() };
-
     // Before any namespace remaps the caller, so every map written later
     // presents the host's numbers even though getuid stops answering with
     // them.
@@ -467,8 +476,7 @@ pub fn enter(plan: &IsolationPlan, guard: Option<u32>, handoff: RawFd) -> io::Re
     // the uid it sees while the daemon reads SO_PEERCRED and gets the real one.
     // Keeping the caller's uid leaves the keyring, and everything behind the
     // session bus, reachable.
-    unshare(CloneFlags::CLONE_NEWUSER).map_err(errno)?;
-    write_identity_map(uid, gid)?;
+    create_user_namespace(CloneFlags::empty(), host_identity())?;
 
     // UTS as well, so the target is not told the machine's name. Denying
     // /etc/hostname is not enough: `uname` is a syscall, and a program that

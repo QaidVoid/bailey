@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 pub(crate) use store::Flags;
 use store::{Environment, Lock, Record, Run};
 
+use crate::backend::idmap::Range;
 use crate::backend::world::{World, inside_sandbox};
 use crate::backend::{isolation, random_suffix};
 use crate::cli::live::{Kind, Listed};
@@ -83,6 +84,9 @@ pub(crate) fn create(name: &str, profiles: Vec<String>, flags: Flags) -> anyhow:
         workspace::check(&policy, &project, &world, host, store.as_deref())
             .map_err(|reason| anyhow::anyhow!("{reason}"))?;
     }
+    if flags.containers {
+        range()?;
+    }
     let made = Environment::create(name, Baseline::of(&project)?, profiles, flags)?;
     if let Err(refused) = session::resolve(&made, &project, &made.read()?) {
         made.remove()?;
@@ -100,6 +104,9 @@ pub(crate) fn create(name: &str, profiles: Vec<String>, flags: Flags) -> anyhow:
 /// as its base when any are given.
 pub(crate) fn update(name: &str, profiles: Vec<String>, flags: Flags) -> anyhow::Result<()> {
     let (environment, _life, mut record) = hold(name)?;
+    if flags.containers {
+        range()?;
+    }
     record.flags = flags;
     if !profiles.is_empty() {
         record.profiles = profiles;
@@ -113,6 +120,18 @@ pub(crate) fn update(name: &str, profiles: Vec<String>, flags: Flags) -> anyhow:
 /// Run `command` in the environment called `name`.
 pub(crate) fn enter(name: &str, command: &[OsString], quiet: bool) -> anyhow::Result<i32> {
     session::enter(&Environment::find(name)?, command, quiet)
+}
+
+/// The ids the containers of an environment get, tried on this host.
+fn range() -> anyhow::Result<Range> {
+    containers().map_err(|reason| anyhow::anyhow!("containers cannot run here: {reason}"))
+}
+
+/// The ids that containers in an environment would get, or what stands in the
+/// way of having them.
+pub(crate) fn containers() -> Result<Range, String> {
+    let range = Range::of_caller()?;
+    range.probe().map(|()| range)
 }
 
 /// Refuse a caller that no environment is for.
@@ -240,6 +259,9 @@ pub(crate) fn list() -> anyhow::Result<()> {
             format!("{used} of {}", size(cap)),
             shown(&record.baseline.project)
         );
+        if record.flags.containers {
+            println!("{:<width$}  containers can run in it", "");
+        }
         if let Run::Stopped(reason) = &record.run
             && state == "stopped"
         {

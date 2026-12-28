@@ -19,12 +19,13 @@
 //! of its own whose netfilter rule admits only the broker, so every other
 //! destination and protocol is dropped there rather than left to Landlock.
 
-use std::fs;
 use std::io;
 
 use nix::sched::{CloneFlags, unshare};
 
-use crate::backend::isolation::{create_guard_namespace, set_user_namespace_limit};
+use crate::backend::isolation::{
+    create_guard_namespace, create_user_namespace, set_user_namespace_limit,
+};
 use crate::backend::report::RunReport;
 use crate::policy::{Egress, Policy, PortForward};
 
@@ -557,19 +558,11 @@ pub(crate) fn report(
 /// nested in this one and maps the caller's uid there, which is what a program
 /// that refuses to run as root, or authenticates over D-Bus, needs to see.
 pub fn enter_proxy_namespace(limit: u32) -> io::Result<()> {
-    let uid = unsafe { libc::getuid() };
-    let gid = unsafe { libc::getgid() };
-
     // Before the unshare, while getuid still answers with the host's numbers:
     // the map below makes this namespace's caller 0, and the namespaces built
     // beneath it must present the host identity, not that 0.
     crate::backend::isolation::capture_host_identity();
-
-    unshare(CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWNET | CloneFlags::CLONE_NEWIPC)
-        .map_err(errno)?;
-    fs::write("/proc/self/setgroups", "deny")?;
-    fs::write("/proc/self/gid_map", format!("0 {gid} 1"))?;
-    fs::write("/proc/self/uid_map", format!("0 {uid} 1"))?;
+    create_user_namespace(CloneFlags::CLONE_NEWNET | CloneFlags::CLONE_NEWIPC, (0, 0))?;
 
     // The proxy namespace is the run's guard: the isolation layer nests the
     // run's own user namespace inside it, and the limit says whether anything
