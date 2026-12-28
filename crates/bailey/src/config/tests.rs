@@ -1496,13 +1496,17 @@ fn variables_expand_in_paths() {
 fn pwd_expands_to_the_invocation_directory() {
     // A profile grants "wherever I am" with ${PWD}, which is what lets a
     // per-program policy work without a config file in every project.
-    unsafe { std::env::remove_var("PWD") };
+    let _env = crate::test_support::env_lock();
+    let here = std::env::current_dir().unwrap();
     let layers = [layer("/base", "[filesystem]\nread = [\"${PWD}\"]")];
-    let resolved = merge(&layers).unwrap();
-    assert_eq!(
-        resolved.policy.filesystem[0].path,
-        std::env::current_dir().unwrap()
-    );
+    for told in [None, Some("/usr"), here.to_str()] {
+        match told {
+            Some(told) => unsafe { std::env::set_var("PWD", told) },
+            None => unsafe { std::env::remove_var("PWD") },
+        }
+        let resolved = merge(&layers).unwrap();
+        assert_eq!(resolved.policy.filesystem[0].path, here, "{told:?}");
+    }
 }
 
 #[test]

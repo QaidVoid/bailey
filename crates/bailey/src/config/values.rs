@@ -1,5 +1,6 @@
 //! The values of a config: paths, sizes, access and destinations.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::config::ConfigError;
@@ -150,16 +151,8 @@ pub(crate) fn expand_connect_entry(raw: &str, base: &Path) -> Result<PathBuf, St
             break;
         };
         let name = &after[..end];
-        let value = match std::env::var_os(name) {
+        let value = match variable(name) {
             Some(value) => value.to_string_lossy().into_owned(),
-            // `${PWD}` names the directory the run was launched from, for the
-            // same reason resolve_path falls back to asking the kernel.
-            None if name == "PWD" => match std::env::current_dir() {
-                Ok(cwd) => cwd.to_string_lossy().into_owned(),
-                Err(_) => {
-                    return Err(format!("variable `${{{name}}}` is not set"));
-                }
-            },
             None => {
                 return Err(format!(
                     "variable `${{{name}}}` is not set, and a connect entry \
@@ -417,23 +410,34 @@ fn expand_variables_tracked(raw: &str) -> (String, bool) {
             return (out, had_unset);
         };
         let name = &after[..end];
-        match std::env::var_os(name) {
+        match variable(name) {
             Some(value) => out.push_str(&value.to_string_lossy()),
-            // `${PWD}` names the directory the run was launched from, which is
-            // how a profile grants "wherever I am" without a file in every
-            // project. The shell usually exports it; fall back to asking the
-            // kernel so it works when something else invoked bailey.
-            None if name == "PWD" => {
-                if let Ok(cwd) = std::env::current_dir() {
-                    out.push_str(&cwd.to_string_lossy());
-                }
-            }
             None => had_unset = true,
         }
         rest = &after[end + 1..];
     }
     out.push_str(rest);
     (out, had_unset)
+}
+
+/// The value of an environment variable.
+///
+/// `PWD` is always the directory the run was launched from, which is how a
+/// profile grants "wherever I am" without a file in every project. A shell
+/// exports it with the links that were followed. A program that changed its
+/// directory and then started bailey left it naming another one, and that one is
+/// not what the caller means to grant.
+fn variable(name: &str) -> Option<OsString> {
+    let value = std::env::var_os(name);
+    if name != "PWD" {
+        return value;
+    }
+    let here = std::env::current_dir().ok()?;
+    let same = |path: &OsString| {
+        let path = Path::new(path);
+        path.is_absolute() && path.canonicalize().is_ok_and(|path| path == here)
+    };
+    value.filter(same).or(Some(here.into()))
 }
 
 /// Expand a value written in config the way a path written in config is.
