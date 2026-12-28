@@ -73,6 +73,7 @@ export default defineConfig({
             { text: 'A downloaded binary', link: '/guide/recipes/untrusted-binary' },
             { text: 'A native game', link: '/guide/recipes/native-game' },
             { text: 'A coding agent', link: '/guide/recipes/coding-agent' },
+            { text: 'Playwright', link: '/guide/recipes/playwright' },
           ],
         },
       ],

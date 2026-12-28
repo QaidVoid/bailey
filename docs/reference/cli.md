@@ -45,7 +45,7 @@ exit status.
 | `--http-deny <RULE>` | Deny an HTTP request, in the same form, ahead of every allowance. Repeatable |
 | `--http-credential <BINDING>` | Attach a credential to an intercepted host, as `HOST AUTH SOURCE`, with `AUTH` one of `bearer`, `header:NAME`, and `SOURCE` one of `env:NAME`, `file:PATH`, `fd:N`. Repeatable |
 | `--http-log <PATH>` | The append-only JSONL audit log of the built-in broker's decisions |
-| `-p, --profile <NAME>` | Profile used as the base, bundled or your own. Defaults to one that claims the target, else `untrusted` |
+| `-p, --profile <NAME>` | Profile used as the base, bundled or your own. Repeatable, and each adds to the ones before it. Defaults to one that claims the target, else `untrusted` |
 | `--proxy-net` | Ask for the private network namespace outright; the run is refused where the host cannot provide it |
 | `--publish-port <PORT>` | Publish a sandbox TCP port at host `127.0.0.1:PORT`. Repeatable; needs the private namespace, isolation, and allowed egress |
 | `--no-proxy-net` | Share the host's network namespace, with Landlock's TCP rules as the only restriction |
@@ -133,7 +133,7 @@ the same policy without being invoked through bailey.
 | `--http-deny <RULE>` | Deny an HTTP request, in the same form, ahead of every allowance. Repeatable |
 | `--http-credential <BINDING>` | Attach a credential to an intercepted host, as `HOST AUTH SOURCE`, with `AUTH` one of `bearer`, `header:NAME`, and `SOURCE` one of `env:NAME`, `file:PATH`, `fd:N`. Repeatable |
 | `--http-log <PATH>` | The append-only JSONL audit log of the built-in broker's decisions |
-| `-p, --profile <NAME>` | Profile used as the base |
+| `-p, --profile <NAME>` | Profile used as the base. Repeatable |
 | `--proxy-net` | Ask for the private network namespace outright; the run is refused where the host cannot provide it |
 | `--publish-port <PORT>` | Publish a sandbox TCP port at host `127.0.0.1:PORT`. Repeatable; needs the private namespace, isolation, and allowed egress |
 | `--no-proxy-net` | Share the host's network namespace, with Landlock's TCP rules as the only restriction |
@@ -183,7 +183,7 @@ accesses the current policy does not grant, split into high-risk and routine.
 | --- | --- |
 | `--name <NAME>` | Name the run, for [`bailey ps`](#bailey-ps) and [`bailey kill`](#bailey-kill). Refused when a live run holds the name. Defaults to one derived from the target. Not available with `--unconfined` |
 | `-c, --config <FILE>` | Explicit config file |
-| `-p, --profile <NAME>` | Profile used as the base, as for `run` |
+| `-p, --profile <NAME>` | Profile used as the base, as for `run`. Repeatable |
 | `--allow-*`, `--read-only`, `--deny`, `--http-*`, `--proxy-net`, `--no-proxy-net`, `--publish-port`, `--egress-proxy` | The grant and network flags of [`bailey run`](#bailey-run), so that an audit sees the policy of a run that was given them |
 | `--save-trace <FILE>` | Write the recorded trace as JSON |
 | `--unconfined` | Run with no confinement at all, reported when used |
@@ -310,14 +310,14 @@ can be shown, compared and discarded, and it cannot be committed.
 ## `bailey env`
 
 ```
-bailey env create [OPTIONS] <NAME>
-bailey env update [OPTIONS] <NAME>
-bailey env enter [--quiet] <NAME> [-- <COMMAND>...]
+bailey env create [OPTIONS] [NAME]
+bailey env update [OPTIONS] [NAME]
+bailey env enter [--quiet] [NAME] [-- <COMMAND>...]
 bailey env list
-bailey env diff <NAME>
-bailey env apply <NAME>
-bailey env reset <NAME>
-bailey env stop <NAME>
+bailey env diff [NAME]
+bailey env apply [NAME]
+bailey env reset [NAME]
+bailey env stop [NAME]
 bailey env remove [--force] <NAME>
 ```
 
@@ -327,7 +327,7 @@ which programs may build sandboxes of their own.
 | Command | Description |
 | --- | --- |
 | `create` | Create one for the current directory. `--profile` names the base of its policy, `untrusted` by default |
-| `update` | Change what it is started with. The flags given replace all it had. The profile stays unless one is named |
+| `update` | Change what it is started with. The flags given replace all it had. The profiles stay unless one is named |
 | `enter`, `exec` | Run a command in it, or your shell, starting it if needed. Exits with the command's status |
 | `list`, `ls` | List each with its state, its disk use, its project, and why it stopped |
 | `diff` | Compare the changed files with the project, using the system `diff` |
@@ -335,6 +335,10 @@ which programs may build sandboxes of their own.
 | `reset` | Drop the changes and keep the home |
 | `stop` | End every process in it |
 | `remove`, `rm` | Delete it with its home. Refused while it holds changes that were not applied, unless `--force` is given |
+
+Without a name, `create` uses the name of the directory. The other commands use the
+environment of the current directory or of the nearest one above it, and fail with a
+list if there are several. `remove` always needs a name.
 
 `update`, `apply`, `reset` and `remove` need the environment stopped. A name holds
 letters, digits, dots, dashes and underscores.
@@ -365,7 +369,7 @@ included. Exits 0.
 | Option | Description |
 | --- | --- |
 | `-c, --config <FILE>` | Explicit config file |
-| `-p, --profile <NAME>` | Bundled profile used as the base |
+| `-p, --profile <NAME>` | Profile used as the base. Repeatable |
 | `--allow-*`, `--read-only`, `--deny`, `--http-*`, `--proxy-net`, `--no-proxy-net`, `--publish-port`, `--egress-proxy` | The grant and network flags of [`bailey run`](#bailey-run), so that what is shown is what a run with the same invocation gets |
 
 A discovered file that did not apply is listed with the reason, followed by the
@@ -466,7 +470,7 @@ writes a deny-by-default profile to stdout granting the routine findings.
 | `--trace <FILE>` | Trace written by `audit --save-trace` |
 | `--target <PATH>` | The target the trace was recorded for |
 | `-c, --config <FILE>` | Explicit config file used when resolving the base policy |
-| `-p, --profile <NAME>` | Bundled profile used as the base when resolving |
+| `-p, --profile <NAME>` | Profile used as the base when resolving. Repeatable |
 | `--include-high-risk` | Include network egress and credential access |
 | `--accept-truncated` | Generate from a trace known to be missing events |
 

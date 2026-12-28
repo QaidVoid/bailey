@@ -107,6 +107,58 @@ The floor plus outbound TCP on 443 and the certificates to verify it. Remember
 that allowing egress at all gives up the network namespace, so UDP is
 unrestricted in this mode; see [network confinement](/guide/network).
 
+## `project`
+
+The directory a command starts in, readable, writable and executable, and no network. It
+is the answer to "run this here and nowhere else":
+
+```sh
+bailey run --profile project ./build.sh
+```
+
+Start it from the project. From your home directory it would grant all of your home, and
+bailey warns about that.
+
+## Toolchains
+
+Each of these grants a toolchain that you installed in your home, for reading and
+execution only, and puts it on `PATH`. A manager you do not use costs nothing, because a
+directory that is not there is skipped.
+
+| Profile | Finds |
+| --- | --- |
+| `rust` | rustup, and the tools in `~/.cargo/bin` |
+| `node` | nvm, fnm, Volta and n, with pnpm, Yarn and Bun |
+| `python` | pyenv and uv, with Poetry |
+| `go` | `/usr/local/go`, `~/sdk`, goenv, and the tools in `~/go/bin` |
+| `mise` | The tools mise installed, in the version the project names |
+| `browser` | The browsers that Playwright and Puppeteer downloaded. See [the recipe](/guide/recipes/playwright) |
+
+Combine them with a profile that says what the program may do:
+
+```sh
+bailey run --profile project --profile rust cargo build --offline
+bailey env create --profile ai-agent --profile rust --profile node
+```
+
+Caches and logins are not shared. A build fills a cache in the
+[private home](/guide/environment), and files that can hold a token, such as `.npmrc`,
+`.pypirc` and `~/.cargo/credentials.toml`, are not granted. What a program installs for
+itself goes to `~/.local/bin` of the private home, which an
+[environment](/guide/agent-environments) searches.
+
+A tool in another place takes a grant and an entry in
+[`path`](/reference/config#env).
+
+## Combining profiles
+
+`--profile` can be given several times. Each adds to the ones before it, and where two set
+the same thing the later one wins. A config file can list the ones it builds on:
+
+```toml
+profiles = ["rust", "node"]
+```
+
 ## Copying a profile
 
 ```sh

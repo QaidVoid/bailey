@@ -8,13 +8,17 @@ sandboxes.
 
 ```sh
 cd ~/projects/thing
-bailey env create thing
-bailey env enter thing                  # a shell
-bailey env enter thing -- agent-cli     # or a command
-bailey env diff thing
-bailey env stop thing
-bailey env apply thing
+bailey env create
+bailey env enter                  # a shell
+bailey env enter -- agent-cli     # or a command
+bailey env diff
+bailey env stop
+bailey env apply
 ```
+
+An environment is called after its directory, and the commands find it from there. Give
+each a name to have several for one project, as in `bailey env create review` and
+`bailey env enter review`.
 
 The agent sees the project at its usual path. What it changes goes to a layer on
 your disk, and the real directory stays as it is until you apply the layer.
@@ -49,9 +53,12 @@ A one-off need takes no config file. Flags given to `create` are kept with the
 environment, and `update` replaces them:
 
 ```sh
-bailey env create thing --profile ai-agent --allow-read ~/.local/share/mise
-bailey env update thing --allow-net 443 --publish-port 3000
+bailey env create --profile ai-agent --profile node --allow-read ~/reference
+bailey env update --allow-net 443 --publish-port 3000
 ```
+
+The [toolchain profiles](/guide/profiles#toolchains) bring the compilers and runtimes
+that you installed in your home.
 
 ## Sandboxes inside
 

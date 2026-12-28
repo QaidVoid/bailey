@@ -48,6 +48,7 @@ where each variable came from.
 [env]
 pass = ["STEAM_COMPAT_DATA_PATH", "MANGOHUD*"]
 set = { RUST_LOG = "debug" }
+path = ["~/tools/bin"]
 deny = ["TERM"]
 # reset = true    # discard everything lower layers passed or set
 ```
@@ -55,6 +56,8 @@ deny = ["TERM"]
 - **`pass`** forwards a variable from the caller. A trailing `*` matches by
   prefix.
 - **`set`** defines a variable outright, whatever the caller has.
+- **`path`** puts directories in front of `PATH`. It takes a grant as well, since a
+  directory the target cannot run programs from is left out.
 - **`deny`** removes a variable from the final environment, including one from
   the base set or from a lower layer.
 

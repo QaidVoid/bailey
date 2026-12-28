@@ -12,7 +12,7 @@ case where bailey's current gaps matter most, so read the caveats at the end.
 [filesystem]
 read = ["."]
 write = ["."]
-execute = ["/usr/bin/git", "/usr/bin/cargo", "/usr/bin/rustc", "/usr/bin/sh"]
+execute = ["."]
 
 # Enforced by the isolation layer: these become empty and read-only.
 deny = ["./.env", "./secrets"]
@@ -28,9 +28,12 @@ pids_max = 512
 ```
 
 The `untrusted` floor already grants read and execute on the system paths, so most
-tools work. The point of the explicit `execute` list is not to restrict which
-binaries run, since the floor grants `/usr` anyway, but to document what the agent
-is expected to reach for.
+tools work. The `execute` entry lets the agent run what it builds. For a toolchain in
+your home, add its [profile](/guide/profiles#toolchains) above the first table:
+
+```toml
+profiles = ["rust", "node"]
+```
 
 ## Running it
 

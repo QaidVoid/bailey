@@ -86,13 +86,12 @@ read = ["~/.local/share/mise/installs/node/26.7.0"]
 execute = ["~/.local/share/mise/installs/node/26.7.0"]
 
 [env]
-set = { PATH = "${HOME}/.local/share/mise/installs/node/26.7.0/bin:/usr/local/bin:/usr/bin:/bin" }
+path = ["~/.local/share/mise/installs/node/26.7.0/bin"]
 ```
 
-Setting `PATH` outright is usually better than passing yours through, which would
-name directories the policy does not grant. Use `${HOME}` rather than `~` in a
-value with more than one entry: a leading `~` expands, but only a leading one,
-and `PATH` is a list.
+The [toolchain profiles](/guide/profiles#toolchains) do this for the common version
+managers, so `--profile mise` is enough here. `path` is better than passing your own
+`PATH` through, which would name directories the policy does not grant.
 
 Note that `bailey audit` cannot help you find this one: a program that never
 looks somewhere opens nothing there, so there is nothing to record. The audit

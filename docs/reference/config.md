@@ -8,9 +8,10 @@ ignored rule.
 Lowest precedence first:
 
 1. The implicit grant of the target executable, read and execute.
-2. Profile: the `untrusted` floor, plus the profile named by `--profile`, or one
-   that claims this target with `applies_to`. A profile is either bundled or a
-   file in `$XDG_CONFIG_HOME/bailey/profiles/`.
+2. Profiles: the `untrusted` floor, then those the files of layers 3 to 5 list in
+   [`profiles`](#profiles), then those named by `--profile` in the order given, or
+   one that claims this target with `applies_to`. One named twice counts once. A
+   profile is either bundled or a file in `$XDG_CONFIG_HOME/bailey/profiles/`.
 3. `$XDG_CONFIG_HOME/bailey/config.toml`, or `~/.config/bailey/config.toml`.
 4. Every `bailey.toml` found walking up from the target's directory and from the
    working directory, ordered by path depth, shallowest first. A file found by
@@ -21,6 +22,16 @@ Lowest precedence first:
 
 Layers 1 to 3 and layer 5 need no trust record: each is a file you wrote or a
 path you typed. Only the discovered files in layer 4 are gated.
+
+## `profiles`
+
+A top-level list of [profiles](/guide/profiles) that the file builds on. They apply
+beneath every config file and beneath the profiles of the command line. A profile
+cannot name others.
+
+```toml
+profiles = ["rust", "node"]
+```
 
 ## `[filesystem]`
 
@@ -598,8 +609,9 @@ A run that names an overlay and cannot have one is refused. See
 | --- | --- | --- |
 | `pass` | list of names | Forward these caller variables. A trailing `*` matches by prefix |
 | `set` | table | Define variables outright. `${VAR}` and a leading `~` expand, as they do in paths |
+| `path` | list of paths | Directories to search for programs before the usual `PATH`. Those of a later layer come first |
 | `deny` | list of names | Remove these from the final environment, including the base set |
-| `reset` | bool | Discard everything lower layers passed or set |
+| `reset` | bool | Discard everything lower layers passed, set or put on `PATH` |
 
 ```toml
 [env]
@@ -607,6 +619,11 @@ pass = ["MANGOHUD*"]
 set = { RUST_LOG = "debug" }
 deny = ["TERM"]
 ```
+
+`path` grants nothing. A directory that no layer grants for execution is left out, and
+`bailey show` says so. One that is placed elsewhere with `at` is searched there. A
+component `*` stands for every directory there, the highest version first. A layer that
+sets or passes `PATH` replaces all of it.
 
 The target's environment is built, not inherited: it starts empty, gets a base
 set of `PATH`, `HOME`, `TMPDIR`, `TERM`, `LANG`, `LC_*`, `USER`, `LOGNAME`,
