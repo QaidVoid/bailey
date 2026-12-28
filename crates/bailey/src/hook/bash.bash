@@ -64,7 +64,6 @@ if [[ $- == *i* ]]; then
         command bailey $words
     }
 
-    __bailey_hook_entered=()
     case "${PROMPT_COMMAND-}" in
         *__bailey_hook*) ;;
         *) PROMPT_COMMAND="__bailey_hook${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;;

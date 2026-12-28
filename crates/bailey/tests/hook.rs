@@ -551,6 +551,9 @@ fn a_shell_stays_outside_after_a_project_within_the_one_it_left() {
         says(&mut terminal, "cd deep", "not accepted");
         says(&mut terminal, "cd ..", "");
         says(&mut terminal, WHERE, "[]");
+        if shell == "bash" {
+            says(&mut terminal, "source ~/rc", "");
+        }
         says(&mut terminal, "cd own", "`exit` leads back");
         says(&mut terminal, WHERE, "[1]");
         terminal.send("exit\n");
