@@ -6,8 +6,10 @@
 //! changes only when its layer is applied.
 
 mod accept;
+pub(crate) mod engine;
 pub(crate) mod holder;
 mod join;
+pub(crate) mod mapping;
 mod owner;
 mod session;
 mod store;
@@ -23,7 +25,7 @@ use std::time::{Duration, Instant};
 pub(crate) use store::Flags;
 use store::{Environment, Lock, Record, Run};
 
-use crate::backend::idmap::Range;
+use crate::backend::idmap::{OWNER, READER, Range, lend};
 use crate::backend::world::{World, inside_sandbox};
 use crate::backend::{isolation, random_suffix};
 use crate::cli::live::{Kind, Listed};
@@ -320,12 +322,15 @@ fn hold(name: &str) -> anyhow::Result<(Environment, File, Record)> {
 pub(crate) fn diff(name: &str, program: &Path) -> anyhow::Result<()> {
     let environment = Environment::find(name)?;
     let record = environment.read()?;
-    let upper = usage::open_own(&environment.upper())?;
-    let changes = workspace::pending(&record.baseline, &upper, &record.denied())?;
-    println!("{}: {}", shown(&record.baseline.project), changes.counts());
-    print!("{}", changes.listing(LISTED));
-    let project = review::open_project(&record.baseline)?;
-    review::differences(&project, &changes, &upper, program)?;
+    lend(record.range, &READER, || {
+        let upper = usage::open_own(&environment.upper())?;
+        let changes = workspace::pending(&record.baseline, &upper, &record.denied())?;
+        println!("{}: {}", shown(&record.baseline.project), changes.counts());
+        print!("{}", changes.listing(LISTED));
+        let project = review::open_project(&record.baseline)?;
+        review::differences(&project, &changes, &upper, program)?;
+        Ok(0)
+    })?;
     Ok(())
 }
 
@@ -339,37 +344,47 @@ pub(crate) fn apply(name: &str) -> anyhow::Result<()> {
              with `bailey env reset {name}`"
         );
     }
-    let upper = usage::open_own(&environment.upper())?;
-    let baseline = record.baseline.clone();
-    let changes = workspace::pending(&baseline, &upper, &record.denied())?;
-    eprint!("{}", changes.automatic());
     let _deferred = DeferredSignals::hold();
-    let applied = workspace::commit_pending(name, &baseline, &changes, &upper, |begun| {
-        record.apply = begun;
-        environment.write(&record)
-    });
-    if let Err(refused) = applied {
-        record.apply = refused.state();
-        environment.write(&record)?;
-        anyhow::bail!("{refused}");
-    }
-    environment.empty_layer(&mut record)?;
-    for entry in changes.refused() {
-        eprintln!("bailey: left out: {entry}");
-    }
-    eprintln!(
-        "bailey: applied `{name}` to {}: {}",
-        shown(&baseline.project),
-        changes.counts()
-    );
+    let range = record.range;
+    lend(range, &READER, || {
+        let upper = usage::open_own(&environment.upper())?;
+        let baseline = record.baseline.clone();
+        let changes = workspace::pending(&baseline, &upper, &record.denied())?;
+        eprint!("{}", changes.automatic());
+        let applied = workspace::commit_pending(name, &baseline, &changes, &upper, |begun| {
+            record.apply = begun;
+            environment.write(&record)
+        });
+        if let Err(refused) = applied {
+            record.apply = refused.state();
+            environment.write(&record)?;
+            anyhow::bail!("{refused}");
+        }
+        for entry in changes.refused() {
+            eprintln!("bailey: left out: {entry}");
+        }
+        eprintln!(
+            "bailey: applied `{name}` to {}: {}",
+            shown(&baseline.project),
+            changes.counts()
+        );
+        Ok(0)
+    })?;
+    lend(range, &OWNER, || {
+        environment.empty_layer(&mut environment.read()?)?;
+        Ok(0)
+    })?;
     Ok(())
 }
 
 /// Drop the project changes of the environment called `name`.
 pub(crate) fn reset(name: &str) -> anyhow::Result<()> {
     let (environment, _life, mut record) = hold(name)?;
-    sweep(&environment, &record);
-    environment.empty_layer(&mut record)?;
+    lend(record.range, &OWNER, || {
+        sweep(&environment, &record);
+        environment.empty_layer(&mut record)?;
+        Ok(0)
+    })?;
     eprintln!("bailey: dropped the project changes of `{name}`");
     Ok(())
 }
@@ -413,6 +428,14 @@ pub(crate) fn stop(name: &str) -> anyhow::Result<bool> {
 /// go with it only when `force` is given.
 pub(crate) fn remove(name: &str, force: bool) -> anyhow::Result<()> {
     let (environment, _life, record) = hold(name)?;
+    lend(record.range, &OWNER, || {
+        remove_held(environment, &record, force).map(|()| 0)
+    })?;
+    Ok(())
+}
+
+fn remove_held(environment: Environment, record: &Record, force: bool) -> anyhow::Result<()> {
+    let name = environment.name.clone();
     let changes = usage::open_own(&environment.upper())
         .and_then(|upper| workspace::pending(&record.baseline, &upper, &record.denied()));
     let holds = match &changes {
@@ -431,7 +454,7 @@ pub(crate) fn remove(name: &str, force: bool) -> anyhow::Result<()> {
              with `bailey env apply {name}`, or drop them with `bailey env remove --force {name}`"
         );
     }
-    sweep(&environment, &record);
+    sweep(&environment, record);
     environment.remove()?;
     eprintln!("bailey: removed `{name}`");
     if let Some(holds) = holds {

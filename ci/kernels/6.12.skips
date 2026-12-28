@@ -6,6 +6,10 @@ audit::unconfined_is_an_explicit_opt_in[seccomp] # --unconfined needs the eBPF o
 ? bailey::environment::gates::a_session_cannot_map_the_range_itself # no subordinate ids, or no newuidmap, on this host
 ? env::an_environment_for_containers_has_a_range_of_ids # no subordinate ids, or no newuidmap, on this host
 ? env::ids_the_host_no_longer_assigns_are_named # no subordinate ids, or no newuidmap, on this host
+? env::an_engine_has_the_ids_of_its_containers_mapped # no subordinate ids, or no newuidmap, on this host
+? env::files_of_a_container_are_the_environments_own # no subordinate ids, or no newuidmap, on this host
+? env::only_the_ids_of_a_container_are_mapped # no subordinate ids, or no newuidmap, on this host
+? env::the_service_that_maps_ids_is_out_of_reach # no subordinate ids, or no newuidmap, on this host
 cgroup::a_cgroup_root_override_suppresses_the_scope_request # needs a systemd host
 cgroup::a_session_without_delegation_gets_a_user_scope # the session already has a delegated cgroup
 cgroup::the_scope_is_gone_after_the_run # the session already has a delegated cgroup

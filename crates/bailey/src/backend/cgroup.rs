@@ -514,7 +514,7 @@ fn login_name() -> Option<String> {
 }
 
 /// The uid the kernel recorded for the socket's peer at `connect()`.
-fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+pub(crate) fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
     let mut creds = libc::ucred {
         pid: 0,
         uid: 0,

@@ -16,6 +16,7 @@ use nix::sched::{CloneFlags, unshare};
 use serde::{Deserialize, Serialize};
 
 use crate::backend::isolation::{attempt, capture_host_identity};
+use crate::backend::privileges::{Capability, hold_only};
 use crate::launch::helpers::resolve_helper;
 
 /// The range this process has, once it entered a namespace with one.
@@ -123,8 +124,70 @@ impl Range {
     }
 }
 
+/// What reading files of any id of a range takes.
+pub(crate) const READER: [Capability; 1] = [Capability::DacReadSearch];
+
+/// What changing and deleting them takes.
+pub(crate) const OWNER: [Capability; 3] = [
+    Capability::DacOverride,
+    Capability::DacReadSearch,
+    Capability::Fowner,
+];
+
+/// Run `body` in a child that holds `kept` over the files of every id in
+/// `range`, or here where there is none. This process must have one thread.
+pub(crate) fn lend(
+    range: Option<Range>,
+    kept: &[Capability],
+    body: impl FnOnce() -> anyhow::Result<u64>,
+) -> anyhow::Result<u64> {
+    let Some(range) = range else {
+        return body();
+    };
+    let _ = io::stdout().flush();
+    let (mut answer, mut tell) = io::pipe()?;
+    let child = match unsafe { libc::fork() } {
+        -1 => return Err(io::Error::last_os_error().into()),
+        0 => {
+            drop(answer);
+            let entered = range.enter().and_then(|()| hold_only(kept, false));
+            let entered = entered.map_err(|error| {
+                anyhow::anyhow!(
+                    "files here may belong to the ids {} and {} that containers had, and this \
+                     host does not lend them to you now: {error}",
+                    range.uids,
+                    range.gids
+                )
+            });
+            let _ = match entered.and_then(|()| body()) {
+                Ok(number) => tell.write_all(&[&[0], &number.to_ne_bytes()[..]].concat()),
+                Err(error) => tell.write_all(format!("{error:#}").as_bytes()),
+            };
+            let _ = io::stdout().flush();
+            unsafe { libc::_exit(0) }
+        }
+        child => child,
+    };
+    drop(tell);
+    let mut said = Vec::new();
+    let heard = answer.read_to_end(&mut said);
+    let mut status = 0;
+    unsafe { libc::waitpid(child, &mut status, 0) };
+    if libc::WIFSIGNALED(status) {
+        unsafe { libc::raise(libc::WTERMSIG(status)) };
+    }
+    heard?;
+    match said.as_slice() {
+        [0, number @ ..] if number.len() == size_of::<u64>() => {
+            Ok(u64::from_ne_bytes(number.try_into()?))
+        }
+        [] => anyhow::bail!("a step that needed the ids of containers ended early"),
+        reason => anyhow::bail!("{}", String::from_utf8_lossy(reason)),
+    }
+}
+
 /// The programs of the host that map ids, for users and for groups.
-fn helpers() -> Result<[PathBuf; 2], String> {
+pub(crate) fn helpers() -> Result<[PathBuf; 2], String> {
     let find = |name| {
         resolve_helper(name)
             .map_err(|error| format!("{error}; the package `shadow` or `uidmap` has it"))

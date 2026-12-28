@@ -68,6 +68,7 @@ use crate::backend::enforce::plan::{
 use crate::backend::enforce::prepare::Ground;
 use crate::backend::enforce::ruleset::fs_access_bits;
 use crate::backend::enforce::staging::{StagingGuard, write_generated_files};
+use crate::backend::idmap::Range;
 use crate::backend::network::{self, NetworkMode};
 use crate::backend::probe;
 use crate::backend::world::{self, World};
@@ -348,6 +349,10 @@ impl EnforceBackend {
             if let Some(place) = environment {
                 plan.read_only_binds = true;
                 plan.tmp_dir = place.tmp.clone();
+                if let Some(range) = Range::entered() {
+                    environment::engine::plan(&mut plan, &policy, range)
+                        .map_err(BackendError::Command)?;
+                }
             }
             staging.dirs.push(plan.staging.clone());
             if let Some(dir) = &plan.tmp_dir {

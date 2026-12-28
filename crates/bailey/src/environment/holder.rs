@@ -17,9 +17,12 @@ use std::time::Duration;
 use nix::sys::signal::SigmaskHow::SIG_BLOCK;
 use nix::sys::signal::{SigSet, Signal};
 
+use super::mapping;
 use super::store::try_flock;
 use crate::backend::enforce::{drop_capabilities, environment_seccomp_program, send_setup_error};
+use crate::backend::idmap::{Ids, Range};
 use crate::backend::isolation;
+use crate::backend::privileges::Capability;
 
 /// The argument that makes bailey the holder of an environment.
 const ARGUMENT: &str = "--hold-environment";
@@ -43,6 +46,15 @@ pub(crate) struct Holding {
     pub entry: RawFd,
 }
 
+/// What the holder needs to begin with: mounting its root, and writing maps in an
+/// environment for containers.
+pub(crate) fn capabilities() -> &'static [Capability] {
+    match Range::entered() {
+        Some(_) => &[Capability::SysAdmin, Capability::Setuid, Capability::Setgid],
+        None => &[Capability::SysAdmin],
+    }
+}
+
 /// Become the holder. Returns only when bailey could not be executed again.
 pub(crate) fn execute(holding: &Holding) -> io::Error {
     let passed = [holding.handoff, holding.errors, holding.lock, holding.entry];
@@ -56,8 +68,14 @@ pub(crate) fn execute(holding: &Holding) -> io::Error {
         .arg(ARGUMENT)
         .current_dir(&holding.staging)
         .args(passed.map(|fd| fd.to_string()))
+        .args(Range::entered().into_iter().flat_map(numbers))
         .env_clear()
         .exec()
+}
+
+fn numbers(range: Range) -> [String; 4] {
+    let Range { uids, gids } = range;
+    [uids.first, uids.count, gids.first, gids.count].map(|number| number.to_string())
 }
 
 /// Run as the holder if this process was executed to be one.
@@ -66,16 +84,16 @@ pub(crate) fn run_if_asked() {
     if arguments.next().is_none_or(|first| first != ARGUMENT) {
         return;
     }
-    let Some(holding) = parse(arguments) else {
+    let Some((holding, range)) = parse(arguments) else {
         eprintln!("bailey: {ARGUMENT} is not for use from outside bailey");
         std::process::exit(2);
     };
-    let Err(error) = hold(&holding);
+    let Err(error) = hold(&holding, range);
     send_setup_error(holding.errors, &error);
     std::process::exit(1);
 }
 
-fn parse(mut arguments: impl Iterator<Item = OsString>) -> Option<Holding> {
+fn parse(mut arguments: impl Iterator<Item = OsString>) -> Option<(Holding, Option<Range>)> {
     let mut fd = || arguments.next()?.to_str()?.parse::<RawFd>().ok();
     let holding = Holding {
         staging: ".".into(),
@@ -84,10 +102,25 @@ fn parse(mut arguments: impl Iterator<Item = OsString>) -> Option<Holding> {
         lock: fd()?,
         entry: fd()?,
     };
-    (unsafe { libc::getpid() } == 1).then_some(holding)
+    let numbers = arguments.map(|word| word.to_str()?.parse().ok());
+    let range = match numbers.collect::<Option<Vec<u32>>>()?.as_slice() {
+        [] => None,
+        &[uid, uids, gid, gids] => Some(Range {
+            uids: Ids {
+                first: uid,
+                count: uids,
+            },
+            gids: Ids {
+                first: gid,
+                count: gids,
+            },
+        }),
+        _ => return None,
+    };
+    (unsafe { libc::getpid() } == 1).then_some((holding, range))
 }
 
-fn hold(holding: &Holding) -> io::Result<std::convert::Infallible> {
+fn hold(holding: &Holding, range: Option<Range>) -> io::Result<std::convert::Infallible> {
     if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -97,6 +130,10 @@ fn hold(holding: &Holding) -> io::Result<std::convert::Infallible> {
     isolation::close_root().map_err(step("closing the root"))?;
     let filter = environment_seccomp_program().map_err(io::Error::other)?;
     seccompiler::apply_filter(&filter).map_err(io::Error::other)?;
+    let mut service = range
+        .map(mapping::start)
+        .transpose()
+        .map_err(step("mapping ids for containers"))?;
     drop_capabilities(false)?;
 
     let mut ended = SigSet::empty();
@@ -108,11 +145,17 @@ fn hold(holding: &Holding) -> io::Result<std::convert::Infallible> {
     let entry = unsafe { File::from_raw_fd(holding.entry) };
     loop {
         wait_for(&ended, RECOUNT);
-        while unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } > 0 {}
-        if !alone() || !try_flock(&entry, libc::LOCK_EX)? {
+        loop {
+            let ended = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) };
+            if ended <= 0 {
+                break;
+            }
+            service = service.filter(|service| *service != ended);
+        }
+        if !alone(service) || !try_flock(&entry, libc::LOCK_EX)? {
             continue;
         }
-        if alone() {
+        if alone(service) {
             std::process::exit(0);
         }
         try_flock(&entry, libc::LOCK_UN)?;
@@ -128,8 +171,9 @@ fn wait_for(signals: &SigSet, limit: Duration) {
     unsafe { libc::sigtimedwait(signals.as_ref(), std::ptr::null_mut(), &limit) };
 }
 
-/// Whether this is the only process of its namespace.
-fn alone() -> bool {
+/// Whether this is the only process of its namespace, but for the `service` that
+/// maps ids.
+fn alone(service: Option<libc::pid_t>) -> bool {
     let Ok(entries) = fs::read_dir("/proc") else {
         return false;
     };
@@ -143,5 +187,5 @@ fn alone() -> bool {
             Err(_) => true,
         })
         .count()
-        == 1
+        == 1 + usize::from(service.is_some())
 }

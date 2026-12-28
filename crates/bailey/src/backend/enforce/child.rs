@@ -89,7 +89,8 @@ impl Child {
         if let (Some(isolation), Some(handoff), Some((lock, entry))) =
             (&self.isolation, self.handoff, self.held)
         {
-            drop_capabilities(true)?;
+            let kept = holder::capabilities();
+            hold_only(kept, trim_bounding_set(kept)?)?;
             return Err(holder::execute(&holder::Holding {
                 staging: isolation.staging.clone(),
                 handoff,

@@ -139,6 +139,11 @@ pub(crate) fn hold_only(kept: &[Capability], lock: bool) -> io::Result<()> {
     set_capabilities(wanted, wanted)
 }
 
+/// Hold `kept` and nothing else in this process, which is to execute nothing.
+pub(crate) fn hold_here(kept: &[Capability]) -> io::Result<()> {
+    set_capabilities(mask(kept), 0)
+}
+
 fn prctl(option: libc::c_int, first: libc::c_ulong, second: libc::c_ulong) -> io::Result<()> {
     if unsafe { libc::prctl(option, first, second, 0, 0) } != 0 {
         return Err(io::Error::last_os_error());

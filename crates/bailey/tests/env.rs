@@ -836,6 +836,191 @@ fn an_environment_for_containers_has_a_range_of_ids() {
     }
 }
 
+/// Starts a process in user namespaces of its own, as an engine does, and has
+/// its ids mapped.
+const ENGINE: &str = r#"
+import subprocess
+me, group = os.getuid(), os.getgid()
+first = int(open("/proc/self/uid_map").read().split()[3])
+groups = int(open("/proc/self/gid_map").read().split()[3])
+NEWUSER = 0x10000000
+def nested(depth, then=lambda: None):
+    ready, tell = os.pipe()
+    go, start = os.pipe()
+    sys.stdout.flush()
+    pid = os.fork()
+    if pid == 0:
+        os.close(start)
+        for level in range(depth):
+            if level > 0:
+                for name, map in [("setgroups", "deny"), ("uid_map", f"{me} {me} 1"),
+                                  ("gid_map", f"{group} {group} 1")]:
+                    with open(f"/proc/self/{name}", "w") as file:
+                        file.write(map)
+            call(97 if arm else 272, NEWUSER)
+        os.write(tell, b"r")
+        os.read(go, 1)
+        then()
+        sys.stdout.flush()
+        os._exit(0)
+    os.close(go)
+    os.read(ready, 1)
+    return pid, start
+def mapped(program, *numbers):
+    done = subprocess.run([program, *map(str, numbers)], capture_output=True, text=True)
+    return "mapped" if done.returncode == 0 else f"{done.returncode} {done.stderr.strip()}"
+def end(child):
+    sys.stdout.flush()
+    os.write(child[1], b"g")
+    os.waitpid(child[0], 0)
+"#;
+
+#[test]
+fn an_engine_has_the_ids_of_its_containers_mapped() {
+    if !environments() || !containers() {
+        return;
+    }
+    let user = User::without_environment();
+    user.env(&["create", "work", "--containers"]).succeeded();
+    let program = r#"
+def container():
+    os.setgroups([1, 5])
+    os.setresgid(70, 70, 70)
+    os.setresuid(70, 70, 70)
+    open("/tmp/theirs", "w").close()
+    print(os.getresuid(), os.stat("/tmp/theirs").st_uid)
+    print(mapped("newuidmap", os.getpid(), 0, me, 1).split(": ")[-1])
+child = nested(1, container)
+print(mapped("newuidmap", child[0], 0, me, 1, 1, first, 1000))
+print(mapped("newgidmap", child[0], 0, group, 1, 1, groups, 1000))
+print(mapped("newuidmap", child[0], 0, me, 1).split(": ", 1)[1])
+end(child)
+print(os.stat("/tmp/theirs").st_uid - first)
+"#;
+    user.python(&format!("{HELPERS}{ENGINE}{program}"))
+        .succeeded()
+        .prints(
+            "mapped\nmapped\n\
+             write to uid_map failed: Operation not permitted (os error 1)\n\
+             (70, 70, 70) 70\n\
+             only the user of the environment can have ids mapped\n69\n",
+        );
+    user.env(&["enter", "work", "--quiet", "--", "true"]);
+    wait_for("the end of the environment", || {
+        user.listed().contains("stopped")
+    });
+}
+
+#[test]
+fn only_the_ids_of_a_container_are_mapped() {
+    if !environments() || !containers() {
+        return;
+    }
+    let user = User::without_environment();
+    user.env(&["create", "work", "--containers"]).succeeded();
+    let program = r#"
+child = nested(1)
+for numbers in [(0, 0, 1), (0, me, 2), (0, first - 1, 2), (0, first, 1 << 31), (1, me + 1, 1)]:
+    print(mapped("newuidmap", child[0], *numbers).endswith("not allowed"))
+print(open(f"/proc/{child[0]}/uid_map").read() == "")
+end(child)
+inner = nested(2)
+outside = nested(0)
+for pid in [inner[0], outside[0], 1, 2, os.getpid(), 4000000]:
+    print("write to uid_map failed" in mapped("newuidmap", pid, 0, first, 1))
+print(open(f"/proc/{inner[0]}/uid_map").read() == "")
+end(inner)
+end(outside)
+child = nested(1)
+print(mapped("newgidmap", child[0], 0, group, 1))
+print(open(f"/proc/{child[0]}/setgroups").read().strip())
+end(child)
+print(mapped("newuidmap", 1).startswith("1 newuidmap: usage: "))
+"#;
+    user.python(&format!("{HELPERS}{ENGINE}{program}"))
+        .succeeded()
+        .prints(&format!("{}mapped\ndeny\nTrue\n", "True\n".repeat(13)));
+}
+
+/// A container may leave files that the user can neither read nor delete.
+#[test]
+fn files_of_a_container_are_the_environments_own() {
+    if !environments() || !containers() {
+        return;
+    }
+    let user = User::without_environment();
+    user.env(&["create", "work", "--containers"]).succeeded();
+    let leave = format!(
+        "{HELPERS}{ENGINE}{}",
+        r#"
+os.makedirs(os.environ["HOME"], exist_ok=True)
+places = [os.environ["HOME"], "/tmp", os.getcwd()]
+def container():
+    for place in places:
+        os.mkdir(f"{place}/theirs", 0o700)
+        with open(f"{place}/theirs/file", "wb") as file:
+            file.write(b"kept\n" + os.urandom(1 << 20 if place != places[2] else 0))
+        os.chmod(f"{place}/theirs/file", 0o600)
+        os.chown(f"{place}/theirs/file", 70, 70)
+        os.chown(f"{place}/theirs", 70, 70)
+child = nested(1, container)
+print(mapped("newuidmap", child[0], 0, me, 1, 1, first, 1000))
+print(mapped("newgidmap", child[0], 0, group, 1, 1, groups, 1000))
+end(child)
+"#
+    );
+    user.python(&leave).succeeded().prints("mapped\nmapped\n");
+    fs::remove_file(user.project("probe.py")).unwrap();
+    user.env(&["stop", "work"]);
+    assert_eq!(fs::read_dir(user.store("tmp")).unwrap().count(), 0);
+    let theirs = user.store("home/theirs");
+    assert!(fs::read_dir(&theirs).is_err());
+
+    let shown = user.env(&["diff", "work"]).succeeded();
+    assert!(shown.stdout.contains("+kept"), "{}", shown.stdout);
+    user.env(&["apply", "work"]).succeeded();
+    assert_eq!(user.read("theirs/file"), "kept\n");
+    let bytes = user.record()["usage"]["bytes"].as_u64().unwrap();
+    assert!(bytes >= 1 << 20, "{bytes}");
+
+    let mut elsewhere = user.command(&["env", "remove", "work"]);
+    elsewhere.env("BAILEY_HELPER_DIRS", user.path("none"));
+    Outcome::of(elsewhere.output().unwrap())
+        .exited(1)
+        .says("may belong to the ids ");
+    assert!(theirs.symlink_metadata().is_ok());
+    user.env(&["remove", "work"]).succeeded();
+    let store = user.path("state/bailey/envs");
+    assert_eq!(fs::read_dir(store).unwrap().count(), 0);
+}
+
+#[test]
+fn the_service_that_maps_ids_is_out_of_reach() {
+    if !environments() || !containers() {
+        return;
+    }
+    let user = User::without_environment();
+    user.env(&["create", "work", "--containers"]).succeeded();
+    user.python(&format!(
+        "{HELPERS}{}",
+        r#"
+status = open("/proc/2/status").read()
+print([line.split()[1] for line in status.splitlines() if line.startswith(("CapPrm", "NoNew"))])
+print(call(117 if arm else 101, 16, 2, 0, 0))
+for name in ["mem", "environ", "root", "fd/3"]:
+    try:
+        os.open(f"/proc/2/{name}", os.O_RDONLY)
+        print(name)
+    except PermissionError:
+        pass
+os.kill(2, 15)
+print(os.path.exists("/proc/2"))
+"#
+    ))
+    .succeeded()
+    .prints("['00000000000000c0', '1']\nEPERM\nTrue\n");
+}
+
 #[test]
 fn ids_the_host_no_longer_assigns_are_named() {
     if !environments() || !containers() {

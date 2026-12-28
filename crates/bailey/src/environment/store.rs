@@ -12,7 +12,7 @@ use anyhow::Context;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{owner, usage};
-use crate::backend::idmap::Range;
+use crate::backend::idmap::{OWNER, Range, lend};
 use crate::backend::pidfd::PidFd;
 use crate::backend::random_suffix;
 use crate::cli::flags::{GRANTS, NetworkArgs, PolicyArgs};
@@ -509,7 +509,7 @@ impl Environment {
         self.fresh_layer(record)?;
         record.apply = State::Kept;
         record.usage = None;
-        if let Ok(bytes) = owner::measure(self) {
+        if let Ok(bytes) = owner::measure(self, None) {
             record.measured(bytes);
         }
         self.write(record)
@@ -547,7 +547,13 @@ fn sweep() {
             .as_encoded_bytes()
             .starts_with(REMOVED.as_bytes())
         {
-            let _ = usage::erase(&entry.path());
+            let dir = entry.path();
+            if usage::erase(&dir).is_err() && Range::entered().is_none() {
+                let _ = lend(Range::of_caller().ok(), &OWNER, || {
+                    usage::erase(&dir)?;
+                    Ok(0)
+                });
+            }
         }
     }
 }

@@ -109,6 +109,7 @@ pub(crate) fn end_with_the_reader() {
 /// Parse arguments and dispatch the selected command.
 pub fn run() -> ExitCode {
     environment::holder::run_if_asked();
+    environment::mapping::run_if_named();
     keep_exited_children();
     let starts_a_target = starts_a_target();
     let cli = Cli::try_parse().unwrap_or_else(|error| {

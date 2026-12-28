@@ -13,13 +13,14 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 
 use super::store::{Environment, Holder, Launch, Lock, Record, Run, try_flock};
-use super::{RECHECK, accept, join, keep_only, owner, usage};
+use super::{RECHECK, accept, engine, join, keep_only, owner, usage};
 use crate::backend::BackendError;
 use crate::backend::enforce::{
     Exit, address_space_fallback, drop_capabilities, environment_seccomp_program, reap,
     send_setup_error, set_address_space_limit, set_file_size_limit, set_no_core_dumps,
     set_no_new_privs, set_open_files_limit, set_process_limit, setup_failure,
 };
+use crate::backend::idmap::{OWNER, lend};
 use crate::backend::network::NetworkMode;
 use crate::backend::pidfd::PidFd;
 use crate::backend::world::{self, World};
@@ -145,7 +146,10 @@ fn attempt(
             );
         }
         give_range(&mut record)?;
-        environment.empty_tmp()?;
+        lend(record.range, &OWNER, || {
+            environment.empty_tmp()?;
+            Ok(0)
+        })?;
         environment.renew_layer(&mut record)?;
         let earlier = record.launch.replace(launch);
         if let Err(full) = refuse_full(environment, &mut record) {
@@ -225,6 +229,9 @@ pub(super) fn resolve(
     let refused = |reason| anyhow::anyhow!("`{}` cannot be entered: {reason}", environment.name);
     accept::check(policy, project, &shell).map_err(refused)?;
     furnish(policy, &shell);
+    if flags.containers {
+        engine::furnish(policy);
+    }
     let network = crate::cli::show::network_decision_for_show(policy)?;
     if network.mode == NetworkMode::LandlockOnly {
         return Err(refused(format!(
@@ -260,7 +267,8 @@ fn refuse_full(environment: &Environment, record: &mut Record) -> anyhow::Result
     let bytes = [environment.upper(), environment.home()]
         .iter()
         .try_for_each(|dir| usage::open_own(dir).map(drop))
-        .and_then(|()| owner::measure(environment))
+        .map_err(anyhow::Error::from)
+        .and_then(|()| owner::measure(environment, record.range))
         .with_context(|| format!("the storage of `{}` cannot be measured", environment.name))?;
     record.measured(bytes);
     let cap = record.cap();

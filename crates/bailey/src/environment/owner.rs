@@ -8,11 +8,13 @@
 use std::fs::File;
 use std::io::{self, PipeWriter, Read, Write};
 use std::os::fd::AsRawFd;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use super::store::{Environment, Holder, Lock, Reason, Record, Run};
 use super::{NAMESPACES, Place, keep_only, silence, usage};
 use crate::backend::enforce::{EnforceBackend, Summary, reap};
+use crate::backend::idmap::{OWNER, READER, Range, lend};
 use crate::backend::network::Inherited;
 use crate::hooks::{Hooks, Lifecycle};
 use crate::launch::bare;
@@ -108,7 +110,10 @@ fn own(
     };
     let mut record = environment.read()?;
     record.run = Run::Stopped(reason);
-    let emptied = environment.empty_tmp();
+    let emptied = lend(record.range, &OWNER, || {
+        environment.empty_tmp()?;
+        Ok(0)
+    });
     environment.write(&record)?;
     emptied?;
     Ok(())
@@ -127,7 +132,7 @@ fn watch(environment: &Environment) -> anyhow::Result<bool> {
     };
     loop {
         let began = Instant::now();
-        let measured = measure(environment);
+        let measured = measure(environment, record.range);
         let rest = INTERVAL.max(began.elapsed() * SPARING);
         if let Ok(bytes) = measured {
             let over = bytes > record.cap();
@@ -147,13 +152,13 @@ fn watch(environment: &Environment) -> anyhow::Result<bool> {
     }
 }
 
-/// The storage `environment` uses, in bytes.
-pub(super) fn measure(environment: &Environment) -> io::Result<u64> {
-    usage::measure(&[
-        &environment.upper(),
-        &environment.home(),
-        &environment.tmp(),
-    ])
+/// The storage `environment` uses, in bytes, with what belongs to the ids of
+/// `range`.
+pub(super) fn measure(environment: &Environment, range: Option<Range>) -> anyhow::Result<u64> {
+    lend(range, &READER, || {
+        let dirs = [environment.upper(), environment.home(), environment.tmp()];
+        Ok(usage::measure(&dirs.each_ref().map(PathBuf::as_path))?)
+    })
 }
 
 /// Make the network, and hold the sandbox in it until it ends. Returns how it

@@ -436,6 +436,7 @@ pub(super) fn build_isolation_plan(
         private_shm: world.private_shm,
         shm_bytes: policy.resources.shm_bytes.unwrap_or(DEFAULT_SHM_BYTES),
         runtime_dir: world::runtime_dir_inside(policy),
+        run_files: Vec::new(),
         cwd: world.cwd.clone(),
         staging: staging_dir()?,
         ca_bundle_source,
