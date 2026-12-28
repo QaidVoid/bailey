@@ -1,5 +1,84 @@
 # Changelog
 
+## [0.4.0](https://github.com/QaidVoid/bailey/compare/v0.3.0...v0.4.0) - 2026-12-28
+
+### ⛰️  Features
+
+- *(audit)* [**breaking**] Print the command that would have worked - ([039b659](https://github.com/QaidVoid/bailey/commit/039b6590fa240188619d0461eabb25e84e6b8b8b))
+- *(cli)* [**breaking**] Let show take the command of a run - ([123781f](https://github.com/QaidVoid/bailey/commit/123781f3ac6f45995badee188cfca3f7f89553af))
+- *(cli)* [**breaking**] Combine several profiles - ([78f2b1b](https://github.com/QaidVoid/bailey/commit/78f2b1ba52abaec314c5b94d3dabda14b9b80e52))
+- *(cli)* [**breaking**] Tell a script what failed, and report to a file - ([8c18ded](https://github.com/QaidVoid/bailey/commit/8c18ded88605c7e24165d1a7cbdb2f383d5e4c0a))
+- *(cli)* [**breaking**] Resolve every policy one way, flags before validation - ([09e6c4d](https://github.com/QaidVoid/bailey/commit/09e6c4d74266c2f6287e29b57b1e57d4fb697021))
+- *(config)* [**breaking**] Keep the host's container engines out of reach - ([01edbe6](https://github.com/QaidVoid/bailey/commit/01edbe6f34946c6758664b2edb65107294ef1b1e))
+- *(config)* Put granted directories in front of PATH - ([3ce1dcb](https://github.com/QaidVoid/bailey/commit/3ce1dcb5c860f90bccf2404f55706a6953eda231))
+- *(env)* Run Podman in an environment made with --containers - ([83102c2](https://github.com/QaidVoid/bailey/commit/83102c2b0bccc79c223648a3d8f4668d2984e954))
+- *(env)* Give an environment the ids that containers need - ([0f051c3](https://github.com/QaidVoid/bailey/commit/0f051c331d20eb63e785424ce3f1a24744ef1f06))
+- *(env)* Find an environment by its directory - ([99bad6a](https://github.com/QaidVoid/bailey/commit/99bad6ad49842bff0312cff5ce3e88b80eb4affc))
+- *(hook)* Enter a project's sandbox on arrival, also in zsh - ([08dcbdf](https://github.com/QaidVoid/bailey/commit/08dcbdf24e45ed4e159296ecd48f482fdc698476))
+- *(profiles)* Add profiles for projects, toolchains and browsers - ([bd4f0b8](https://github.com/QaidVoid/bailey/commit/bd4f0b81509548a48f8d579b58f568276ff2f027))
+- *(run)* [**breaking**] Give each sandbox a terminal of its own - ([437ba34](https://github.com/QaidVoid/bailey/commit/437ba349fd5f869374cbc2c47b5653e1fb3699c3))
+- *(workspace)* Settle changes in parts, and keep layers on disk - ([c52fbe0](https://github.com/QaidVoid/bailey/commit/c52fbe0044bd8aa538ccfa4d3d3aeff37719211b))
+- *(workspace)* List changed files that run by themselves first - ([851f193](https://github.com/QaidVoid/bailey/commit/851f1937d8496a25998a90bf677265fdebe8c959))
+
+### 🐛 Bug Fixes
+
+- *(audit)* Grant the directory of what a run makes itself - ([ab3d081](https://github.com/QaidVoid/bailey/commit/ab3d081fe06824fad1305bae35bf3eef7d13db31))
+- *(audit)* Place the relative paths of programs that are gone - ([d16dede](https://github.com/QaidVoid/bailey/commit/d16dede9afecbd1296fe05bf6af54e4cd739bed0))
+- *(cli)* Name a mistyped option of show as run does - ([8fd34c3](https://github.com/QaidVoid/bailey/commit/8fd34c357e1fc9cfe39098047a02a1ad7899090f))
+- *(config)* [**breaking**] Keep what a later run goes by out of reach - ([c94840d](https://github.com/QaidVoid/bailey/commit/c94840d9b68a65cd3159619050ed71324e44ec30))
+- *(config)* Let ${PWD} name the directory of the run - ([abb4bfe](https://github.com/QaidVoid/bailey/commit/abb4bfe0549d8f6191c4a709a76c76ccfe34531a))
+- *(env)* Give a container engine a /var for its networks - ([879fc0f](https://github.com/QaidVoid/bailey/commit/879fc0f7921fd58dc2c1c049152685003067ac9a))
+- *(env)* Answer keyring calls so that Docker can run - ([77a081f](https://github.com/QaidVoid/bailey/commit/77a081f9170ac413256054d378063153b7dfa2a7))
+- *(env)* Say why the ids of containers cannot be had - ([4e156c5](https://github.com/QaidVoid/bailey/commit/4e156c56e2976b6dcfbc67c0cd10ac50b885f90b))
+- *(env)* Let containers work with egress and on every step after - ([ec0b898](https://github.com/QaidVoid/bailey/commit/ec0b89829cf19fcf111c59dc262e791ec8ba92d6))
+- *(hook)* Keep the projects that were left when bashrc is reread - ([7546efc](https://github.com/QaidVoid/bailey/commit/7546efc53aa75d79b5346ffecce0cab612e08adf))
+- *(hook)* Remember every project that was left - ([09aab00](https://github.com/QaidVoid/bailey/commit/09aab00f02e3b8e406953897705f661063fe79e7))
+- *(hook)* Respect the shell's options, its aliases and the home - ([37ed0d9](https://github.com/QaidVoid/bailey/commit/37ed0d9ae81d6f02b2c6a8edc8a5e6cb769cb56b))
+- *(isolation)* Show what a named link leads to - ([490f725](https://github.com/QaidVoid/bailey/commit/490f725bf36f605e9cffc3f3c093355bacf8212a))
+- *(isolation)* Hold the directories above a kept path in place - ([bd50ae1](https://github.com/QaidVoid/bailey/commit/bd50ae175ef906057c7b837c64b7a9c1dc774f7b))
+- *(network)* Let ipv6 look up its router behind the firewall - ([b7995c3](https://github.com/QaidVoid/bailey/commit/b7995c33fa030a640d12efeb3bb447f54d394d78))
+- *(profiles)* Withhold logins that are kept with a version - ([fa575dc](https://github.com/QaidVoid/bailey/commit/fa575dc32711e5f5a9ecb369755d7e8d8c213de2))
+- *(run)* Start a target from / and through a .. as well - ([f275472](https://github.com/QaidVoid/bailey/commit/f27547224d7d391e9b2845aadcbb4ed7771dae11))
+- *(run)* Leave the subnets of container engines free - ([46f77ed](https://github.com/QaidVoid/bailey/commit/46f77ed71b43d5f0ed37c74fc6ac05103ef84a1e))
+- *(run)* Find an engine's socket in a directory closed to the user - ([91ed33e](https://github.com/QaidVoid/bailey/commit/91ed33eafae4e6705fa391975177c64070cc5d3c))
+- *(run)* Say that a signal ended a hook, not that it failed - ([71d9bfd](https://github.com/QaidVoid/bailey/commit/71d9bfd742019f9415fe8ff1fd0b7a0f58e60d99))
+- *(run)* Start when another grant hides a read-only path - ([c001eb5](https://github.com/QaidVoid/bailey/commit/c001eb5dfd1bb7175c51bb164c97cc7f4e825d92))
+- *(run)* Keep a path read-only under every name it has - ([7df1d4b](https://github.com/QaidVoid/bailey/commit/7df1d4bcb90f9446bdc91d412420adc1e0c68432))
+- *(run)* Keep a path read-only when a denied link leads to it - ([63ec969](https://github.com/QaidVoid/bailey/commit/63ec9692494c9d65b82a2f76ddbea3c67914ef73))
+- *(run)* Refuse a run that was told to end while it was set up - ([a010f26](https://github.com/QaidVoid/bailey/commit/a010f265a8f4ba8cc6342313d0ed31178d047771))
+- *(run)* Tell a file that cannot run from a missing one - ([1ba94b1](https://github.com/QaidVoid/bailey/commit/1ba94b18d18e6cb309fadcaed304a09504023cab))
+- *(run)* Start when a denial meets a grant through a link - ([e44337c](https://github.com/QaidVoid/bailey/commit/e44337cb53d6ab3abb9123ef9a5efae8caa80dfa))
+- *(run)* Withhold what a denied link leads to in its own grant - ([9049e49](https://github.com/QaidVoid/bailey/commit/9049e493115171fe390663875269a2c91307ac31))
+- *(run)* Cover denied links, and grant a project behind one - ([5f2572c](https://github.com/QaidVoid/bailey/commit/5f2572c38bc472c73d323a7de6bcc40d3ad9ee97))
+- *(run)* Cover a denied path that leads through a link - ([1415777](https://github.com/QaidVoid/bailey/commit/1415777bdbdef4a603422cc6b5983559a81886aa))
+- *(run)* Take the terminal back when a run ends - ([609191c](https://github.com/QaidVoid/bailey/commit/609191cc713ac0f335a1b789ae326756e6532606))
+- *(run)* Undo hooks and mounts however a run ends - ([7c52877](https://github.com/QaidVoid/bailey/commit/7c52877367225e29bf8ea0917f5d13830c585d79))
+- *(workspace)* Report no conflict or warning that is not one - ([2822fd9](https://github.com/QaidVoid/bailey/commit/2822fd9c5c3a34ecaf58d0f12b877dfb6be3166f))
+- *(workspace)* Drop layers whole, and keep edits made meanwhile - ([a69fa53](https://github.com/QaidVoid/bailey/commit/a69fa53b2bee210d75b5152a070695b56df4ebfe))
+- *(workspace)* Lose nothing when a part is settled or cut short - ([3ae3642](https://github.com/QaidVoid/bailey/commit/3ae36429dc03e7d4f6e1803225621c5d2a25c3c9))
+- *(workspace)* Leave branches of submodules off the list of hooks - ([c002f84](https://github.com/QaidVoid/bailey/commit/c002f8481d0a0c5aa268b7f499d4e861329bcfd5))
+- *(workspace)* List hooks of nested submodules as git's - ([847fb11](https://github.com/QaidVoid/bailey/commit/847fb119b6d31c4a50495cbcd108243f925cb89d))
+
+### 🚜 Refactor
+
+- *(cli)* Split the commands and the launch into modules - ([d961291](https://github.com/QaidVoid/bailey/commit/d96129119e25bc2bde58b9441073749bd1954ad5))
+- *(config)* Split reading, merging and validating - ([1a8d333](https://github.com/QaidVoid/bailey/commit/1a8d33392480b6047da807c32835d94a2f0b113a))
+- *(enforce)* Divide the start of a run into its steps - ([f1a6c32](https://github.com/QaidVoid/bailey/commit/f1a6c32e29501e96182d8214cca58db586f9e4a7))
+- *(enforce)* Split the backend into modules - ([a278758](https://github.com/QaidVoid/bailey/commit/a278758dfce425548a9fa0fdd2989cdc0c9dbfbc))
+
+### 🧪 Testing
+
+- *(env)* Run Podman on every kind of network - ([b6da482](https://github.com/QaidVoid/bailey/commit/b6da4822ea97b554dae6b62276c3ba85f531ec62))
+- *(env)* Map a range of ids beneath an environment - ([c840dcc](https://github.com/QaidVoid/bailey/commit/c840dcccbe313530f5ded890e73a63ec2d5f0f36))
+- Count a connection from a container only with a peer - ([a6d35ce](https://github.com/QaidVoid/bailey/commit/a6d35ce57f985047f03ca59449623d583c966db0))
+- Hold on hosts without user namespaces and with real vim - ([46769d5](https://github.com/QaidVoid/bailey/commit/46769d5018665e02e78d373033389eaab3b3c5b5))
+- Take a port that is free for both protocols - ([d8e1c51](https://github.com/QaidVoid/bailey/commit/d8e1c512afc0fa0e734fe9ed45b262d65158cdc7))
+- Give the socket of a test a name of its own - ([3deb6a1](https://github.com/QaidVoid/bailey/commit/3deb6a1e8ff275591dc1ad64d5d1b9c9af7aee8e))
+- Take turns with the environment of the test program - ([665be8e](https://github.com/QaidVoid/bailey/commit/665be8e9de1f4466030dc7afc229f07b46d4d0a4))
+- Correct an exit status and share a lock - ([902787d](https://github.com/QaidVoid/bailey/commit/902787db7b4a40fd8c6c0dfe051cc33751da9c53))
+- Copy programs safely and take SIGINT where it was ignored - ([e303966](https://github.com/QaidVoid/bailey/commit/e303966af093a9f82f100ac9a5cdd9e1aed5b90e))
+- Stop three tests from failing by chance - ([4b01716](https://github.com/QaidVoid/bailey/commit/4b01716a2c548dfa7cfff5fb396ce428a2bed551))
+
 ## [0.3.0](https://github.com/QaidVoid/bailey/compare/v0.2.4...v0.3.0) - 2026-12-28
 
 ### ⛰️  Features
