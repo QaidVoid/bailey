@@ -24,12 +24,14 @@ pub(crate) struct ShowArgs {
     policy: PolicyArgs,
     #[command(flatten)]
     workspace: WorkspaceArgs,
-    /// The target executable, by path or by name on `PATH`.
-    target: OsString,
+    /// The target executable, by path or by name on `PATH`. Arguments of its
+    /// own may follow, as in `bailey run`, and change nothing here.
+    #[arg(required = true, num_args = 1.., trailing_var_arg = true, allow_hyphen_values = true)]
+    command: Vec<OsString>,
 }
 
 pub(crate) fn cmd_show(args: ShowArgs) -> anyhow::Result<i32> {
-    let target = bare(resolve_target(&args.target)?);
+    let target = bare(resolve_target(&args.command[0])?);
     let mut launch = Launch::of(target, &args.policy, None)?;
     args.workspace.apply(&mut launch.policy.workspace)?;
     print_sources(&launch);

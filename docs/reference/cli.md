@@ -357,8 +357,11 @@ project, and in the project otherwise.
 ## `bailey show`
 
 ```
-bailey show [OPTIONS] <TARGET>
+bailey show [OPTIONS] <COMMAND>...
 ```
+
+Takes what [`bailey run`](#bailey-run) takes, so replacing `run` with `show` prints what
+that run would get. Options go before the target. What follows it belongs to the target.
 
 Prints the profile base, every config file that was found in precedence order,
 and the merged policy, including the workspace overlay with what set each part of
