@@ -28,6 +28,12 @@ execute = [
     "${MISE_DATA_DIR}/shims",
     "${MISE_DATA_DIR}/plugins",
 ]
+deny = [
+    "~/.local/share/mise/installs/node/*/etc",
+    "~/.local/share/mise/installs/python/*/pip.conf",
+    "${MISE_DATA_DIR}/installs/node/*/etc",
+    "${MISE_DATA_DIR}/installs/python/*/pip.conf",
+]
 
 [env]
 pass = ["MISE_DATA_DIR"]

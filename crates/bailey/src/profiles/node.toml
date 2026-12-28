@@ -2,7 +2,7 @@
 #
 # Where several versions are installed, the highest comes first. Caches and logins
 # are those of the private home: your own `.npmrc` can hold a token and is not
-# granted. What `npm install -g` installs goes to `~/.local` of the private home.
+# granted, and neither is the global one that is kept beside a version. What `npm install -g` installs goes to `~/.local` of the private home.
 
 [filesystem]
 read = [
@@ -30,6 +30,14 @@ execute = [
     "~/.config/yarn/global/node_modules",
     "~/.bun/bin",
     "${BUN_INSTALL}/bin",
+]
+deny = [
+    "~/.nvm/versions/node/*/etc",
+    "~/.nvm/versions/io.js/*/etc",
+    "~/.local/share/fnm/node-versions/*/installation/etc",
+    "~/.fnm/node-versions/*/installation/etc",
+    "~/.volta/tools/image/node/*/etc",
+    "~/n/etc",
 ]
 
 [env]

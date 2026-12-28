@@ -20,6 +20,10 @@ execute = [
     "~/.local/share/pypoetry/venv",
     "~/.local/bin/poetry",
 ]
+deny = [
+    "~/.pyenv/versions/*/pip.conf",
+    "~/.local/share/uv/python/*/pip.conf",
+]
 
 [env]
 path = ["~/.pyenv/shims", "~/.pyenv/bin", "~/.local/bin"]

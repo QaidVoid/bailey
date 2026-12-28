@@ -279,18 +279,24 @@ pub(super) fn resolve_path(raw: &str, base: &Path) -> Option<PathBuf> {
 }
 
 /// The directories an entry of `env.path` names, resolved the way a grant is.
-///
-/// A component `*` stands for every directory there, the highest version first,
-/// because version managers put the version of a tool into its path.
 pub(super) fn search_dirs(raw: &str, base: &Path) -> Result<Vec<PathBuf>, String> {
     let Some(path) = resolve_path(raw, base) else {
         return Ok(Vec::new());
     };
-    if path.to_string_lossy().contains(':') {
+    if raw.contains(':') {
         return Err(format!(
             "`{raw}` holds a colon, which separates directories"
         ));
     }
+    let mut found = each_version(&path);
+    found.retain(|dir| !dir.to_string_lossy().contains(':'));
+    Ok(found)
+}
+
+/// The paths that `path` names. A component `*` stands for every directory there,
+/// the highest version first, because version managers put the version of a tool
+/// into its path.
+pub(super) fn each_version(path: &Path) -> Vec<PathBuf> {
     let mut found = vec![PathBuf::new()];
     for component in path.components() {
         found = if component.as_os_str() == "*" {
@@ -299,7 +305,7 @@ pub(super) fn search_dirs(raw: &str, base: &Path) -> Result<Vec<PathBuf>, String
             found.iter().map(|dir| dir.join(component)).collect()
         };
     }
-    Ok(found)
+    found
 }
 
 /// The directories in `dir`, the highest version first.
@@ -309,17 +315,30 @@ fn versions(dir: &Path) -> Vec<PathBuf> {
         .flatten()
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| path.is_dir() && !path.to_string_lossy().contains(':'))
+        .filter(|path| path.is_dir())
         .collect();
     found.sort_by_cached_key(|path| {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let numbers: Vec<u64> = name
-            .split(|c: char| !c.is_ascii_digit())
-            .filter_map(|number| number.parse().ok())
-            .collect();
-        std::cmp::Reverse((numbers, name.into_owned()))
+        std::cmp::Reverse(version(&name))
     });
     found
+}
+
+/// What orders `name` among the versions of a tool. One with a suffix, such as a
+/// release candidate, comes before the version itself.
+fn version(name: &str) -> (Vec<u64>, bool, Vec<u64>, String) {
+    let start = name.find(|c: char| c.is_ascii_digit()).unwrap_or(0);
+    let end = name[start..]
+        .find(char::is_alphabetic)
+        .map_or(name.len(), |suffix| start + suffix);
+    let numbers = |text: &str| {
+        text.split(|c: char| !c.is_ascii_digit())
+            .filter_map(|number| number.parse().ok())
+            .collect()
+    };
+    let (release, suffix) = name.split_at(end);
+    let plain = suffix.is_empty();
+    (numbers(release), plain, numbers(suffix), name.to_owned())
 }
 
 /// Resolve a path written in a quick-grant command-line flag the way a path
@@ -474,4 +493,25 @@ fn expand_tilde(raw: &str) -> PathBuf {
 
 pub(super) fn absolute(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_release_is_higher_than_its_candidates_and_lower_than_the_next() {
+        let ascending = [
+            "go1.9.7",
+            "go1.24rc1",
+            "go1.24rc2",
+            "go1.24",
+            "go1.24.1",
+            "go2",
+        ];
+        assert!(ascending.is_sorted_by_key(|name| version(name)));
+        assert!(version("v1.10-rc1") < version("v1.10"));
+        assert!(version("cpython-3.9.1-linux-x86_64") < version("cpython-3.14.0-linux-x86_64"));
+        assert!(version("system") < version("3.14"));
+    }
 }

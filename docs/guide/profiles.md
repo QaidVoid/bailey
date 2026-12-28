@@ -143,7 +143,9 @@ bailey env create --profile ai-agent --profile rust --profile node
 
 Caches and logins are not shared. A build fills a cache in the
 [private home](/guide/environment), and files that can hold a token, such as `.npmrc`,
-`.pypirc` and `~/.cargo/credentials.toml`, are not granted. What a program installs for
+`.pypirc` and `~/.cargo/credentials.toml`, are not granted. That includes a global
+`npmrc` or `pip.conf` that is kept with an installed version, which needs the isolation
+layer to be withheld. What a program installs for
 itself goes to `~/.local/bin` of the private home, which an
 [environment](/guide/agent-environments) searches.
 

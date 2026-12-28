@@ -9,6 +9,9 @@
 
 use std::path::{Path, PathBuf};
 
+/// What the label of a bundled profile begins with.
+pub(crate) const BUNDLED: &str = "profile:";
+
 /// The minimal deny-by-default base applied to every run.
 pub const UNTRUSTED: &str = include_str!("profiles/untrusted.toml");
 
@@ -361,7 +364,7 @@ fn unknown(name: &str) -> String {
 pub fn floor() -> Layer {
     warn_if_shadowing(DEFAULT);
     Layer {
-        label: "profile:untrusted".into(),
+        label: format!("{BUNDLED}untrusted"),
         toml: UNTRUSTED.into(),
     }
 }
@@ -371,7 +374,7 @@ pub fn floor() -> Layer {
 pub fn layer(name: &str) -> Result<Layer, String> {
     let source = source(name)?;
     let label = match &source {
-        Source::Bundled(_) => format!("profile:{name}"),
+        Source::Bundled(_) => format!("{BUNDLED}{name}"),
         Source::User { path, .. } => path.display().to_string(),
     };
     Ok(Layer {

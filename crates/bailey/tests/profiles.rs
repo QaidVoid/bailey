@@ -395,3 +395,81 @@ fn a_shim_of_a_program_that_is_gone_is_named() {
     );
     assert_eq!(shown.matches(&said).count(), 1, "{shown}");
 }
+
+/// A login that a package manager keeps for one installed version.
+#[test]
+fn a_toolchain_comes_without_the_logins_kept_beside_a_version() {
+    if !bailey::backend::isolation::available() {
+        common::skip("needs user namespaces");
+        return;
+    }
+    let user = User::new("", &[]);
+    for (profile, version, login) in [
+        ("node", ".nvm/versions/node/v24.1.0", "etc/npmrc"),
+        (
+            "node",
+            ".local/share/fnm/node-versions/v24.1.0/installation",
+            "etc/npmrc",
+        ),
+        ("node", ".volta/tools/image/node/24.1.0", "etc/npmrc"),
+        ("node", "n", "etc/npmrc"),
+        (
+            "mise",
+            ".local/share/mise/installs/node/24.1.0",
+            "etc/npmrc",
+        ),
+        (
+            "mise",
+            ".local/share/mise/installs/python/3.14.1",
+            "pip.conf",
+        ),
+        ("mise", "mise-data/installs/node/24.1.0", "etc/npmrc"),
+        ("python", ".pyenv/versions/3.14.1", "pip.conf"),
+        (
+            "python",
+            ".local/share/uv/python/cpython-3.14.1:x",
+            "pip.conf",
+        ),
+    ] {
+        let version = user.path(version);
+        let login = version.join(login);
+        fs::create_dir_all(login.parent().unwrap()).unwrap();
+        fs::write(version.join("tool"), "the tool\n").unwrap();
+        fs::write(&login, "a token\n").unwrap();
+        let script = format!(
+            "cat {}; cat {}",
+            version.join("tool").display(),
+            login.display()
+        );
+        let output = user
+            .command(&["run", "-p", profile, "--", "/bin/sh", "-c", &script])
+            .env("MISE_DATA_DIR", user.path("mise-data"))
+            .output()
+            .unwrap();
+        let shown = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(shown, "the tool\n", "{profile} {}", login.display());
+    }
+}
+
+#[test]
+fn a_go_path_of_several_directories_is_left_out() {
+    let user = User::new("", &[]);
+    let output = user
+        .command(&["run", "-p", "go", "--", "/bin/true"])
+        .env("GOPATH", "/one:/two")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{said}");
+}
+
+#[test]
+fn a_profile_says_nothing_about_a_manager_that_is_not_there() {
+    let user = User::new("", &[]);
+    for profile in ["rust", "node", "python", "go", "mise", "browser"] {
+        let output = user.bailey(&["run", "-p", profile, "--", "/bin/true"]);
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{profile}: {said}");
+        assert!(!said.contains("not set"), "{profile}: {said}");
+    }
+}

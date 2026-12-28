@@ -9,6 +9,7 @@ use serde::Deserialize;
 use crate::config::values::absolute;
 use crate::config::{ConfigError, Origin, Source};
 use crate::policy::OnExit;
+use crate::profiles;
 use crate::trust::Store;
 
 /// Filename of a per-directory config layer.
@@ -23,6 +24,14 @@ pub(super) struct Layer {
     /// credentials or name an audit log.
     pub(super) origin: Origin,
     pub(super) raw: RawLayer,
+}
+
+impl Layer {
+    /// Whether it is a profile that comes with bailey. Its denials take back
+    /// parts of its own grants, and both name the same optional variables.
+    pub(super) fn is_bundled(&self) -> bool {
+        self.path.to_string_lossy().starts_with(profiles::BUNDLED)
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

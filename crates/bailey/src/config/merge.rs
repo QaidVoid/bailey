@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use crate::config::read::{Layer, RawCredential, RawHttpRule, RawNetwork, RawSocket};
 use crate::config::validate::finalize;
 use crate::config::values::{
-    expand_connect_entry, expand_value, is_token, parse_access, parse_broker, parse_destination,
-    parse_size, resolve_named_path, resolve_path, search_dirs, size_value,
+    each_version, expand_connect_entry, expand_value, is_token, parse_access, parse_broker,
+    parse_destination, parse_size, resolve_named_path, resolve_path, search_dirs, size_value,
 };
 use crate::config::{ConfigError, Resolved};
 use crate::hooks::Hooks;
@@ -137,12 +137,14 @@ fn apply_layer(acc: &mut Accumulator, layer: &Layer) -> Result<(), ConfigError> 
         let Some(path) = resolve_path(raw, &layer.base) else {
             continue;
         };
-        if granted.contains_key(&path) {
-            return Err(ConfigError::Conflict {
-                path: layer.path.clone(),
-                target: path.display().to_string(),
-                reason: "path is both granted and denied in the same layer".into(),
-            });
+        for path in each_version(&path) {
+            if granted.contains_key(&path) {
+                return Err(ConfigError::Conflict {
+                    path: layer.path.clone(),
+                    target: path.display().to_string(),
+                    reason: "path is both granted and denied in the same layer".into(),
+                });
+            }
         }
     }
 
@@ -202,11 +204,15 @@ fn apply_layer(acc: &mut Accumulator, layer: &Layer) -> Result<(), ConfigError> 
     };
     for raw in &fs.deny {
         let Some(path) = resolve_path(raw, &layer.base) else {
-            dropped("deny", raw);
+            if !layer.is_bundled() {
+                dropped("deny", raw);
+            }
             continue;
         };
-        acc.filesystem.remove(&path);
-        acc.denied.insert(path);
+        for path in each_version(&path) {
+            acc.filesystem.remove(&path);
+            acc.denied.insert(path);
+        }
     }
     for raw in &fs.read_only {
         match resolve_path(raw, &layer.base) {
