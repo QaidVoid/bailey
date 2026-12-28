@@ -476,6 +476,7 @@ fn a_host_process_joins_every_namespace_at_once() {
         return;
     }
     let (mut ready, mut tell) = io::pipe().unwrap();
+    let (mut named, mut name) = io::pipe().unwrap();
     let (hold, release) = io::pipe().unwrap();
     let outer = unsafe { libc::fork() };
     if outer == 0 {
@@ -499,18 +500,15 @@ fn a_host_process_joins_every_namespace_at_once() {
             let _ = (&hold).read(&mut [0]);
             unsafe { libc::_exit(0) }
         }
-        let _ = tell.write_all(&init.to_ne_bytes());
+        let _ = name.write_all(&init.to_ne_bytes());
         unsafe { libc::waitpid(init, std::ptr::null_mut(), 0) };
         unsafe { libc::_exit(0) }
     }
-    drop((tell, hold));
-    let mut said = [0; 5];
-    ready.read_exact(&mut said).unwrap();
-    let digits = match said[0] {
-        b'r' => &said[1..],
-        _ => &said[..4],
-    };
-    let init = u32::from_ne_bytes(digits.try_into().unwrap());
+    drop((tell, name, hold));
+    ready.read_exact(&mut [0]).unwrap();
+    let mut init = [0; 4];
+    named.read_exact(&mut init).unwrap();
+    let init = u32::from_ne_bytes(init);
 
     let joined = forked(|| {
         let process = context("the init", PidFd::open(init))?;

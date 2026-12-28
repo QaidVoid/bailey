@@ -1932,12 +1932,15 @@ mod tests {
         }
         // The remount is a mount, so it needs a namespace of its own to be
         // allowed in, and the test cannot disturb the host's. The child forks
-        // and reports, the way the capability probe does.
+        // and reports, the way the capability probe does. The directory is made
+        // before the fork: finding where to put it reads the environment, whose
+        // lock another thread may hold as the child is forked.
+        let dir = tempfile::tempdir().unwrap();
         let ok = unsafe {
             match libc::fork() {
                 -1 => false,
                 0 => {
-                    let code = i32::from(child_refuses_a_named_link().is_err());
+                    let code = i32::from(child_refuses_a_named_link(dir.path()).is_err());
                     libc::_exit(code)
                 }
                 pid => {
@@ -1953,7 +1956,7 @@ mod tests {
     /// The body, run in a child with a private mount namespace. Establishes the
     /// island over a symlink and checks the run refuses and names the path, so
     /// the parent's answer is one bit.
-    fn child_refuses_a_named_link() -> io::Result<()> {
+    fn child_refuses_a_named_link(dir: &Path) -> io::Result<()> {
         let uid = unsafe { libc::getuid() };
         let gid = unsafe { libc::getgid() };
         unshare(CloneFlags::CLONE_NEWUSER).map_err(errno)?;
@@ -1970,9 +1973,8 @@ mod tests {
         )
         .map_err(errno)?;
 
-        let dir = tempfile::tempdir().unwrap();
-        let new_root = dir.path().join("root");
-        let destination = dir.path().join("real");
+        let new_root = dir.join("root");
+        let destination = dir.join("real");
         std::fs::create_dir_all(&new_root).unwrap();
         std::fs::create_dir_all(&destination).unwrap();
         std::os::unix::fs::symlink(&destination, new_root.join("link")).unwrap();

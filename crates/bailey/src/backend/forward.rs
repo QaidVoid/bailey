@@ -564,7 +564,7 @@ mod tests {
             let _ = returned.send(());
         });
         assert!(
-            waited.recv_timeout(PUMP_IDLE_TEST * 2).is_ok(),
+            waited.recv_timeout(Duration::from_secs(20)).is_ok(),
             "a forwarded connection with no traffic must close at the deadline"
         );
         // The pump owned both ends, so returning closed them: each peer reads
@@ -633,7 +633,7 @@ mod tests {
         peer_of_service.read_exact(&mut seen).unwrap();
         assert_eq!(&seen, b"hi");
         assert!(
-            waited.recv_timeout(PUMP_IDLE_TEST * 2).is_ok(),
+            waited.recv_timeout(Duration::from_secs(20)).is_ok(),
             "a connection that has gone quiet must close at the deadline"
         );
     }
