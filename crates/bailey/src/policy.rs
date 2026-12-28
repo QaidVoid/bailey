@@ -6,7 +6,7 @@
 //! that the enforcement and audit backends can each interpret the same value.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use bitflags::bitflags;
 
@@ -1053,13 +1053,33 @@ impl Policy {
     /// These need a mechanism that can take access away, which Landlock rules
     /// cannot: access resolution walks up from the accessed path, so an ancestor
     /// grant satisfies it. Only the isolation layer can enforce these, by
-    /// covering the path over.
+    /// covering the path over. A grant and a denial that meet through a link are
+    /// among them.
     pub fn nested_denials(&self) -> impl Iterator<Item = &PathBuf> {
-        self.denied.iter().filter(|denied| {
-            self.filesystem
-                .iter()
-                .any(|rule| denied.starts_with(&rule.path) && **denied != rule.path)
+        let real = |rule: &FsRule| rule.path.canonicalize().ok();
+        let grants: Vec<_> = self
+            .filesystem
+            .iter()
+            .map(|rule| (rule, real(rule)))
+            .collect();
+        self.denied.iter().filter(move |denied| {
+            let place = behind_links(denied).ok();
+            grants.iter().any(|(rule, real)| {
+                let meet = match (&place, real) {
+                    (Some(place), Some(real)) => place.starts_with(real) || real.starts_with(place),
+                    _ => false,
+                };
+                **denied != rule.path && (denied.starts_with(&rule.path) || meet)
+            })
         })
+    }
+}
+
+/// `path` with the links resolved that lead to it, and itself left as it is.
+pub(crate) fn behind_links(path: &Path) -> std::io::Result<PathBuf> {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => Ok(parent.canonicalize()?.join(name)),
+        _ => Ok(path.to_path_buf()),
     }
 }
 

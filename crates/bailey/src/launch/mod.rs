@@ -21,7 +21,7 @@ use crate::cli::flags::PolicyArgs;
 use crate::config::{self, Origin, Resolved, Source};
 use crate::hooks::Hooks;
 use crate::launch::target::{implicit_dir_layer, implicit_target_layer, select_profiles};
-use crate::policy::Policy;
+use crate::policy::{Policy, behind_links};
 use crate::profiles;
 
 /// What a command starts, and what it is started under.
@@ -135,12 +135,14 @@ impl Launch {
     /// surface only as an opaque permission error when it is executed.
     pub(crate) fn warn_if_denied(&self) {
         let program = target::absolute(&self.target.program);
-        if self
-            .policy
-            .denied
-            .iter()
-            .any(|path| program.starts_with(path))
-        {
+        let real = program.canonicalize();
+        let withheld = |path: &PathBuf| {
+            let place = behind_links(path);
+            let behind =
+                place.is_ok_and(|place| real.as_ref().is_ok_and(|it| it.starts_with(place)));
+            program.starts_with(path) || behind
+        };
+        if self.policy.denied.iter().any(withheld) {
             eprintln!(
                 "bailey: warning: the policy denies the target `{}`; it will not start",
                 program.display()

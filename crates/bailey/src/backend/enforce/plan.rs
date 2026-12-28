@@ -8,7 +8,7 @@ use crate::backend::isolation::{self, BindMount, Conceal, IsolationPlan, ReadOnl
 use crate::backend::network::NetworkMode;
 use crate::backend::world::{self, World};
 use crate::backend::{BackendError, fuse, relay};
-use crate::policy::{self, FsRule, Policy};
+use crate::policy::{self, FsRule, Policy, behind_links};
 
 /// Default size of the private `/tmp` when the policy does not set one.
 const DEFAULT_TMP_BYTES: u64 = 64 * 1024 * 1024;
@@ -281,6 +281,16 @@ pub(super) fn build_isolation_plan(
             Err(error) if shown(path) => return Err(unreadable_denial(path, &error)),
             Err(_) => continue,
         };
+        let carriers: Vec<&(PathBuf, &BindMount)> = match &project {
+            Some(project) if place.starts_with(&project.0) => vec![project],
+            _ => sources
+                .iter()
+                .filter(|(source, _)| place.starts_with(source))
+                .collect(),
+        };
+        if carriers.is_empty() {
+            continue;
+        }
         // A denied path that does not exist needs no cover: there is nothing on
         // the host, so nothing can arrive inside the bind.
         let meta = match place.symlink_metadata() {
@@ -289,14 +299,7 @@ pub(super) fn build_isolation_plan(
             Err(error) => return Err(unreadable_denial(path, &error)),
         };
         let leads_to = meta.is_symlink().then(|| place.canonicalize().ok());
-        let leads_to = leads_to.flatten().filter(|to| to.is_file() || to.is_dir());
-        let carriers: Vec<&(PathBuf, &BindMount)> = match &project {
-            Some(project) if place.starts_with(&project.0) => vec![project],
-            _ => sources
-                .iter()
-                .filter(|(source, _)| place.starts_with(source))
-                .collect(),
-        };
+        let leads_to = leads_to.flatten().filter(|to| !is_device(to));
         for (source, bind) in carriers {
             for hidden in [Some(&place), leads_to.as_ref()].into_iter().flatten() {
                 let Ok(relative) = hidden.strip_prefix(source) else {
@@ -336,6 +339,7 @@ pub(super) fn build_isolation_plan(
         .collect();
     read_only.extend(unwritable_beneath_implicit(policy, world, implicit_write));
     read_only.extend(metadata_read_only(policy));
+    read_only.retain(|entry| !denied(&entry.host));
     read_only.sort_by(|a, b| a.visible.cmp(&b.visible));
     read_only.dedup_by(|a, b| a.visible == b.visible);
     let writable = writable_beneath(policy, &read_only);
@@ -647,12 +651,10 @@ enum GrantState {
     Live(std::fs::Metadata),
 }
 
-/// `path` with the links resolved that lead to it, and itself left as it is.
-fn behind_links(path: &Path) -> std::io::Result<PathBuf> {
-    match (path.parent(), path.file_name()) {
-        (Some(parent), Some(name)) => Ok(parent.canonicalize()?.join(name)),
-        _ => Ok(path.to_path_buf()),
-    }
+fn is_device(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    let kind = path.metadata().map(|meta| meta.file_type());
+    kind.is_ok_and(|kind| kind.is_char_device() || kind.is_block_device())
 }
 
 fn is_absent(error: &std::io::Error) -> bool {

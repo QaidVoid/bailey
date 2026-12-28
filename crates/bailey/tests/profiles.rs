@@ -552,12 +552,17 @@ fn a_denied_link_leaves_what_is_granted_elsewhere_alone() {
     let user = User::new("", &[]);
     fs::create_dir(user.path("work/real")).unwrap();
     fs::write(user.path("work/real/file"), "text\n").unwrap();
+    let made = Command::new("mkfifo")
+        .arg(user.path("work/real/pipe"))
+        .status();
+    assert!(made.unwrap().success());
     for (to, link) in [
         ("/dev/null", "work/history"),
         ("/usr/bin", "work/programs"),
         ("loop", "work/loop"),
         ("real/file", "work/file"),
         ("real", "work/same"),
+        ("real/pipe", "work/pipe"),
     ] {
         std::os::unix::fs::symlink(to, user.path(link)).unwrap();
     }
@@ -566,6 +571,14 @@ fn a_denied_link_leaves_what_is_granted_elsewhere_alone() {
         (".", "programs", "ls -d /usr/bin", "/usr/bin\n"),
         (".", "loop", "cat real/file", "text\n"),
         ("real/file", "file", "cat \"$1\"; echo fine", "text\nfine\n"),
+        (
+            ".",
+            "pipe",
+            "test -p \"${1%file}pipe\" || echo gone",
+            "gone\n",
+        ),
+        ("file", "real/file", "cat \"$1\"; echo fine", "fine\n"),
+        ("real", "/root/.ssh", "cat \"$1\"", "text\n"),
         ("real/file", "same/file", "cat \"$1\"; echo fine", "fine\n"),
     ] {
         let flags = ["run", "--allow-read", grant, "--deny", denial];
@@ -589,4 +602,50 @@ fn a_grant_of_the_home_is_told_where_the_home_is_a_link() {
         .env("HOME", user.path("home"));
     let said = String::from_utf8(command.output().unwrap().stderr).unwrap();
     assert!(said.contains("your whole home directory"), "{said}");
+}
+
+#[test]
+fn a_denial_through_a_link_is_told_where_it_is_not_enforced() {
+    let user = User::new("", &[]);
+    fs::create_dir(user.path("work/real")).unwrap();
+    fs::write(user.path("work/real/secret"), "a key\n").unwrap();
+    std::os::unix::fs::symlink("real", user.path("work/link")).unwrap();
+    for (grant, denial) in [
+        ("real", "real/secret"),
+        ("real", "link/secret"),
+        ("link/secret", "real"),
+    ] {
+        let flags = [
+            "run",
+            "--no-isolate",
+            "--allow-read",
+            grant,
+            "--deny",
+            denial,
+        ];
+        let output = user.bailey(&[&flags[..], &["/bin/true"]].concat());
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(said.contains("is not enforced"), "{grant} {denial}: {said}");
+    }
+}
+
+#[test]
+fn show_takes_the_command_of_a_run() {
+    let user = User::new("", &[]);
+    let command = [
+        "show",
+        "--deny",
+        "/opt/here",
+        "sh",
+        "-c",
+        "no-such.toml",
+        "--quiet",
+    ];
+    let output = user.bailey(&command);
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{said}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("/opt/here"),
+        "{said}"
+    );
 }
