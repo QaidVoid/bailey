@@ -687,6 +687,8 @@ fn a_read_only_path_is_so_under_every_name_that_shows_it() {
         return;
     }
     let all = "write = [\"~/ext\", { path = \"~/ext/sub\", at = \"/z\" }]";
+    let hidden = "write = [\"~/ext\", { path = \"~/work\", at = \"~/ext/sub\" }, \
+                  { path = \"~/ext/sub\", at = \"/z\" }]";
     let linked = "write = [{ path = \"~/work\", at = \"/x\" }, \"~/ext\"]";
     let through = "write = [\"~/work\", \"~/link/sub\"]";
     for (config, names) in [
@@ -698,6 +700,7 @@ fn a_read_only_path_is_so_under_every_name_that_shows_it() {
             format!("{all}\nread_only = [\"~/ext\"]"),
             &["ext", "ext/sub/kept", "/z", "/z/kept"],
         ),
+        (format!("{hidden}\nread_only = [\"/z/kept\"]"), &["/z/kept"]),
         (
             format!("{linked}\nread_only = [\"/x/out/sub/kept\"]\ndeny = [\"/x/out\"]"),
             &["ext/sub/kept"],

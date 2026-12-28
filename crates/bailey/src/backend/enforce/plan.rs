@@ -327,7 +327,7 @@ pub(super) fn build_isolation_plan(
     // question of whether the sandbox lost the path can only be asked there.
     //
     // It holds under every name that shows the place, as a denial does. A name
-    // that is withheld needs no entry.
+    // that is withheld, or hidden by another bind, needs no entry.
     let mut islands = Vec::new();
     for path in &policy.read_only {
         let host = to_host_path(policy, path);
@@ -337,10 +337,15 @@ pub(super) fn build_isolation_plan(
         }
         if let Some(real) = host.canonicalize().ok().filter(|real| !denied(real)) {
             for (source, bind) in &sources {
-                if let Ok(relative) = real.strip_prefix(source) {
-                    names.push(bind.at.join(relative).components().collect());
-                } else if source.starts_with(&real) {
-                    names.push(bind.at.clone());
+                let name: PathBuf = match real.strip_prefix(source) {
+                    Ok(relative) => bind.at.join(relative).components().collect(),
+                    Err(_) if source.starts_with(&real) => bind.at.clone(),
+                    Err(_) => continue,
+                };
+                let above = sources.iter().map(|(_, bind)| &bind.at);
+                let nearest = above.filter(|at| name.starts_with(at)).max();
+                if nearest == Some(&bind.at) {
+                    names.push(name);
                 }
             }
         }
