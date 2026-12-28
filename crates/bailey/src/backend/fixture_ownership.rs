@@ -41,10 +41,12 @@ fn verify_teardown(test: &str) {
 
 #[test]
 fn fixture_ownership_generated_names_release_staging() {
-    verify_teardown("backend::enforce::tests::generated_files_pin_names_and_name_the_forwarder");
+    verify_teardown(
+        "backend::enforce::staging::tests::generated_files_pin_names_and_name_the_forwarder",
+    );
 }
 
 #[test]
 fn fixture_ownership_generated_hosts_release_staging() {
-    verify_teardown("backend::enforce::tests::generated_hosts_answer_localhost");
+    verify_teardown("backend::enforce::staging::tests::generated_hosts_answer_localhost");
 }
