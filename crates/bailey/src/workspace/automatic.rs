@@ -1,12 +1,12 @@
 //! Files of a project that common tools run on the host without being asked.
 
-use std::cmp::Ordering;
 use std::path::Path;
 
 use super::layer::Kind;
 
 /// Such files, anywhere in a project, with what runs them. A `*` stands for any
-/// text within a name, and a `/` at the end for everything beneath.
+/// text within a name, `**` for one or more names, and a `/` at the end for
+/// everything beneath.
 const KNOWN: &[(&str, &[&str])] = &[
     (
         "mise",
@@ -32,8 +32,8 @@ const KNOWN: &[(&str, &[&str])] = &[
             ".git/config",
             ".git/config.worktree",
             ".git/hooks/",
-            ".git/modules/*/config",
-            ".git/modules/*/hooks/",
+            ".git/modules/**/config",
+            ".git/modules/**/hooks/",
             ".git/worktrees/*/config.worktree",
         ],
     ),
@@ -103,19 +103,33 @@ pub(super) fn runner(path: &Path, kind: &Kind) -> Option<&'static str> {
 fn fits(pattern: &str, names: &[impl AsRef<str>], link: bool) -> bool {
     let beneath = pattern.ends_with('/');
     let parts: Vec<&str> = pattern.trim_end_matches('/').split('/').collect();
-    (0..names.len()).any(|at| {
-        let here = &names[at..];
-        let long_enough = match here.len().cmp(&parts.len()) {
-            Ordering::Less => link,
-            Ordering::Equal => true,
-            Ordering::Greater => beneath,
-        };
-        long_enough
-            && here
-                .iter()
-                .zip(&parts)
-                .all(|(name, part)| same(part, name.as_ref()))
-    })
+    let whole = |left: Left| match left {
+        Left::Nothing => true,
+        Left::Names => beneath,
+        Left::Parts => link,
+    };
+    (0..names.len()).any(|at| follows(&parts, &names[at..], &whole))
+}
+
+/// What a pattern and a path have left where the other ended.
+enum Left {
+    Nothing,
+    Names,
+    Parts,
+}
+
+fn follows(parts: &[&str], names: &[impl AsRef<str>], whole: &impl Fn(Left) -> bool) -> bool {
+    match (parts, names) {
+        ([], []) => whole(Left::Nothing),
+        ([], _) => whole(Left::Names),
+        (_, []) => whole(Left::Parts),
+        (["**", after @ ..], [_, rest @ ..]) => {
+            follows(after, rest, whole) || follows(parts, rest, whole)
+        }
+        ([part, after @ ..], [name, rest @ ..]) => {
+            same(part, name.as_ref()) && follows(after, rest, whole)
+        }
+    }
 }
 
 fn same(part: &str, name: &str) -> bool {
@@ -144,6 +158,7 @@ mod tests {
             (".envrc", "direnv"),
             (".git/hooks/pre-commit", "git"),
             (".git/modules/lib/hooks/post-checkout", "git"),
+            (".git/modules/vendor/lib/config", "git"),
             ("vendor/lib/.git", "git"),
             (".husky/_/pre-push", "husky"),
             (".vscode/tasks.json", "VS Code"),
@@ -159,6 +174,7 @@ mod tests {
             "src/main.rs",
             "mise.md",
             ".git/index",
+            ".git/modules/vendor/lib/index",
             ".git/objects/ab/cdef",
             ".git/refs/heads/hooks",
             ".github/CODEOWNERS",
