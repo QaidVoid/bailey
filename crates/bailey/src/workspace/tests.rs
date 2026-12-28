@@ -1153,6 +1153,36 @@ fn a_directory_in_the_place_of_a_symlink_goes_with_the_directory_around_it() {
     assert_eq!(fixture.read("d/b/f"), "x");
 }
 
+/// The second name of a file that a commit replaces is not in conflict with it,
+/// unless someone wrote to it meanwhile.
+#[test]
+fn an_edit_during_a_partial_commit_is_not_taken_for_the_commit() {
+    let fixture = Fixture::new(|project| {
+        for (name, other) in [("a", "b"), ("c", "d")] {
+            fs::write(project.join(name), "old").unwrap();
+            fs::hard_link(project.join(name), project.join(other)).unwrap();
+        }
+        fs::write(project.join("e"), "old").unwrap();
+        fs::hard_link(project.join("e"), project.join("apart")).unwrap();
+    });
+    for name in ["a", "b", "c", "d", "e"] {
+        fixture.write(name, "new");
+    }
+    let pending = fixture.changes(&[]);
+    let parts = Parts {
+        only: vec!["a".into(), "c".into()],
+        ..Parts::default()
+    };
+    let chosen = pending.select(&parts).unwrap();
+    let project = open_project(&fixture.baseline).unwrap();
+    let touched = commit::bystanders(&project, &fixture.baseline, &pending, &chosen);
+    fixture.apply(&chosen);
+    fs::write(fixture.project("d"), "the user's").unwrap();
+    let untouched = commit::untouched(&project, &touched);
+    let untouched: Vec<_> = untouched.iter().filter(|path| **path != *"").collect();
+    assert_eq!(untouched, [Path::new("b")]);
+}
+
 #[test]
 fn a_huge_hole_costs_nothing_to_compare() {
     let image = |path: &Path, last: &[u8]| {
@@ -1180,12 +1210,14 @@ fn a_huge_hole_costs_nothing_to_compare() {
 fn the_way_on_can_be_pasted() {
     let conflict = Conflict {
         path: "my dir/a".into(),
+        change: "my dir".into(),
         reason: String::new(),
         stake: Stake::Replaced,
     };
     let refused = Refused::Conflicts("/proj".into(), vec![conflict]);
     let way = refused.way_on(Path::new("/proj")).unwrap();
     assert!(way.contains("`--theirs 'my dir/a'`"), "{way}");
+    assert!(way.contains("`--except 'my dir'`"), "{way}");
 }
 
 #[test]

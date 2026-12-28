@@ -1078,6 +1078,51 @@ fn a_layer_on_the_disk_outlives_its_bailey() {
     assert_eq!(user.read("a") + &user.read("b"), "x\ny\n");
 }
 
+#[test]
+fn what_cannot_be_committed_stays_in_the_layer() {
+    if !common::environments() {
+        return;
+    }
+    let user = User::new();
+    user.configure(&format!("{ON_DISK}on_exit = \"keep\"\n"));
+    user.run(
+        &[],
+        "mkfifo pipe; echo x > a; mkdir c; echo work > c/f; chmod 0 c",
+    )
+    .succeeded();
+    let layer = user.layers().pop().unwrap();
+    user.changes(&["commit"])
+        .succeeded()
+        .says("left out: added     c/")
+        .says(": 0 added, 1 modified, 0 deleted")
+        .says("1 added, 0 modified, 0 deleted");
+    let kept = user.path(&format!("state/bailey/changes/{layer}/files/c"));
+    fs::set_permissions(&kept, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(fs::read_to_string(kept.join("f")).unwrap(), "work\n");
+    user.changes(&["discard", &layer]).succeeded();
+    assert_eq!(user.layers(), [""; 0]);
+}
+
+/// What a bailey that was killed was deleting is no layer any more.
+#[test]
+fn a_dropped_layer_on_the_disk_stays_dropped() {
+    if !common::environments() {
+        return;
+    }
+    let user = User::new();
+    user.configure(&format!("{ON_DISK}on_exit = \"discard\"\n"));
+    let mut gone = Command::new("true").spawn().unwrap();
+    gone.wait().unwrap();
+    let store = user.path("state/bailey/changes");
+    let left = store.join(format!(".incoming-{}-proj-1-abcd-dropped", gone.id()));
+    fs::create_dir_all(left.join("upper/dir")).unwrap();
+    fs::write(left.join("lock"), "").unwrap();
+    let listed = user.changes(&["list"]).stdout;
+    assert!(listed.contains("no changes are kept"), "{listed}");
+    user.run(&[], "echo x > a").succeeded();
+    assert_eq!(user.layers(), [""; 0]);
+}
+
 /// The states that a bailey killed while it keeps a layer leaves behind.
 #[test]
 fn a_layer_on_the_disk_outlives_a_bailey_that_was_keeping_it() {
@@ -1085,8 +1130,9 @@ fn a_layer_on_the_disk_outlives_a_bailey_that_was_keeping_it() {
         return;
     }
     let user = User::new();
-    user.configure(ON_DISK);
-    let layer = user.keep("echo x > a");
+    user.configure(&format!("{ON_DISK}on_exit = \"keep\"\n"));
+    user.run(&[], "echo x > a").succeeded();
+    let layer = user.layers().pop().unwrap();
     let store = user.path("state/bailey/changes");
     let (kept, live) = (store.join(&layer), store.join(format!(".live-{layer}")));
     let names = |dir: &Path| {

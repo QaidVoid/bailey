@@ -324,6 +324,10 @@ fn hold(name: &str) -> anyhow::Result<(Environment, File, Record)> {
 pub(crate) fn diff(name: &str, program: &Path) -> anyhow::Result<()> {
     let environment = Environment::find(name)?;
     let record = environment.read()?;
+    if environment.is_dropped() {
+        println!("{}: nothing", shown(&record.baseline.project));
+        return Ok(());
+    }
     lend(environment.borrowed(&record), &READER, || {
         let upper = usage::open_own(&environment.upper())?;
         let changes = environment.pending(&record, &upper)?;
@@ -346,13 +350,7 @@ pub(crate) fn apply(name: &str, parts: &Parts) -> anyhow::Result<()> {
     let (environment, _life, record) = hold(name)?;
     let _deferred = DeferredSignals::hold();
     let mut record = finish(&environment, record)?;
-    if record.apply != State::Kept {
-        anyhow::bail!(
-            "an apply of `{name}` began before and did not complete, so the project may already \
-             hold some of the changes; compare it with `bailey env diff {name}`, then drop them \
-             with `bailey env reset {name}`"
-        );
-    }
+    refuse_stopped(name, &record)?;
     let range = environment.borrowed(&record);
     let is_unchanged = lend(range, &READER, || {
         let upper = usage::open_own(&environment.upper())?;
@@ -394,13 +392,26 @@ pub(crate) fn apply(name: &str, parts: &Parts) -> anyhow::Result<()> {
     })?;
     let mut record = environment.read()?;
     if is_unchanged == 0 {
-        return finish(&environment, record).map(drop);
+        return settle(&environment, record).map(drop);
     }
     lend(environment.borrowed(&record), &OWNER, || {
         environment.empty_layer(&mut record)?;
         Ok(0)
     })?;
     Ok(())
+}
+
+/// Refuse to go on with the environment called `name` after an apply of it that
+/// stopped before everything was written.
+fn refuse_stopped(name: &str, record: &Record) -> anyhow::Result<()> {
+    if record.apply == State::Kept {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "an apply of `{name}` began before and did not complete, so the project may already \
+         hold some of the changes; compare it with `bailey env diff {name}`, then drop them \
+         with `bailey env reset {name}`"
+    )
 }
 
 /// The state of a layer whose changes at `paths` are done with, for [`finish`]
@@ -415,11 +426,30 @@ fn to_take_out(paths: HashSet<PathBuf>) -> State {
     }
 }
 
-/// Complete what a step that ended early began: take out of the layer what an
-/// apply wrote or a reset was to drop. An apply that stopped before everything
-/// was written stays as it is. Returns the record after that. The caller holds
-/// [`Lock::Life`].
-fn finish(environment: &Environment, mut record: Record) -> anyhow::Result<Record> {
+/// Complete what a step that ended early began, and say so. An apply that
+/// stopped before everything was written stays as it is. Returns the record
+/// after that. The caller holds [`Lock::Life`].
+fn finish(environment: &Environment, record: Record) -> anyhow::Result<Record> {
+    let is_settled = match &record.apply {
+        State::Partial {
+            applied,
+            failure: None,
+        } => applied.is_empty(),
+        _ => true,
+    };
+    if is_settled && !environment.is_dropped() {
+        return Ok(record);
+    }
+    eprintln!(
+        "bailey: completing an apply or reset of `{}` that was interrupted",
+        environment.name
+    );
+    settle(environment, record)
+}
+
+/// Take out of the layer what an apply wrote or a reset is to drop, as `record`
+/// says. Returns the record after that. The caller holds [`Lock::Life`].
+fn settle(environment: &Environment, mut record: Record) -> anyhow::Result<Record> {
     let gone: HashSet<PathBuf> = match &record.apply {
         State::Partial {
             applied,
@@ -427,10 +457,7 @@ fn finish(environment: &Environment, mut record: Record) -> anyhow::Result<Recor
         } => applied.iter().map(|path| path.0.clone()).collect(),
         _ => HashSet::new(),
     };
-    let is_dropped = environment.upper().symlink_metadata().is_err();
-    if gone.is_empty() && !is_dropped {
-        return Ok(record);
-    }
+    let is_dropped = environment.is_dropped();
     lend(environment.borrowed(&record), &OWNER, || {
         if is_dropped {
             environment.empty_layer(&mut record)?;
@@ -455,10 +482,11 @@ fn take_out(
     gone: &HashSet<PathBuf>,
 ) -> anyhow::Result<()> {
     let project = review::open_project(&record.baseline)?;
+    let now = workspace::moment()?;
     shrink::level(upper, &project, changes, gone)?;
     environment.aside(|aside| shrink::take_out(upper, changes, gone, aside))?;
     let mut moments = environment.moments()?;
-    moments.forget(gone);
+    moments.settle(gone, &changes.without(gone), now);
     environment.write_moments(&moments)?;
     let left = environment.pending(record, upper)?;
     if left.differing().next().is_none() {
@@ -569,8 +597,11 @@ pub(crate) fn remove(name: &str, force: bool) -> anyhow::Result<()> {
 
 fn remove_held(environment: Environment, record: &Record, force: bool) -> anyhow::Result<()> {
     let name = environment.name.clone();
-    let changes =
-        usage::open_own(&environment.upper()).and_then(|upper| environment.pending(record, &upper));
+    let changes = match environment.is_dropped() {
+        true => Ok(ChangeSet::default()),
+        false => usage::open_own(&environment.upper())
+            .and_then(|upper| environment.pending(record, &upper)),
+    };
     let holds = match &changes {
         Ok(changes) if changes.differing().next().is_none() => None,
         Ok(changes) => Some(format!(

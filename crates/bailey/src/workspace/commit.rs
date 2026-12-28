@@ -29,6 +29,8 @@ const TEMPORARY: &str = ".bailey-commit-";
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Conflict {
     pub path: PathBuf,
+    /// The change of the layer it is in the way of.
+    pub change: PathBuf,
     pub reason: String,
     pub stake: Stake,
 }
@@ -70,9 +72,10 @@ pub(super) fn conflicts(
     files: &File,
 ) -> io::Result<Vec<Conflict>> {
     let mut found = BTreeSet::new();
-    let mut conflict = |path: &Path, reason: &str, stake: Stake| {
+    let mut conflict = |entry: &Entry, path: &Path, reason: &str, stake: Stake| {
         found.insert(Conflict {
             path: path.to_path_buf(),
+            change: entry.path.clone(),
             reason: reason.to_owned(),
             stake,
         });
@@ -87,6 +90,7 @@ pub(super) fn conflicts(
             Ok(None) => {
                 if entry.copied {
                     conflict(
+                        entry,
                         &entry.path,
                         "not in the project, which may have had it",
                         Stake::Nothing,
@@ -96,6 +100,7 @@ pub(super) fn conflicts(
             }
             Err(_) => {
                 conflict(
+                    entry,
                     &entry.path,
                     "cannot be reached without following a symlink or crossing a mount",
                     Stake::Blocked,
@@ -105,7 +110,7 @@ pub(super) fn conflicts(
         };
         if !differs {
             if !real.is_dir() {
-                conflict(&entry.path, CHANGED, Stake::Blocked);
+                conflict(entry, &entry.path, CHANGED, Stake::Blocked);
             }
             continue;
         }
@@ -117,7 +122,7 @@ pub(super) fn conflicts(
                 true => Stake::Nothing,
                 false => Stake::Replaced,
             };
-            conflict(&entry.path, CHANGED, stake);
+            conflict(entry, &entry.path, CHANGED, stake);
         }
         if !real.is_dir() || !entry.removes() {
             continue;
@@ -126,6 +131,7 @@ pub(super) fn conflicts(
             Ok(inner) => inner,
             Err(error) => {
                 conflict(
+                    entry,
                     &entry.path,
                     &format!("cannot be removed: {error}"),
                     Stake::Blocked,
@@ -136,15 +142,16 @@ pub(super) fn conflicts(
         walk(&inner, &entry.path, &mut |place, found| {
             let since = entry.since(baseline);
             let since = match changes.hidden.get(place.path) {
-                Some(earlier) => since.min(*earlier),
-                None => since,
+                Some(hidden) if !hidden.merged => since.min(hidden.since),
+                _ => since,
             };
             match found {
                 Found::Entry(node) if node.changed_since(since) => {
-                    conflict(place.path, CHANGED, Stake::Replaced)
+                    conflict(entry, place.path, CHANGED, Stake::Replaced)
                 }
                 Found::Unreadable(error) => {
                     conflict(
+                        entry,
                         place.path,
                         &format!("cannot be removed: {error}"),
                         Stake::Blocked,
@@ -158,28 +165,71 @@ pub(super) fn conflicts(
     Ok(found.into_iter().collect())
 }
 
-/// The paths of `pending` that a commit of `chosen` touches in the project
-/// without settling them, where nothing else changed them: directories above
-/// what it writes, and files that have another name there.
+/// Something in the project that a commit touches and does not settle.
+pub(super) struct Bystander {
+    path: PathBuf,
+    seen: Seen,
+}
+
+/// What stays the same when a commit writes in a directory, or replaces another
+/// name of a file.
+#[derive(PartialEq, Eq)]
+struct Seen {
+    inode: (u64, u64),
+    mode: u32,
+    content: Option<(i64, i64, u64)>,
+}
+
+impl Seen {
+    fn of(node: &Node) -> Self {
+        let meta = &node.meta;
+        Self {
+            inode: (meta.dev(), meta.ino()),
+            mode: meta.mode(),
+            content: (!node.is_dir()).then(|| (meta.mtime(), meta.mtime_nsec(), meta.size())),
+        }
+    }
+}
+
+/// What a commit of `chosen` touches of the rest of `pending`, where nothing
+/// else changed it: the directories above what it writes, and other names of
+/// the files it replaces.
 pub(super) fn bystanders(
     project: &File,
     baseline: &Baseline,
     pending: &ChangeSet,
     chosen: &ChangeSet,
-) -> HashSet<PathBuf> {
+) -> Vec<Bystander> {
     let written = chosen.written_paths();
     let above: HashSet<&Path> = written.iter().flat_map(|path| path.ancestors()).collect();
-    let touched = pending.entries.iter().filter(|entry| {
-        let Ok(Some(real)) = Node::find(project, &entry.path) else {
-            return false;
-        };
+    let seen = |path: &Path| Some(Seen::of(&Node::find(project, path).ok()??));
+    let replaced: HashSet<(u64, u64)> = written
+        .iter()
+        .filter_map(|path| Some(seen(path)?.inode))
+        .collect();
+    let touched = pending.entries.iter().filter_map(|entry| {
+        let real = Node::find(project, &entry.path).ok()??;
+        let seen = Seen::of(&real);
         let is_touched = match real.is_dir() {
             true => above.contains(entry.path.as_path()),
-            false => real.meta.nlink() > 1,
+            false => !written.contains(&entry.path) && replaced.contains(&seen.inode),
         };
-        is_touched && !real.changed_since(entry.since(baseline))
+        let is_known = !real.changed_since(entry.since(baseline));
+        (is_touched && is_known).then(|| Bystander {
+            path: entry.path.clone(),
+            seen,
+        })
     });
-    touched.map(|entry| entry.path.clone()).collect()
+    touched.collect()
+}
+
+/// The paths of those that only the commit touched.
+pub(super) fn untouched(project: &File, bystanders: &[Bystander]) -> HashSet<PathBuf> {
+    let same = bystanders.iter().filter(|bystander| {
+        let now = Node::find(project, &bystander.path).ok().flatten();
+        now.is_some_and(|now| Seen::of(&now) == bystander.seen)
+    });
+    same.map(|bystander| bystander.path.clone()).collect()
 }
 
 /// Where a commit stopped.

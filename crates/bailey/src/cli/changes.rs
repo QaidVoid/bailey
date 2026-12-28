@@ -134,7 +134,7 @@ pub(crate) fn cmd_changes(args: ChangesArgs) -> anyhow::Result<i32> {
                 Some(left) => eprintln!(
                     "bailey: committed a part of `{id}` to {project}: {}\n\
                      bailey: still in `{id}`: {left}",
-                    changes.counts(),
+                    changes.written_counts(),
                     id = layer.id,
                 ),
                 None => eprintln!("bailey: committed `{}` to {project}", layer.id),

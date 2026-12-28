@@ -173,10 +173,18 @@ pub(crate) struct ChangeSet {
     /// The bytes its files take once each is written out, which is more than
     /// the layer holds where several of them are links to one file.
     pub written: u64,
-    /// Since when paths are based on the project that something above them
-    /// replaced or deleted later.
+    /// What was known of paths that something above them hides now.
     #[serde(skip)]
-    pub hidden: HashMap<PathBuf, (i64, i64)>,
+    pub hidden: HashMap<PathBuf, Hidden>,
+}
+
+/// A path that a replaced, deleted or closed directory hides.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Hidden {
+    /// Since when it was based on the project's.
+    pub since: (i64, i64),
+    /// Whether it was a directory that showed what the project has in it.
+    pub merged: bool,
 }
 
 impl ChangeSet {

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use super::RawPath;
 use super::commit::set_permissions;
 use super::layer::{
-    ChangeSet, DIRECTORY_PERMISSIONS, Difference, Entry, Kind, Refusal, entry, shown,
+    ChangeSet, DIRECTORY_PERMISSIONS, Difference, Entry, Hidden, Kind, Refusal, entry, shown,
 };
 use super::tree::{Found, open_within, walk};
 
@@ -283,8 +283,13 @@ impl Moments {
             entry.since = Some(since.unwrap_or(period));
             entry.copied &= !moment.is_some_and(|known| known.new);
         }
-        let hidden = known.into_iter();
-        changes.hidden = hidden.map(|(path, known)| (path, known.since)).collect();
+        let hidden = known
+            .into_iter()
+            .map(|(path, Known { since, merged, .. })| {
+                let hidden = Hidden { since, merged };
+                (path, hidden)
+            });
+        changes.hidden = hidden.collect();
     }
 
     /// The moments of the entries of `changes`, after they were compared with
@@ -298,18 +303,27 @@ impl Moments {
                 merged: is_merged(entry),
             })
         });
-        let hidden = changes.hidden.iter().map(|(path, since)| Known {
+        let hidden = changes.hidden.iter().map(|(path, hidden)| Known {
             path: RawPath(path.clone()),
-            since: *since,
+            since: hidden.since,
             new: false,
-            merged: false,
+            merged: hidden.merged,
         });
         Self(entries.chain(hidden).collect())
     }
 
-    /// Forget the paths that are `gone` from the layer.
-    pub(crate) fn forget(&mut self, gone: &HashSet<PathBuf>) {
-        self.0.retain(|known| !gone.contains(&known.path.0));
+    /// Forget the paths that are `gone` from the layer. The directories in
+    /// `left` that still hold something are the project's as of `moment`.
+    pub(crate) fn settle(&mut self, gone: &HashSet<PathBuf>, left: &ChangeSet, moment: (i64, i64)) {
+        let left: HashSet<&Path> = left.entries.iter().map(|e| e.path.as_path()).collect();
+        let is_gone = |known: &Known| gone.contains(&known.path.0);
+        self.0
+            .retain(|known| !is_gone(known) || left.contains(known.path.0.as_path()));
+        for known in self.0.iter_mut().filter(|known| is_gone(known)) {
+            known.since = moment;
+            known.new = false;
+            known.merged = true;
+        }
     }
 
     fn by_path(&self) -> HashMap<PathBuf, Known> {

@@ -24,7 +24,7 @@ use crate::launch::signals;
 use crate::policy::{Access, FsRule, OnExit, Policy, Storage};
 use crate::strings::shell_quoted;
 pub(crate) use commit::DeferredSignals;
-use commit::{Conflict, Stake, Stopped, apply, conflicts, open_project};
+use commit::{Bystander, Conflict, Stake, Stopped, apply, conflicts, open_project};
 use layer::{ChangeSet, Difference, Entry, Kind, LISTED, shown, size};
 use live::Live;
 use part::{Moments, Parts};
@@ -832,14 +832,21 @@ impl Refused {
         let taken = found
             .iter()
             .find(|conflict| conflict.stake != Stake::Blocked)?;
-        let path = match here == project {
-            true => taken.path.clone(),
-            false => project.join(&taken.path),
+        let named = |path: &PathBuf| {
+            let path = match here == project {
+                true => path.clone(),
+                false => project.join(path),
+            };
+            path.to_str().map(shell_quoted)
         };
-        let path = shell_quoted(path.to_str()?);
+        let (path, change) = (named(&taken.path)?, named(&taken.change)?);
+        let left = match path == change {
+            true => "it",
+            false => "all of that",
+        };
         Some(format!(
-            "add `--theirs {path}` to take the layer's version of it, or `--except {path}` to \
-             leave it for later"
+            "add `--theirs {path}` to take the layer's version of it, or `--except {change}` to \
+             leave {left} for later"
         ))
     }
 
@@ -950,7 +957,7 @@ fn commit_live(
     begun.state = begun_state();
     let layer = store::add(id, begun, None).map_err(failed)?;
     let changes = record.changes.clone();
-    let written = write_project(layer, &project, upper, &changes, &HashSet::new());
+    let written = write_project(layer, &project, upper, &changes, None);
     written.map(drop).inspect_err(|_| {
         let kept = store::find(id).and_then(|layer| match live {
             Some(live) => layer.move_files(&live.upper()),
@@ -987,7 +994,7 @@ pub(crate) fn commit_kept(id: &str, parts: &Parts) -> Result<(ChangeSet, Option<
     keep_former(baseline, &project, &former).map_err(failed)?;
     layer.record.state = begun_state();
     layer.save().map_err(failed)?;
-    let left = write_project(layer, &project, &files, &changes, &touched)?;
+    let left = write_project(layer, &project, &files, &changes, Some(&touched))?;
     Ok((changes, left))
 }
 
@@ -1081,25 +1088,24 @@ fn refuse_conflicts(
 }
 
 /// Write `changes` of `layer` into the project, and take them out of the store
-/// once that is done. The caller holds the project's lock, and the record
-/// already says that a commit began. What is left at the paths in `touched` is
-/// based on the project as it is then. Returns how much is left in the layer.
+/// once that is done, or the whole layer where nothing is said to be `touched`.
+/// The caller holds the project's lock, and the record already says that a
+/// commit began. Returns how much is left in the layer.
 fn write_project(
     mut layer: Layer,
     project: &File,
     files: &File,
     changes: &ChangeSet,
-    touched: &HashSet<PathBuf>,
+    touched: Option<&[Bystander]>,
 ) -> Result<Option<String>, Refused> {
     let id = layer.id.clone();
     let Err(refused) = write_changes(&id, project, changes, files) else {
-        let is_part = *changes != layer.record.changes;
-        let settled = match is_part {
-            true => moment().and_then(|now| {
-                layer.record.changes.rebase(touched, now);
-                layer.shrink(&changes.written_paths())
-            }),
-            false => layer.remove().map(|()| None),
+        let settled = match touched {
+            Some(touched) => {
+                rebase(&mut layer.record.changes, project, touched, changes);
+                layer.shrink(&changes.settled_paths())
+            }
+            None => layer.remove().map(|()| None),
         };
         return Ok(settled.unwrap_or_else(|error| {
             tell!("bailey: warning: `{id}` is committed and could not be removed: {error}");
@@ -1184,10 +1190,18 @@ pub(crate) fn commit_pending(
     let touched = commit::bystanders(&project, baseline, pending, changes);
     begin(begun_state(), pending).map_err(failed)?;
     write_changes(id, &project, changes, upper)?;
-    if let Ok(now) = moment() {
-        pending.rebase(&touched, now);
-    }
+    rebase(pending, &project, &touched, changes);
     Ok(())
+}
+
+/// Have what a commit of `written` touched in `project` without settling it, and
+/// the directories it wrote that `pending` still needs, be based on the project
+/// as it is now.
+fn rebase(pending: &mut ChangeSet, project: &File, touched: &[Bystander], written: &ChangeSet) {
+    let Ok(now) = moment() else { return };
+    let mut paths = commit::untouched(project, touched);
+    paths.extend(written.written_paths());
+    pending.rebase(&paths, now);
 }
 
 /// Delete what a commit called `id` left in the project when it was killed.

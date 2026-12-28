@@ -299,11 +299,15 @@ impl Environment {
         })
     }
 
+    /// Make an empty layer. It is there once all of it is.
     fn make_layer(&self, baseline: &Baseline) -> io::Result<()> {
         let mode = fs::metadata(&baseline.project)?.mode() & 0o1777;
-        private_dir(&self.upper())?;
-        fs::set_permissions(self.upper(), fs::Permissions::from_mode(mode))?;
-        private_dir(&self.work())
+        let next = self.dir.join("upper.next");
+        usage::erase(&next)?;
+        private_dir(&self.work())?;
+        private_dir(&next)?;
+        fs::set_permissions(&next, fs::Permissions::from_mode(mode))?;
+        fs::rename(&next, self.upper())
     }
 
     /// The environment called `name`.
@@ -483,6 +487,12 @@ impl Environment {
         written.inspect_err(|_| {
             let _ = fs::remove_file(&fresh);
         })
+    }
+
+    /// Whether the layer was dropped and there is no new one yet.
+    pub(super) fn is_dropped(&self) -> bool {
+        let upper = self.upper().symlink_metadata();
+        upper.is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
     }
 
     /// Since when each path of the layer is based on the project, as far as

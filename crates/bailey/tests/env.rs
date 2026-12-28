@@ -1981,6 +1981,29 @@ fn a_killed_apply_is_finished_before_the_next_session() {
     assert_eq!(user.read("c"), "c\n");
 }
 
+/// The project may have changed in any way before what was written leaves the
+/// layer.
+#[test]
+fn a_killed_apply_is_finished_over_a_moved_directory() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.enter("mkdir -p n/m; echo 1 > n/m/x; echo 2 > n/m/y")
+        .succeeded();
+    fs::create_dir_all(user.project("real/m")).unwrap();
+    user.write("real/m/x", "1\n");
+    std::os::unix::fs::symlink("real", user.project("n")).unwrap();
+    user.set_record(|record| {
+        let applied = ["n", "n/m", "n/m/x"];
+        record["apply"] = serde_json::json!({"partial": {"applied": applied, "failure": null}});
+    });
+    user.enter("cat n/m/y")
+        .succeeded()
+        .says("completing an apply or reset of `work`")
+        .prints("2\n");
+}
+
 #[test]
 fn a_reset_that_was_killed_is_finished() {
     if !environments() {
@@ -1990,6 +2013,9 @@ fn a_reset_that_was_killed_is_finished() {
     user.enter("echo agent > a").succeeded();
     user.write("a", "user\n");
     fs::rename(user.store("upper"), user.store("aside")).unwrap();
+    fs::create_dir(user.store("upper.next")).unwrap();
+    let differs = user.env(&["diff", "work"]).succeeded().stdout;
+    assert!(differs.contains(": nothing"), "{differs}");
     user.enter("cat a; echo b > b").succeeded().prints("user\n");
     user.env(&["apply", "work"]).succeeded();
     assert_eq!(user.read("a"), "user\n");
@@ -2031,6 +2057,11 @@ fn what_an_apply_wrote_itself_is_no_conflict() {
         .succeeded();
     user.env(&["apply", "work", "--", "d/x", "a"]).succeeded();
     user.env(&["apply", "work", "--", "linked"]).succeeded();
+    user.enter("mkdir n; echo 1 > n/x; echo 2 > n/y")
+        .succeeded();
+    user.env(&["apply", "work", "--", "n/x"]).succeeded();
+    user.enter("chmod 700 n; chmod 750 d").succeeded();
+    user.env(&["apply", "work", "--", "n", "d"]).succeeded();
     user.enter("cp -r d e; rm -r d").succeeded();
     user.env(&["apply", "work"]).succeeded();
     assert_eq!(user.read("e/x") + &user.read("e/y"), "1\n2\n");
@@ -2044,23 +2075,25 @@ fn an_edit_seen_before_its_directory_was_deleted_is_no_conflict() {
         return;
     }
     let user = User::new();
-    for dir in ["d", "e"] {
-        fs::create_dir(user.project(dir)).unwrap();
+    for dir in ["d/in", "e"] {
+        fs::create_dir_all(user.project(dir)).unwrap();
         for name in ["y", "z"] {
             user.write(&format!("{dir}/{name}"), "first\n");
         }
     }
-    user.enter("echo agent > d/y; echo agent > e/y").succeeded();
-    user.write("d/z", "user\n");
+    user.enter("echo agent > d/in/y; echo agent > e/y")
+        .succeeded();
+    user.write("d/in/new", "user\n");
     user.write("e/y", "user\n");
-    user.enter("cat d/z; rm -r d e")
+    user.enter("cat d/in/new; rm -r d e")
         .succeeded()
         .prints("user\n");
     user.enter("true").succeeded();
     let refused = user
         .env(&["apply", "work"])
         .exited(1)
-        .says("e/y: changed in the project too");
+        .says("e/y: changed in the project too")
+        .says("`--except e` to leave all of that for later");
     assert!(!refused.stderr.contains("d/"), "{}", refused.stderr);
     user.env(&["apply", "work", "--", "d"]).succeeded();
     assert!(!user.project("d").exists());
@@ -2130,6 +2163,7 @@ fn an_apply_that_stopped_part_way_needs_a_reset() {
     user.env(&["apply", "work"])
         .exited(1)
         .says("did not complete");
+    user.enter("true").exited(125).says("bailey env reset work");
     assert!(user.listed().contains("stopped part way"));
     user.env(&["reset", "work"]).succeeded();
     assert!(!left.exists());

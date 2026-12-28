@@ -49,6 +49,7 @@ impl Live {
         denied: &[PathBuf],
     ) -> io::Result<Self> {
         let root = store::prepare()?;
+        store::sweep(&root);
         adopt(&root);
         let id = store::new_id(&baseline.project);
         let incoming = store::incoming(&root, &id);
@@ -137,7 +138,7 @@ impl Live {
 
     /// Delete what is left of it.
     pub(super) fn remove(&self) -> io::Result<()> {
-        usage::erase(&self.dir)
+        store::drop_whole(&self.dir, &self.id)
     }
 }
 

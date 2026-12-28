@@ -158,8 +158,16 @@ impl Layer {
     }
 
     pub(super) fn remove(self) -> io::Result<()> {
-        usage::erase(&self.path)
+        drop_whole(&self.path, &self.id)
     }
+}
+
+/// Delete the directory at `path`, which holds the layer called `id`. It is no
+/// layer from the start, and one that this could not finish with is swept later.
+pub(super) fn drop_whole(path: &Path, id: &str) -> io::Result<()> {
+    let leaving = incoming(path.parent().unwrap_or(path), &format!("{id}-dropped"));
+    fs::rename(path, &leaving)?;
+    usage::erase(&leaving)
 }
 
 /// Rename a complete `incoming` into place, so that a power loss leaves it
@@ -410,8 +418,8 @@ fn copy_files(changes: &ChangeSet, from: &File, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Remove what a bailey that is gone was still writing.
-fn sweep(root: &Path) {
+/// Remove what a bailey that is gone was still writing or deleting.
+pub(super) fn sweep(root: &Path) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
     };

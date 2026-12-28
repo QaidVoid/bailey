@@ -34,7 +34,10 @@ pub(crate) fn level(
                 return Err(error);
             }
         }
-        let real = Node::find(project, &entry.path)?.filter(Node::is_dir);
+        let real = match Node::find(project, &entry.path) {
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => None,
+            real => real?.filter(Node::is_dir),
+        };
         let wanted = real.map_or(mode, |real| real.meta.mode() & DIRECTORY_PERMISSIONS);
         set_permissions(&dir, wanted)?;
     }
