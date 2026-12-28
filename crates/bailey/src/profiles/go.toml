@@ -1,0 +1,19 @@
+# Go as its installer, `go install golang.org/dl` or goenv installs it, read-only.
+#
+# Modules and build results are kept in the private home. What `go install` builds
+# goes to `~/.local/bin` there.
+
+[filesystem]
+read = ["~/sdk", "~/.goenv", "~/go/bin", "${GOPATH}/bin"]
+execute = ["~/sdk", "~/.goenv", "~/go/bin", "${GOPATH}/bin"]
+
+[env]
+set = { GOBIN = "~/.local/bin" }
+path = [
+    "/usr/local/go/bin",
+    "~/.goenv/shims",
+    "~/.goenv/bin",
+    "~/sdk/*/bin",
+    "${GOPATH}/bin",
+    "~/go/bin",
+]

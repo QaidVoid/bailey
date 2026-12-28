@@ -1,0 +1,25 @@
+# Python as pyenv or uv installs it, with uv and Poetry, read-only.
+#
+# Caches and logins are those of the private home. Your own `.pypirc` and the
+# configuration of pip can hold a token and are not granted.
+
+[filesystem]
+read = [
+    "~/.pyenv",
+    "~/.local/share/uv/python",
+    "~/.local/bin/uv",
+    "~/.local/bin/uvx",
+    "~/.local/share/pypoetry/venv",
+    "~/.local/bin/poetry",
+]
+execute = [
+    "~/.pyenv",
+    "~/.local/share/uv/python",
+    "~/.local/bin/uv",
+    "~/.local/bin/uvx",
+    "~/.local/share/pypoetry/venv",
+    "~/.local/bin/poetry",
+]
+
+[env]
+path = ["~/.pyenv/shims", "~/.pyenv/bin", "~/.local/bin"]

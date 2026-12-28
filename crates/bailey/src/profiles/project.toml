@@ -1,0 +1,8 @@
+# The directory a command starts in, and no network.
+#
+# Start it from the project and not from your home, which it would hand over.
+
+[filesystem]
+read = ["${PWD}"]
+write = ["${PWD}"]
+execute = ["${PWD}"]

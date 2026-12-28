@@ -1,0 +1,35 @@
+# mise with the tools it installed, read-only, through its shims.
+#
+# A shim runs the version that the project names in `mise.toml` or
+# `.tool-versions`. Your own `~/.config/mise` is not granted, because its `[env]`
+# can hold a token. Outside a project that names a version, grant it with
+# `--allow-read ~/.config/mise`.
+#
+# mise asks for trust before it applies a project's file, to protect the account it
+# runs in. The sandbox does that here, so every file is trusted. A version that is
+# not installed is an error, since nothing can be installed from inside.
+
+[filesystem]
+read = [
+    "~/.local/bin/mise",
+    "~/.local/share/mise/installs",
+    "~/.local/share/mise/shims",
+    "~/.local/share/mise/plugins",
+    "${MISE_DATA_DIR}/installs",
+    "${MISE_DATA_DIR}/shims",
+    "${MISE_DATA_DIR}/plugins",
+]
+execute = [
+    "~/.local/bin/mise",
+    "~/.local/share/mise/installs",
+    "~/.local/share/mise/shims",
+    "~/.local/share/mise/plugins",
+    "${MISE_DATA_DIR}/installs",
+    "${MISE_DATA_DIR}/shims",
+    "${MISE_DATA_DIR}/plugins",
+]
+
+[env]
+pass = ["MISE_DATA_DIR"]
+set = { MISE_TRUSTED_CONFIG_PATHS = "/", MISE_AUTO_INSTALL = "false" }
+path = ["${MISE_DATA_DIR}/shims", "~/.local/share/mise/shims", "~/.local/bin"]

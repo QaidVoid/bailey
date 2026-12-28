@@ -25,6 +25,27 @@ pub const AI_AGENT: &str = include_str!("profiles/ai-agent.toml");
 /// Additive profile for a tool that only fetches over the network.
 pub const NETWORK_CLIENT: &str = include_str!("profiles/network-client.toml");
 
+/// Additive profile for the directory a command starts in, without a network.
+pub const PROJECT: &str = include_str!("profiles/project.toml");
+
+/// Additive profile for the Rust toolchain of the user.
+pub const RUST: &str = include_str!("profiles/rust.toml");
+
+/// Additive profile for the Node toolchain of the user.
+pub const NODE: &str = include_str!("profiles/node.toml");
+
+/// Additive profile for the Python toolchain of the user.
+pub const PYTHON: &str = include_str!("profiles/python.toml");
+
+/// Additive profile for the Go toolchain of the user.
+pub const GO: &str = include_str!("profiles/go.toml");
+
+/// Additive profile for the tools mise installed.
+pub const MISE: &str = include_str!("profiles/mise.toml");
+
+/// Additive profile for a browser under automation.
+pub const BROWSER: &str = include_str!("profiles/browser.toml");
+
 /// A bundled profile with its name and description.
 pub struct Profile {
     /// The name used to select the profile.
@@ -64,6 +85,41 @@ pub const ALL: &[Profile] = &[
         name: "network-client",
         description: "A tool that only fetches: outbound TCP on 443 and the certificates for it",
         toml: NETWORK_CLIENT,
+    },
+    Profile {
+        name: "project",
+        description: "The directory a command starts in, readable and writable, and no network",
+        toml: PROJECT,
+    },
+    Profile {
+        name: "rust",
+        description: "Rust from rustup, read-only and on PATH",
+        toml: RUST,
+    },
+    Profile {
+        name: "node",
+        description: "Node from nvm, fnm, Volta or n, with pnpm, Yarn and Bun, read-only and on PATH",
+        toml: NODE,
+    },
+    Profile {
+        name: "python",
+        description: "Python from pyenv or uv, with uv and Poetry, read-only and on PATH",
+        toml: PYTHON,
+    },
+    Profile {
+        name: "go",
+        description: "Go from its installer or goenv, read-only and on PATH",
+        toml: GO,
+    },
+    Profile {
+        name: "mise",
+        description: "The tools mise installed, read-only, in the versions a project names",
+        toml: MISE,
+    },
+    Profile {
+        name: "browser",
+        description: "A browser that Playwright or Puppeteer controls; for `bailey env`",
+        toml: BROWSER,
     },
 ];
 
@@ -347,6 +403,49 @@ mod tests {
         let _env = crate::test_support::env_lock();
         for profile in ALL {
             resolve(&[profile.name]);
+        }
+    }
+
+    /// The files a login is kept in, which no bundled profile may show a target.
+    #[test]
+    fn no_bundled_profile_grants_a_credential() {
+        let _env = crate::test_support::env_lock();
+        let before = std::env::var_os("HOME");
+        unsafe { std::env::set_var("HOME", "/home/somebody") };
+        let logins = [
+            ".cargo/config.toml",
+            ".cargo/credentials.toml",
+            ".config/mise/config.toml",
+            ".config/pip/pip.conf",
+            ".config/pypoetry/auth.toml",
+            ".docker/config.json",
+            ".npmrc",
+            ".pypirc",
+            ".ssh/id_ed25519",
+        ];
+        for profile in ALL {
+            for rule in resolve(&[profile.name]).policy.filesystem {
+                let path = &rule.path;
+                assert!(
+                    !crate::reconcile::never_generated(path),
+                    "`{}` grants {}",
+                    profile.name,
+                    path.display()
+                );
+                for login in logins {
+                    let login = Path::new("/home/somebody").join(login);
+                    assert!(
+                        !login.starts_with(path),
+                        "`{}` grants {}",
+                        profile.name,
+                        login.display()
+                    );
+                }
+            }
+        }
+        match before {
+            Some(home) => unsafe { std::env::set_var("HOME", home) },
+            None => unsafe { std::env::remove_var("HOME") },
         }
     }
 

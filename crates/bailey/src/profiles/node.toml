@@ -1,0 +1,50 @@
+# Node as nvm, fnm, Volta or n installs it, with pnpm, Yarn and Bun, read-only.
+#
+# Where several versions are installed, the highest comes first. Caches and logins
+# are those of the private home: your own `.npmrc` can hold a token and is not
+# granted. What `npm install -g` installs goes to `~/.local` of the private home.
+
+[filesystem]
+read = [
+    "~/.nvm/versions",
+    "~/.local/share/fnm",
+    "~/.fnm",
+    "~/.volta",
+    "~/n",
+    "~/.local/share/pnpm",
+    "${PNPM_HOME}",
+    "~/.yarn/bin",
+    "~/.config/yarn/global/node_modules",
+    "~/.bun/bin",
+    "${BUN_INSTALL}/bin",
+]
+execute = [
+    "~/.nvm/versions",
+    "~/.local/share/fnm",
+    "~/.fnm",
+    "~/.volta",
+    "~/n",
+    "~/.local/share/pnpm",
+    "${PNPM_HOME}",
+    "~/.yarn/bin",
+    "~/.config/yarn/global/node_modules",
+    "~/.bun/bin",
+    "${BUN_INSTALL}/bin",
+]
+
+[env]
+set = { NPM_CONFIG_PREFIX = "~/.local" }
+path = [
+    "~/.volta/bin",
+    "~/.local/share/fnm/aliases/default/bin",
+    "~/.local/share/fnm/node-versions/*/installation/bin",
+    "~/.fnm/aliases/default/bin",
+    "~/.fnm/node-versions/*/installation/bin",
+    "~/.nvm/versions/node/*/bin",
+    "~/n/bin",
+    "~/.local/share/pnpm",
+    "${PNPM_HOME}",
+    "~/.yarn/bin",
+    "${BUN_INSTALL}/bin",
+    "~/.bun/bin",
+]

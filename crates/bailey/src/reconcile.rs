@@ -505,7 +505,15 @@ const SECRET_COMPONENTS: &[&str] = &[
     ".mozilla",
 ];
 
-const SECRET_NAMES: &[&str] = &[".netrc", ".git-credentials", "id_rsa", "id_ed25519"];
+const SECRET_NAMES: &[&str] = &[
+    ".netrc",
+    ".git-credentials",
+    ".npmrc",
+    ".pypirc",
+    "credentials.toml",
+    "id_rsa",
+    "id_ed25519",
+];
 
 /// Whether a path is never written into a generated profile, whatever the
 /// flags say.

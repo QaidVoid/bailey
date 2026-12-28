@@ -1,0 +1,23 @@
+# A browser that a program controls, as Playwright and Puppeteer do.
+#
+# It is for `bailey env`. The browser confines its pages with a sandbox of its own,
+# which needs a user namespace, and `run` and `shell` refuse those. There the
+# browser starts only with its own sandbox turned off.
+#
+# The browsers are those you downloaded, read-only.
+
+[filesystem]
+read = [
+    "~/.cache/ms-playwright",
+    "${PLAYWRIGHT_BROWSERS_PATH}",
+    "~/.cache/puppeteer",
+    "~/.local/share/fonts",
+    "~/.fonts",
+]
+execute = ["~/.cache/ms-playwright", "${PLAYWRIGHT_BROWSERS_PATH}", "~/.cache/puppeteer"]
+
+[env]
+pass = ["PLAYWRIGHT_BROWSERS_PATH"]
+
+[resources]
+shm_size = "1G"

@@ -1,0 +1,15 @@
+# Rust as rustup installs it, read-only.
+#
+# `CARGO_HOME` is not passed on, so the registry cache and any login are those of
+# the private home. Your own `config.toml` and `credentials.toml` are not granted,
+# because both can hold a token. What `cargo install` builds goes to `~/.local/bin`
+# of the private home, since the directory of your own tools cannot be written.
+
+[filesystem]
+read = ["~/.rustup", "${RUSTUP_HOME}", "~/.cargo/bin", "${CARGO_HOME}/bin"]
+execute = ["~/.rustup", "${RUSTUP_HOME}", "~/.cargo/bin", "${CARGO_HOME}/bin"]
+
+[env]
+pass = ["RUSTUP_HOME", "RUSTUP_TOOLCHAIN"]
+set = { CARGO_INSTALL_ROOT = "~/.local" }
+path = ["${CARGO_HOME}/bin", "~/.cargo/bin"]

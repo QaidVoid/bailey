@@ -31,16 +31,26 @@ impl User {
     }
 
     fn bailey(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_bailey"))
+        self.command(args).output().unwrap()
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_bailey"));
+        command
             .current_dir(self.path("work"))
             .env("HOME", self.path(""))
             .env("XDG_CONFIG_HOME", self.path("config"))
             .env("XDG_DATA_HOME", self.path("data"))
             .env("XDG_STATE_HOME", self.path("state"))
+            .env_remove("RUSTUP_HOME")
+            .env_remove("CARGO_HOME")
+            .env_remove("PNPM_HOME")
+            .env_remove("BUN_INSTALL")
+            .env_remove("GOPATH")
+            .env_remove("MISE_DATA_DIR")
             .stdin(Stdio::null())
-            .args(args)
-            .output()
-            .unwrap()
+            .args(args);
+        command
     }
 
     #[track_caller]
@@ -272,4 +282,116 @@ fn a_project_cannot_bind_a_credential_through_a_profile() {
             .status
             .success()
     );
+}
+
+/// Where each toolchain is found, by the profile that grants it.
+const LAYOUTS: &[(&str, &str, &str)] = &[
+    ("rust", ".cargo/bin", "cargo"),
+    ("node", ".nvm/versions/node/v22.4.1/bin", "node"),
+    (
+        "node",
+        ".local/share/fnm/node-versions/v22.4.1/installation/bin",
+        "node",
+    ),
+    (
+        "node",
+        ".fnm/node-versions/v20.0.0/installation/bin",
+        "node",
+    ),
+    ("node", ".volta/bin", "node"),
+    ("node", "n/bin", "node"),
+    ("node", ".local/share/pnpm", "pnpm"),
+    ("node", ".yarn/bin", "yarn"),
+    ("node", ".bun/bin", "bun"),
+    ("python", ".pyenv/shims", "python3.99"),
+    ("python", ".local/bin", "uv"),
+    ("python", ".local/bin", "poetry"),
+    ("go", "sdk/go1.99.0/bin", "gofmt1.99"),
+    ("go", ".goenv/shims", "gofmt1.99"),
+    ("go", "go/bin", "gopls"),
+    ("mise", ".local/share/mise/shims", "node"),
+    ("mise", ".local/bin", "mise"),
+];
+
+#[test]
+fn a_toolchain_of_the_home_runs_and_cannot_be_written() {
+    let mut run = vec!["run", "--quiet"];
+    if !bailey::backend::isolation::available() {
+        common::skip("namespace isolation unavailable on this host");
+        run.push("--no-isolate");
+    }
+    for (profile, dir, name) in LAYOUTS {
+        let user = User::new("", &[]);
+        let path = user.path(dir).join(name);
+        program(path.clone(), "found");
+        let script = format!("{name}; echo broken 2>/dev/null >{}", path.display());
+        let args = [&run[..], &["-p", profile, "/bin/sh", "-c", &script]].concat();
+        let output = user.bailey(&args);
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.stdout, b"found\n", "{profile} {dir}: {said}");
+        assert!(!output.status.success(), "{profile} {dir}");
+        let kept = fs::read_to_string(&path).unwrap();
+        assert!(kept.contains("found"), "{profile} {dir}");
+    }
+}
+
+#[test]
+fn the_project_profile_reaches_the_project_alone() {
+    let mut run = vec!["run", "--quiet", "-p", "project"];
+    if !bailey::backend::isolation::available() {
+        common::skip("namespace isolation unavailable on this host");
+        run.push("--no-isolate");
+    }
+    let user = User::new("", &[]);
+    fs::write(user.path("private"), "words").unwrap();
+    program(user.path("work/tool"), "runs");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let script = format!(
+        "./tool; echo made > made; cat {} 2>/dev/null; \
+         (exec 3<>/dev/tcp/127.0.0.1/{port}) 2>/dev/null && echo connected; true",
+        user.path("private").display()
+    );
+    let output = user.bailey(&[&run[..], &["/bin/bash", "-c", &script]].concat());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "runs\n",
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(user.path("work/made")).unwrap(),
+        "made\n"
+    );
+}
+
+#[test]
+fn the_project_profile_warns_in_a_home() {
+    let user = User::new("", &[]);
+    let args = ["run", "--no-isolate", "-p", "project", "/bin/true"];
+    let warns = |dir: &str| {
+        let mut command = user.command(&args);
+        let output = command.current_dir(user.path(dir)).output().unwrap();
+        String::from_utf8_lossy(&output.stderr).contains("covers your whole home")
+    };
+    assert!(warns(""));
+    assert!(!warns("work"));
+}
+
+#[test]
+fn a_shim_of_a_program_that_is_gone_is_named() {
+    let user = User::new("", &[]);
+    let shims = user.path(".local/share/mise/shims");
+    fs::create_dir_all(&shims).unwrap();
+    let gone = user.path(".local/bin/mise");
+    for name in ["node", "npm"] {
+        std::os::unix::fs::symlink(&gone, shims.join(name)).unwrap();
+    }
+    let shown = user.shown(&["-p", "mise"]);
+    let said = format!(
+        "  {} has programs that are links to {}, which does not exist\n",
+        shims.display(),
+        gone.display()
+    );
+    assert_eq!(shown.matches(&said).count(), 1, "{shown}");
 }

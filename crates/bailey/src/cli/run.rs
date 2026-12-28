@@ -6,11 +6,11 @@ use std::time::Duration;
 use crate::backend::enforce::Summary;
 use crate::cli::flags::{PolicyArgs, WorkspaceArgs, parse_name, parse_timeout};
 use crate::cli::live::register;
-use crate::launch::Launch;
 use crate::launch::report::{Destination, reported};
 use crate::launch::root::refuse_root;
 use crate::launch::start::{Ended, Options, start};
 use crate::launch::target::split_command;
+use crate::launch::{Launch, warn_if_home_granted};
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct RunArgs {
@@ -68,6 +68,9 @@ fn run(args: &RunArgs) -> anyhow::Result<Ended> {
     args.workspace.apply(&mut launch.policy.workspace)?;
     launch.report_rejected();
     launch.warn_if_denied();
+    if launch.profiles.iter().any(|name| name == "project") {
+        warn_if_home_granted(&std::env::current_dir()?);
+    }
     let claim = register(args.name.as_deref(), &launch.target.program, &args.command)?;
     let summary = match (args.json, args.quiet) {
         (true, _) => Summary::Json,

@@ -10,7 +10,7 @@ use crate::cli::live::register;
 use crate::launch::root::refuse_root;
 use crate::launch::start::{Options, start};
 use crate::launch::target::resolve_shell;
-use crate::launch::{Launch, bare};
+use crate::launch::{Launch, bare, warn_if_home_granted};
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct ShellArgs {
@@ -81,25 +81,6 @@ pub(crate) fn cmd_shell(args: ShellArgs) -> anyhow::Result<i32> {
         ..Options::default()
     };
     Ok(start(&mut launch, options)?.code())
-}
-
-/// Report that the implicit grant covers the whole home directory.
-///
-/// Inherent to granting "wherever I am": launched from the home, it grants the
-/// home. Refusing would mean overruling a directory the user chose, so this
-/// says what happened and leaves the choice alone.
-fn warn_if_home_granted(dir: &Path) {
-    let Some(home) = std::env::var_os("HOME") else {
-        return;
-    };
-    if Path::new(&home).starts_with(dir) {
-        eprintln!(
-            "bailey: warning: this shell was launched from `{}`, so the implicit \
-             grant covers your whole home directory. Launch it from the directory \
-             you meant to confine it to, or retract the grant in config.",
-            dir.display()
-        );
-    }
 }
 
 /// Report a shell started inside a shell.

@@ -1,8 +1,9 @@
 //! `bailey show`, which prints a resolved policy.
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::backend::network;
 use crate::backend::world::{self, World};
@@ -383,8 +384,31 @@ fn print_policy_to(out: &mut impl io::Write, policy: &Policy, hooks: &Hooks, tar
         if let Err(reason) = world::search_dir(policy, dir) {
             writeln!(out, "  {} is not on PATH: {reason}", dir.display())
                 .expect("writing the policy report");
+            continue;
+        }
+        for target in missing_programs(dir) {
+            writeln!(
+                out,
+                "  {} has programs that are links to {}, which does not exist",
+                dir.display(),
+                target.display()
+            )
+            .expect("writing the policy report");
         }
     }
+}
+
+/// What the links in `dir` lead to and is not there, as when a version manager
+/// was moved and its shims were not.
+fn missing_programs(dir: &Path) -> BTreeSet<PathBuf> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| !path.exists())
+        .filter_map(|path| std::fs::read_link(path).ok())
+        .collect()
 }
 
 /// Print the workspace overlay of a policy, with what set each part of it.

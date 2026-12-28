@@ -157,3 +157,23 @@ pub(crate) fn bare(program: PathBuf) -> Target {
         cwd: None,
     }
 }
+
+/// Report that a grant on `dir`, where the run is started, covers the whole home
+/// directory.
+///
+/// Inherent to granting "wherever I am": launched from the home, it grants the
+/// home. Refusing would mean overruling a directory the user chose, so this
+/// says what happened and leaves the choice alone.
+pub(crate) fn warn_if_home_granted(dir: &Path) {
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
+    if Path::new(&home).starts_with(dir) {
+        eprintln!(
+            "bailey: warning: this was started from `{}`, so the grant on that \
+             directory covers your whole home directory. Start it from the \
+             directory you meant to confine it to, or retract the grant in config.",
+            dir.display()
+        );
+    }
+}
