@@ -1,10 +1,12 @@
 //! How the process that is to execute a target meets the observer of the run.
 
+use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::os::fd::RawFd;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use bailey_common::NO_CGROUP;
 
@@ -22,12 +24,14 @@ pub(crate) enum Meeting {
 }
 
 /// What an observer is to watch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Scope {
     /// The first process of the run.
     pub pid: u32,
     /// The cgroup of the run, or [`NO_CGROUP`].
     pub cgroup: u64,
+    /// The directory the target begins in, as it sees it.
+    pub directory: Option<PathBuf>,
 }
 
 impl Meeting {
@@ -59,7 +63,10 @@ impl Meeting {
         match self {
             Self::Notified(handover) => audit_notify::arm(handover),
             Self::Held { ours, .. } => {
-                send(ours, &[READY])?;
+                let directory = std::env::current_dir().unwrap_or_default();
+                let directory = directory.as_os_str().as_bytes();
+                let length = (directory.len() as u32).to_ne_bytes();
+                send(ours, &[&length[..], directory].concat())?;
                 let mut answer = [0];
                 match unsafe { libc::read(ours, answer.as_mut_ptr().cast(), 1) } {
                     1 => Ok(()),
@@ -75,12 +82,17 @@ const READY: u8 = 1;
 /// Wait at the observer's end until a target is about to be executed. Returns
 /// what to watch, or `None` when the run ended before it got there.
 pub(crate) fn expect(target: &mut UnixStream) -> Option<Scope> {
-    let mut said = [0; 13];
-    target.read_exact(&mut said).ok()?;
-    let (pid, cgroup) = said[..12].split_at(4);
+    let (mut pid, mut cgroup, mut length) = ([0; 4], [0; 8], [0; 4]);
+    target.read_exact(&mut pid).ok()?;
+    target.read_exact(&mut cgroup).ok()?;
+    target.read_exact(&mut length).ok()?;
+    let mut directory = vec![0; u32::from_ne_bytes(length) as usize];
+    target.read_exact(&mut directory).ok()?;
+    let directory = PathBuf::from(OsString::from_vec(directory));
     Some(Scope {
-        pid: u32::from_ne_bytes(pid.try_into().ok()?),
-        cgroup: u64::from_ne_bytes(cgroup.try_into().ok()?),
+        pid: u32::from_ne_bytes(pid),
+        cgroup: u64::from_ne_bytes(cgroup),
+        directory: directory.is_absolute().then_some(directory),
     })
 }
 

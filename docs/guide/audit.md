@@ -278,7 +278,7 @@ fallback is available on this host, under `audit:`.
 | Executions | Every one, seen at `do_open_execat` | `execve` |
 | Making, moving, linking, removing and changing the mode of files | Not seen | Not seen |
 | Outbound connects | IPv4 and IPv6 | IPv4 and IPv6 (`AF_INET`, `AF_INET6`) |
-| Relative paths | Resolved against the directory the run began in, and once a process has changed its own, against the one the process has when bailey looks | Resolved against the accessing process's working directory |
+| Relative paths | Resolved against the directory the run began in. For a process that changed its own, or that first shows up after another did, against the one it has when bailey looks | Resolved against the accessing process's working directory |
 | Delivery | Streamed from the kernel, off the target's critical path | Each observed syscall waits for bailey |
 | Privilege | Helper with `CAP_BPF`, `CAP_PERFMON`, kernel BTF | None; Linux 5.5+ |
 

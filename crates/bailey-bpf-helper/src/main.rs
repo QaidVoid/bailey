@@ -50,6 +50,7 @@ const PROGRAMS: &[(&str, &str)] = &[
     ("open", "do_filp_open"),
     ("exec", "do_open_execat"),
     ("connect", "security_socket_connect"),
+    ("directory", "set_fs_pwd"),
 ];
 
 fn main() {

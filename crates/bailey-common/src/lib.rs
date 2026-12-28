@@ -15,7 +15,7 @@ use bytemuck::{Pod, Zeroable};
 /// Version of the helper protocol and record layout.
 ///
 /// Bump this whenever [`AccessRecord`] changes shape or the handshake changes.
-pub const PROTOCOL_VERSION: u8 = 2;
+pub const PROTOCOL_VERSION: u8 = 3;
 
 /// Cgroup id meaning "this run has no cgroup", so observation falls back to
 /// following the process tree.
@@ -47,6 +47,9 @@ pub const KIND_EXECUTE: u32 = 2;
 pub const KIND_CONNECT: u32 = 3;
 /// Socket bind.
 pub const KIND_BIND: u32 = 4;
+
+/// The process changed its working directory. The record names no path.
+pub const KIND_DIRECTORY: u32 = 5;
 
 /// Address family for an event with no network address.
 pub const FAMILY_NONE: u16 = 0;

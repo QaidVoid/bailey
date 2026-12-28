@@ -26,8 +26,8 @@ use aya_ebpf::{
     programs::FEntryContext,
 };
 use bailey_common::{
-    AccessRecord, FAMILY_INET, FAMILY_INET6, KIND_CONNECT, KIND_EXECUTE, KIND_READ, KIND_WRITE,
-    NO_CGROUP,
+    AccessRecord, FAMILY_INET, FAMILY_INET6, KIND_CONNECT, KIND_DIRECTORY, KIND_EXECUTE, KIND_READ,
+    KIND_WRITE, NO_CGROUP,
 };
 
 /// The audited run's cgroup id, or [`NO_CGROUP`] when the run has none.
@@ -145,6 +145,21 @@ fn try_exec(ctx: &FEntryContext) -> Result<(), i64> {
             }
         }
     })
+}
+
+/// Every change of a working directory funnels through here. Until the first one
+/// the directory of each process is the one the run began in.
+#[fentry(function = "set_fs_pwd")]
+pub fn directory(_ctx: FEntryContext) -> u32 {
+    let pid = current_pid();
+    if in_scope(pid) {
+        let _ = submit(|record| {
+            record.kind = KIND_DIRECTORY;
+            record.pid = pid;
+            true
+        });
+    }
+    0
 }
 
 /// The address here has already been copied into kernel memory, and covers both

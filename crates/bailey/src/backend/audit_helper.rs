@@ -15,6 +15,7 @@
 //! writable. `PATH`, the binary's directory, and the environment are never
 //! consulted.
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::io::{self, BufReader, Read, Write};
 use std::mem::size_of;
@@ -30,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use bailey_common::{
     ACK, AccessRecord, FAMILY_INET, FAMILY_INET6, FRAME_RECORD, FRAME_SUMMARY, HELLO, KIND_BIND,
-    KIND_CONNECT, KIND_EXECUTE, PROTOCOL_VERSION,
+    KIND_CONNECT, KIND_DIRECTORY, KIND_EXECUTE, PROTOCOL_VERSION,
 };
 
 use crate::backend::enforce::{Exit, Outcome, Reach, describe_duration};
@@ -135,14 +136,14 @@ impl Recorder {
     }
 
     /// Take the trace off the helper's hands from now on, since it stops
-    /// observing while what it sends has no room.
-    fn read_trace(&mut self) {
+    /// observing while what it sends has no room. The run begins in `directory`.
+    fn read_trace(&mut self, directory: Option<PathBuf>) {
         let Some(mut stdout) = self.stdout.take() else {
             return;
         };
         self.reader = Some(std::thread::spawn(move || {
             set_blocking(&stdout);
-            read_frames(&mut BufReader::new(&mut stdout))
+            read_frames(&mut BufReader::new(&mut stdout), directory)
         }));
     }
 
@@ -152,7 +153,12 @@ impl Recorder {
     /// fork; without one the helper follows the process tree, which cannot see a
     /// process that is born and reaped between two passes.
     fn observe(&mut self, scope: Scope) -> Result<(), BackendError> {
-        let scope = [&scope.pid.to_le_bytes()[..], &scope.cgroup.to_le_bytes()].concat();
+        let Scope {
+            pid,
+            cgroup,
+            directory,
+        } = scope;
+        let scope = [&pid.to_le_bytes()[..], &cgroup.to_le_bytes()].concat();
         let stdin = self.stdin.as_mut().expect("the helper is not stopped yet");
         stdin.write_all(&scope).map_err(BackendError::Io)?;
         stdin.flush().map_err(BackendError::Io)?;
@@ -169,7 +175,7 @@ impl Recorder {
                 "audit helper sent an unrecognised acknowledgement".into(),
             ));
         }
-        self.read_trace();
+        self.read_trace(directory);
         Ok(())
     }
 
@@ -208,7 +214,7 @@ impl Recorder {
         // Closing stdin is the stop signal; the helper drains, writes its
         // summary, and exits.
         drop(self.stdin.take());
-        self.read_trace();
+        self.read_trace(None);
         let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
         let ended = self.handle.reap_by(&mut self.process, deadline);
         let read = self.reader.take().and_then(|reader| reader.join().ok());
@@ -258,9 +264,41 @@ fn set_blocking(stream: &ChildStdout) {
     }
 }
 
+/// Where the processes of a run are.
+struct Directories {
+    /// The directory the run began in.
+    first: Option<PathBuf>,
+    /// The processes that are still there although others may not be.
+    staying: HashSet<u32>,
+    /// Whether a process has changed its directory. One that shows up only after
+    /// that may have been started from another.
+    has_changed: bool,
+}
+
+impl Directories {
+    fn changed_by(&mut self, pid: u32) {
+        self.has_changed = true;
+        self.staying.remove(&pid);
+    }
+
+    /// The directory of the process `pid`, where that is certain.
+    fn of(&mut self, pid: u32) -> Option<&Path> {
+        if !self.has_changed {
+            self.staying.insert(pid);
+        }
+        let first = self.first.as_deref();
+        first.filter(|_| self.staying.contains(&pid))
+    }
+}
+
 /// Read the helper's framed stream into a trace, and say whether it reached the
-/// summary the helper ends with.
-fn read_frames(stream: &mut impl Read) -> (Trace, bool) {
+/// summary the helper ends with. The run begins in `directory`.
+fn read_frames(stream: &mut impl Read, directory: Option<PathBuf>) -> (Trace, bool) {
+    let mut directories = Directories {
+        first: directory,
+        staying: HashSet::new(),
+        has_changed: false,
+    };
     let mut complete = false;
     let mut events = Vec::new();
     let mut dropped = 0u64;
@@ -273,16 +311,20 @@ fn read_frames(stream: &mut impl Read) -> (Trace, bool) {
                 if stream.read_exact(&mut record_buf).is_err() {
                     break;
                 }
+                // Read rather than cast: the buffer is a `Vec<u8>`, whose
+                // alignment is one, and casting asserts the record's own.
+                let record: AccessRecord = bytemuck::pod_read_unaligned(&record_buf);
+                if record.kind == KIND_DIRECTORY {
+                    directories.changed_by(record.pid);
+                    continue;
+                }
                 if events.len() >= MAX_EVENTS {
                     dropped += 1;
                     continue;
                 }
-                // Read rather than cast: the buffer is a `Vec<u8>`, whose
-                // alignment is one, and casting asserts the record's own.
-                let record: AccessRecord = bytemuck::pod_read_unaligned(&record_buf);
                 match usize::from(record.path_len) + 1 >= record.path.len() {
                     true => dropped += 1,
-                    false => events.extend(to_events(&record)),
+                    false => events.extend(to_events(&record, directories.of(record.pid))),
                 }
             }
             FRAME_SUMMARY => {
@@ -324,7 +366,7 @@ pub(crate) fn no_helper_error(candidates: &[HelperCandidate]) -> String {
     )
 }
 
-fn to_events(record: &AccessRecord) -> Vec<AccessEvent> {
+fn to_events(record: &AccessRecord, directory: Option<&Path>) -> Vec<AccessEvent> {
     let kinds = match record.kind {
         KIND_EXECUTE => vec![AccessKind::Execute],
         KIND_CONNECT => vec![AccessKind::Connect],
@@ -357,7 +399,12 @@ fn to_events(record: &AccessRecord) -> Vec<AccessEvent> {
             if path.is_absolute() {
                 (Resource::Path(path), Resolution::Absolute)
             } else {
-                match resolve_relative(record.pid, record.dirfd, &path) {
+                let known = directory.filter(|_| record.dirfd == bailey_common::AT_FDCWD);
+                let absolute = match known {
+                    Some(directory) => Some(directory.join(&path)),
+                    None => resolve_relative(record.pid, record.dirfd, &path),
+                };
+                match absolute {
                     Some(absolute) => (Resource::Path(absolute), Resolution::Userspace),
                     None => (Resource::Path(path), Resolution::Unresolved),
                 }
@@ -520,11 +567,50 @@ mod tests {
         let mut stream = [record(9), record(bailey_common::PATH_LEN - 1)].concat();
         stream.push(FRAME_SUMMARY);
         stream.extend(0u64.to_le_bytes());
-        let (trace, complete) = read_frames(&mut stream.as_slice());
+        let (trace, complete) = read_frames(&mut stream.as_slice(), None);
         assert!(complete);
         assert_eq!(trace.dropped, 1);
         let kinds: Vec<_> = trace.events.iter().map(|event| event.kind).collect();
         assert_eq!(kinds, [AccessKind::Read, AccessKind::Write]);
+    }
+
+    /// The process of the records is gone, so nothing but the directory the run
+    /// began in can place its paths.
+    #[test]
+    fn a_relative_path_is_placed_while_the_directory_is_certain() {
+        let record = |kind: u32, pid: u32| {
+            let mut record = AccessRecord::empty();
+            record.kind = kind;
+            record.pid = u32::MAX - pid;
+            record.path[..4].copy_from_slice(b"file");
+            record.path_len = 4;
+            let mut frame = vec![FRAME_RECORD];
+            frame.extend(bytemuck::bytes_of(&record));
+            frame
+        };
+        let open = bailey_common::KIND_READ;
+        let stream = [
+            record(open, 1),
+            record(open, 2),
+            record(KIND_DIRECTORY, 1),
+            record(open, 1),
+            record(open, 2),
+            record(open, 3),
+        ]
+        .concat();
+        let (trace, _) = read_frames(&mut stream.as_slice(), Some("/start".into()));
+        let seen = trace.events.iter().map(|it| (&it.resource, it.resolution));
+        let path = |path: &str| Resource::Path(path.into());
+        assert_eq!(
+            seen.collect::<Vec<_>>(),
+            [
+                (&path("/start/file"), Resolution::Userspace),
+                (&path("/start/file"), Resolution::Userspace),
+                (&path("file"), Resolution::Unresolved),
+                (&path("/start/file"), Resolution::Userspace),
+                (&path("file"), Resolution::Unresolved)
+            ]
+        );
     }
 
     /// A pipe holds a small part of a busy trace, and a helper that waits for
@@ -545,6 +631,7 @@ mod tests {
             .observe(Scope {
                 pid: 1,
                 cgroup: NO_CGROUP,
+                directory: None,
             })
             .unwrap();
         let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
