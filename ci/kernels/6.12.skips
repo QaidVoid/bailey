@@ -12,6 +12,7 @@ audit::unconfined_is_an_explicit_opt_in[seccomp] # --unconfined needs the eBPF o
 ? env::files_of_a_container_are_the_environments_own # no subordinate ids, or no newuidmap, on this host
 ? env::only_the_ids_of_a_container_are_mapped # no subordinate ids, or no newuidmap, on this host
 ? env::the_service_that_maps_ids_is_out_of_reach # no subordinate ids, or no newuidmap, on this host
+? containers::an_engine_finds_a_var_directory # no podman, or no subordinate ids, on this host
 ? containers::an_image_is_built_and_runs_as_several_users # no podman, or no subordinate ids, on this host
 ? containers::a_volume_of_the_project_stays_copy_on_write # no podman, or no subordinate ids, on this host
 ? containers::containers_find_each_other_and_publish_to_every_session # no podman, or no subordinate ids, on this host

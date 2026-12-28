@@ -142,7 +142,8 @@ pub struct IsolationPlan {
     /// to put its own. The path is where the target sees it.
     pub runtime_dir: Option<PathBuf>,
     /// Files to write in a `/run` that is mounted for them in memory, by where the
-    /// target sees them.
+    /// target sees them. A `/var` comes with it, which Podman 4 mounts over to
+    /// set up a network.
     pub run_files: Vec<(PathBuf, String)>,
     /// Directory to start the target in, once the new root is in place.
     pub cwd: PathBuf,
@@ -815,6 +816,7 @@ fn setup_root(plan: &IsolationPlan, handoff: RawFd) -> io::Result<()> {
 
     if !plan.run_files.is_empty() {
         mount_tmpfs(&new_root.join("run"), plan.tmp_bytes, "mode=0755")?;
+        fs::create_dir_all(new_root.join("var"))?;
     }
     for (at, text) in &plan.run_files {
         let at = new_root.join(at.strip_prefix("/").unwrap_or(at));

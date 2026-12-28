@@ -128,6 +128,16 @@ fn an_image_is_built_and_runs_as_several_users() {
     assert_eq!(said, "70\napp\n0\n");
 }
 
+/// Podman 4 makes no network without one.
+#[test]
+fn an_engine_finds_a_var_directory() {
+    if !podman() {
+        return;
+    }
+    let engine = Engine::new("");
+    assert_eq!(engine.session("test -d /var && echo there"), "there\n");
+}
+
 #[test]
 fn a_volume_of_the_project_stays_copy_on_write() {
     if !podman() {
