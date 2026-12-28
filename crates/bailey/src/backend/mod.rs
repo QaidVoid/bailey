@@ -16,6 +16,7 @@ pub mod forward;
 pub mod fuse;
 pub(crate) mod idmap;
 pub mod isolation;
+pub(crate) mod meeting;
 pub mod network;
 pub(crate) mod pidfd;
 pub mod privileges;

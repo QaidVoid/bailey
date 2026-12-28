@@ -10,8 +10,9 @@ use crate::backend::enforce::limits::{
 };
 use crate::backend::enforce::ruleset::LandlockPlan;
 use crate::backend::isolation::{self, IsolationPlan};
+use crate::backend::meeting::Meeting;
 use crate::backend::privileges::{Capability, hold_only, trim_bounding_set};
-use crate::backend::{Target, audit_notify, forward, network};
+use crate::backend::{Target, forward, network};
 use crate::environment::holder;
 use crate::policy::PortForward;
 
@@ -32,8 +33,6 @@ pub(super) struct Child {
     /// The environment this process holds instead of starting a target: its
     /// lock, and the lock taken to leave it.
     pub(super) held: Option<(RawFd, RawFd)>,
-    /// Trace the exec, so the kernel stops the target there.
-    pub(super) stop_before_exec: bool,
     /// The cgroup's process list, which this process joins.
     pub(super) procs: Option<PathBuf>,
     pub(super) file_bytes: Option<u64>,
@@ -49,8 +48,8 @@ pub(super) struct Child {
     pub(super) landlock: Option<LandlockPlan>,
     pub(super) keep_mount: bool,
     pub(super) seccomp: seccompiler::BpfProgram,
-    /// Where the fallback observer's listener is handed over.
-    pub(super) audit_listener: Option<RawFd>,
+    /// Where the process that executes the target meets the observer.
+    pub(super) meeting: Option<Meeting>,
     pub(super) target: Target,
     pub(super) env: Vec<(OsString, OsString)>,
     /// Where PID 1 hands over what the parent waits on, under isolation.
@@ -76,6 +75,7 @@ impl Child {
                 &self.env,
                 self.target.cwd.as_deref(),
                 self.open_files,
+                self.meeting,
                 handoff,
             )
             .inspect_err(|error| send_error(self.errors, STARTING, error));
@@ -103,8 +103,11 @@ impl Child {
             isolation::switch_root(&isolation.staging, &isolation.cwd).map_err(entering)?;
         }
         self.restrict()?;
-        if let Some(handover) = self.audit_listener {
-            observe(handover)?;
+        if let Some(meeting) = self.meeting {
+            refuse_nested(meeting)?;
+            if self.handoff.is_none() {
+                meeting.keep()?;
+            }
         }
         Ok(())
     }
@@ -114,11 +117,7 @@ impl Child {
     /// The file size limit comes this early because an rlimit is inherited, so
     /// every process the target starts carries it too, and a target has no
     /// privilege to raise it. The cgroup is joined while the host's cgroup
-    /// filesystem is still reachable.
-    ///
-    /// The trace has the kernel stop this process at `execve`. Stopping any
-    /// earlier would deadlock: the parent's spawn does not return until this
-    /// process executes or fails.
+    /// filesystem is still reachable, and the observer is told of both.
     fn settle(&self) -> io::Result<()> {
         if self.isolation.is_some() {
             close_on_exec_now(&self.kept)?;
@@ -128,18 +127,11 @@ impl Child {
             set_file_size_limit(bytes)?;
         }
         set_no_core_dumps()?;
-        if self.stop_before_exec {
-            unsafe {
-                libc::ptrace(
-                    libc::PTRACE_TRACEME,
-                    0,
-                    std::ptr::null_mut::<libc::c_void>(),
-                    std::ptr::null_mut::<libc::c_void>(),
-                )
-            };
-        }
         if let Some(procs) = &self.procs {
             std::fs::write(procs, "0")?;
+        }
+        if let Some(meeting) = self.meeting {
+            meeting.announce(self.procs.as_deref())?;
         }
         Ok(())
     }
@@ -196,22 +188,17 @@ impl Child {
 /// a second one.
 pub(super) const AUDIT_LISTENER_MARKER: &str = "BAILEY_AUDIT_LISTENER";
 
-/// Arm the fallback audit's observer and hand its listener over.
-///
-/// Armed last of all, so nothing bailey does in the child is notified except
-/// the final exec. A stack holds exactly one listener. The marker refuses a
-/// nested audit cleanly, and the errors are what mainstream kernels answer the
-/// second install with, for a listener nobody marked.
-fn observe(handover: RawFd) -> io::Result<()> {
-    const NESTED: &str = "a seccomp listener already observes this process, and a \
-                          fallback audit cannot run nested";
-    if std::env::var_os(AUDIT_LISTENER_MARKER).is_some() {
-        return Err(io::Error::other(NESTED));
+/// Refuse to have a run observed by a listener where one is in place already. A
+/// stack of filters holds exactly one.
+fn refuse_nested(meeting: Meeting) -> io::Result<()> {
+    if matches!(meeting, Meeting::Notified(_)) && std::env::var_os(AUDIT_LISTENER_MARKER).is_some()
+    {
+        return Err(io::Error::other(
+            "a seccomp listener already observes this process, and a fallback audit cannot run \
+             nested",
+        ));
     }
-    audit_notify::arm(handover).map_err(|err| match err.raw_os_error() {
-        Some(libc::EBUSY | libc::EINVAL) => io::Error::other(NESTED),
-        _ => err,
-    })
+    Ok(())
 }
 
 fn entering(error: io::Error) -> io::Error {

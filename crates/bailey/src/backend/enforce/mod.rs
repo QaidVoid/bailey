@@ -69,6 +69,7 @@ use crate::backend::enforce::prepare::Ground;
 use crate::backend::enforce::ruleset::fs_access_bits;
 use crate::backend::enforce::staging::{StagingGuard, write_generated_files};
 use crate::backend::idmap::Range;
+use crate::backend::meeting::Meeting;
 use crate::backend::network::{self, NetworkMode};
 use crate::backend::probe;
 use crate::backend::world::{self, World};
@@ -82,10 +83,6 @@ use crate::{engines, environment, workspace};
 pub struct EnforceBackend {
     /// Reconstruct the target's world with namespaces (defense in depth).
     pub isolate: bool,
-    /// Stop the target just before it executes, so a caller can attach
-    /// something to it before it runs. The caller is then responsible for
-    /// continuing it.
-    pub stop_before_exec: bool,
     /// How to report what the run enforced.
     pub summary: Summary,
     /// Whether a printed summary also says how each layer is set up.
@@ -118,10 +115,9 @@ pub struct EnforceBackend {
     /// the guard, and creating a second one would spend its only slot before
     /// the run's own namespace asked for it.
     pub guard_in_place: bool,
-    /// The child end of the socketpair the seccomp fallback observer hands
-    /// its listener over through. `Some` only for a fallback audit; the run
-    /// paths never set it, and it refuses to combine with `isolate`.
-    pub audit_listener: Option<RawFd>,
+    /// Where the process that executes the target meets the observer of the
+    /// run, if one records it.
+    pub(crate) meeting: Option<Meeting>,
     /// The hostnames the policy's egress rules name, with the addresses each
     /// resolved to on the host before the run.
     ///
@@ -209,7 +205,6 @@ impl EnforceBackend {
         target: &Target,
         environment: Option<&environment::Place>,
     ) -> Result<RunHandle, BackendError> {
-        self.refuse_unsupported()?;
         let mut report = RunReport::announcing(self.verbose);
         note_runtime_dir_grant(policy, &mut report);
         if !policy.network.publish_ports.is_empty() {
@@ -428,7 +423,6 @@ impl EnforceBackend {
             network_only,
             guard: creates_guard(self.guard_in_place).then_some(namespaces),
             held,
-            stop_before_exec: self.stop_before_exec,
             procs: bounds.cgroup.procs_path(),
             file_bytes: policy.resources.file_bytes,
             pids: bounds.pids,
@@ -437,7 +431,7 @@ impl EnforceBackend {
             landlock: (!keep_mount).then_some(landlock),
             keep_mount,
             seccomp,
-            audit_listener: self.audit_listener,
+            meeting: self.meeting,
             target: target.clone(),
             env: command
                 .get_envs()
@@ -452,6 +446,7 @@ impl EnforceBackend {
                 .chain(held.into_iter().flat_map(|(lock, entry)| [lock, entry]))
                 .chain([child_errors.as_raw_fd()])
                 .chain(handoff_fd)
+                .chain(self.meeting.map(Meeting::descriptor))
                 .chain(session.as_ref().and_then(workspace::Session::lock))
                 .chain(announce.as_ref().map(|(fd, _)| *fd))
                 .collect(),
@@ -512,26 +507,6 @@ impl EnforceBackend {
         })
     }
 
-    /// Refuse the settings of this backend that isolation cannot honour.
-    fn refuse_unsupported(&self) -> Result<(), BackendError> {
-        if self.audit_listener.is_some() && self.isolate {
-            return Err(BackendError::Command(
-                "the fallback observer cannot run under namespace isolation: the \
-                 recorded paths would name the reconstructed root's view of the \
-                 filesystem, which reconciliation cannot place"
-                    .into(),
-            ));
-        }
-        if self.stop_before_exec && self.isolate {
-            return Err(BackendError::Command(
-                "a target cannot be held before its exec under namespace isolation, \
-                 where it is not a child of this process"
-                    .into(),
-            ));
-        }
-        Ok(())
-    }
-
     /// The command of a target, in an environment that is built rather than
     /// inherited, so a caller's credentials do not cross into the sandbox.
     ///
@@ -560,7 +535,7 @@ impl EnforceBackend {
         if let Some(cwd) = &target.cwd {
             command.current_dir(cwd);
         }
-        if self.audit_listener.is_some() {
+        if let Some(Meeting::Notified(_)) = self.meeting {
             command.env(AUDIT_LISTENER_MARKER, "1");
         }
         command
@@ -571,28 +546,6 @@ impl EnforceBackend {
 mod tests {
     use super::*;
     use crate::policy::{Egress, PortForward};
-
-    /// A listener handover cannot be combined with namespace isolation. The
-    /// guard runs before any setup, so the refusal costs nothing and leaves
-    /// no world behind.
-    #[test]
-    fn an_audit_listener_refuses_isolation() {
-        let backend = EnforceBackend {
-            isolate: true,
-            audit_listener: Some(3),
-            ..EnforceBackend::default()
-        };
-        let target = Target {
-            program: PathBuf::from("/bin/true"),
-            args: Vec::new(),
-            cwd: None,
-        };
-        let err = match backend.spawn(&Policy::default(), &target) {
-            Err(err) => err,
-            Ok(_) => panic!("the combination is refused"),
-        };
-        assert!(err.to_string().contains("namespace isolation"), "{err}");
-    }
 
     /// A forward needs the sandbox's own loopback, which only exists while
     /// egress is denied: an allowance keeps the target in the host's

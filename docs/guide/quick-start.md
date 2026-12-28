@@ -1,16 +1,19 @@
 # Quick start
 
 This walks through confining a program you do not trust, from nothing to a
-working policy.
+working policy. The program in it reads `settings.conf` from the directory it is in,
+and writes to `data/save` there.
 
 ## 1. Look before you run
 
 Every run resolves a policy first. Ask what it will be:
 
+<!-- example -->
 ```sh
 bailey show ./program
 ```
 
+<!-- output -->
 ```
 profile base: untrusted
 config layers: (none)
@@ -44,7 +47,6 @@ home: /home/you
   (private; kept in /home/you/.local/share/bailey/program/home)
 environment:
   HOME=/home/you  (base)
-  LANG=C.UTF-8  (base)
   ...
 ```
 
@@ -59,70 +61,80 @@ handed.
 
 ## 2. Run it
 
+<!-- example: exits 1 -->
 ```sh
-bailey run ./program
+bailey run --explain ./program
 ```
 
 The program itself is granted implicitly, as the lowest layer, so a binary
 outside the system paths starts without any config. Everything else it wants is
-denied, which is usually the next thing you find out.
+denied, so it fails. `--explain` says what was missing, and prints the command
+that grants it:
 
-## 3. Add what it actually needs
+<!-- output -->
+```
+cat: settings.conf: No such file or directory
+...
+This command grants it:
+  bailey run --allow-read ./settings.conf ./program
+```
 
-Put a `bailey.toml` next to the program and add grants one at a time:
+Read what it grants, and run it if you agree. A program stops at the first thing
+it cannot do without, so it may take a few rounds:
 
+<!-- example: exits 2 -->
+```sh
+bailey run --explain --allow-read ./settings.conf ./program
+```
+
+<!-- output -->
+```
+volume = 11
+...
+This command grants it:
+  bailey run --allow-read ./settings.conf --allow-write ./data ./program
+
+What it grants:
+  write    ./data  to create ./data/save
+```
+
+<!-- example -->
+```sh
+bailey run --allow-read ./settings.conf --allow-write ./data ./program
+```
+
+What you should decide yourself, such as a key or a connection, is listed below the
+command and is not in it. See [auditing a program](/guide/audit).
+
+## 3. Keep what it needs
+
+Put the grants in a `bailey.toml` next to the program:
+
+<!-- file -->
 ```toml
+# bailey.toml
 [filesystem]
-read = ["."]
+read = ["./settings.conf"]
 write = ["./data"]
 ```
 
-Paths are relative to the config file's own directory, so `.` here means the
-directory the program lives in.
+Paths are relative to the config file's own directory.
 
 A config found by walking a directory could have arrived with the program.
 Review the whole file, including any hooks, before you accept it:
 
+<!-- example -->
 ```sh
 bailey trust ./bailey.toml
+bailey run ./program
 ```
 
-After an edit, Bailey reports and skips the file until you approve the new
+After an edit, bailey reports and skips the file until you approve the new
 contents. Check `bailey show ./program` before running again. See
 [trusting a config](/guide/trusting-a-config).
 
-If you still need to find out what the program uses, record a session with
-a fresh trace name:
-
-```sh
-bailey audit --save-trace trace.json ./program
-```
-
-Review the reported accesses. From the same directory, with the same policy
-and any `-p` and `-c` options you used for the audit, generate a supplement:
-
-```sh
-review=$(mktemp -d) &&
-  bailey profile generate --trace trace.json --target ./program > "$review/grants.toml" &&
-  printf 'Review %s\n' "$review/grants.toml"
-```
-
-On success, open the printed path and review the proposed grants. If generation
-fails or you reject the supplement, stop. Leave the policy and trust unchanged.
-
-Merge only the grants you want into the original `bailey.toml`. For example,
-add a chosen write path to the existing `write` list alongside `"./data"`.
-Do not replace the file with the supplement.
-
-Read the entire edited file, including hooks. If you approve it, renew trust
-and check the result:
-
-```sh
-bailey trust ./bailey.toml &&
-  bailey show ./program
-```
-
-See [auditing a program](/guide/audit) for the whole loop.
+For a program that needs more than a handful of paths, let bailey
+[write the profile](/guide/audit#generating-a-profile) from a recording.
 
 ## 4. Know what isolation is doing
 
@@ -132,6 +144,7 @@ world so those paths are not there at all, and host processes are invisible.
 
 It is on by default. Turning it off leaves Landlock and seccomp:
 
+<!-- example -->
 ```sh
 bailey run --no-isolate ./program
 ```

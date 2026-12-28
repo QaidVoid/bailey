@@ -17,7 +17,7 @@ reports what it could not enforce.
 | Overlayfs mounted without privileges, on a filesystem with `user.` extended attributes | [Environments](/guide/agent-environments), with unprivileged user namespaces | 5.12 | An environment is not started |
 | cgroup v2 with delegation | Resource limits | long-standing | Limits skipped, warned |
 | seccomp filters | Syscall denylist | long-standing | Run fails to establish |
-| seccomp user notification with `SECCOMP_USER_NOTIF_FLAG_CONTINUE` | The fallback audit observer | 5.5 | Audit needs the privileged helper; without it, `bailey audit` refuses |
+| seccomp user notification with `SECCOMP_USER_NOTIF_FLAG_CONTINUE` | The fallback audit observer | 5.5 | Audit needs the privileged helper; without it, `bailey audit` and `bailey run --explain` refuse |
 | BTF (`/sys/kernel/btf/vmlinux`) | The eBPF audit observer | 5.x with `CONFIG_DEBUG_INFO_BTF` | Audit records with the fallback observer, which sees less |
 
 ## Checking

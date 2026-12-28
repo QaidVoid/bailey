@@ -71,6 +71,12 @@ const TEST_FAIL_MEMORY_READ: &str = "BAILEY_TEST_FAIL_MEMORY_READ";
 /// it mid-flight.
 static TEST_EXPIRE_IDS: AtomicBool = AtomicBool::new(false);
 
+/// One supervise window at a time. `TEST_EXPIRE_IDS` is global to the process,
+/// so the test that sets it must not overlap a run whose supervisors consult
+/// it.
+#[cfg(test)]
+pub(super) static SUPERVISE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Longest path the supervisor reads out of target memory.
 const PATH_MAX: usize = 4096;
 
@@ -877,7 +883,6 @@ mod tests {
     use super::*;
     use crate::test_support::skip;
     use std::ffi::CString;
-    use std::sync::Mutex;
 
     use libc::c_int;
 
@@ -1439,15 +1444,6 @@ mod tests {
         assert!(outcome.failure.is_none());
     }
 
-    /// An id that goes invalid while the reads run discards what they
-    /// brought back: the reads may have happened after the target exited
-    /// and its pid was reused, and another process's memory is not this
-    /// run's trace.
-    /// One supervise window at a time. `TEST_EXPIRE_IDS` is global to the
-    /// process, so the test that sets it must not overlap a run whose
-    /// supervisors consult it.
-    static SUPERVISE_LOCK: Mutex<()> = Mutex::new(());
-
     /// Run one supervise window with the id-expiry hook on, holding the
     /// lock across the flag.
     fn supervise_expired(body: impl FnOnce()) -> Outcome {
@@ -1458,6 +1454,10 @@ mod tests {
         outcome
     }
 
+    /// An id that goes invalid while the reads run discards what they
+    /// brought back: the reads may have happened after the target exited
+    /// and its pid was reused, and another process's memory is not this
+    /// run's trace.
     #[test]
     fn a_notification_that_dies_during_the_read_loses_its_event() {
         if !require_fallback() {

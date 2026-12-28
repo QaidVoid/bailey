@@ -284,5 +284,5 @@ your config directory and does not.
 | A coding agent | `ai-agent` plus a grant on the project directory |
 | Something that only fetches over HTTPS | `network-client` |
 
-Then run [`bailey audit`](/guide/audit) to find what is missing rather than
+Then run it with [`--explain`](/guide/audit) to find what is missing rather than
 guessing.

@@ -5,8 +5,8 @@
 //! only component that needs `CAP_BPF` and `CAP_PERFMON`.
 //!
 //! The order of the handshake is what makes the trace complete. The target is
-//! spawned stopped, its PID is handed to the helper, and only once the helper
-//! acknowledges that observation is in place is the target allowed to run. A
+//! forked, its scope is handed to the helper, and only once the helper
+//! acknowledges that observation is in place does the fork execute the target. A
 //! target released before then would do its most interesting work, loading its
 //! libraries, unobserved.
 //!
@@ -21,6 +21,7 @@ use std::mem::size_of;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
@@ -29,10 +30,11 @@ use std::time::{Duration, Instant};
 
 use bailey_common::{
     ACK, AccessRecord, FAMILY_INET, FAMILY_INET6, FRAME_RECORD, FRAME_SUMMARY, HELLO, KIND_BIND,
-    KIND_CONNECT, KIND_EXECUTE, NO_CGROUP, PROTOCOL_VERSION,
+    KIND_CONNECT, KIND_EXECUTE, PROTOCOL_VERSION,
 };
 
-use crate::backend::enforce::{Exit, Outcome, Reach, RunHandle, describe_duration};
+use crate::backend::enforce::{Exit, Outcome, Reach, describe_duration};
+use crate::backend::meeting::{self, Meeting, Scope};
 use crate::backend::pidfd::{Bounded, PidFd};
 use crate::backend::probe::{HELPER_INSTALL_PATH, HelperCandidate};
 use crate::backend::{BackendError, Target};
@@ -42,7 +44,7 @@ use crate::launch::signals;
 /// Maximum number of events retained, to bound memory for chatty targets.
 pub(crate) const MAX_EVENTS: usize = 200_000;
 
-/// How long to wait for the target to stop before exec, for the helper to
+/// How long to wait for the helper to
 /// acknowledge the scope, and for it to hand over the rest of the trace.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -149,10 +151,8 @@ impl Recorder {
     /// A cgroup id scopes observation exactly, since membership is inherited at
     /// fork; without one the helper follows the process tree, which cannot see a
     /// process that is born and reaped between two passes.
-    pub fn observe(&mut self, pid: u32, cgroup: u64) -> Result<(), BackendError> {
-        let mut scope = [0u8; 12];
-        scope[..4].copy_from_slice(&pid.to_le_bytes());
-        scope[4..].copy_from_slice(&cgroup.to_le_bytes());
+    fn observe(&mut self, scope: Scope) -> Result<(), BackendError> {
+        let scope = [&scope.pid.to_le_bytes()[..], &scope.cgroup.to_le_bytes()].concat();
         let stdin = self.stdin.as_mut().expect("the helper is not stopped yet");
         stdin.write_all(&scope).map_err(BackendError::Io)?;
         stdin.flush().map_err(BackendError::Io)?;
@@ -171,6 +171,35 @@ impl Recorder {
         }
         self.read_trace();
         Ok(())
+    }
+
+    /// Have `start` start a run whose target waits until the helper watches it.
+    ///
+    /// The run starts here while a thread watches for its target, since neither
+    /// a fork nor an execution returns before the target is let go.
+    pub(crate) fn watch<T>(
+        mut self,
+        start: impl FnOnce(Meeting) -> Result<T, BackendError>,
+    ) -> Result<(T, Self), BackendError> {
+        let (mut ours, childs) = UnixStream::pair().map_err(BackendError::Io)?;
+        let meeting = Meeting::Held {
+            ours: childs.as_raw_fd(),
+            observers: ours.as_raw_fd(),
+        };
+        let watching = std::thread::spawn(move || -> Result<Self, BackendError> {
+            let Some(scope) = meeting::expect(&mut ours) else {
+                return Ok(self);
+            };
+            self.observe(scope)?;
+            meeting::let_go(&mut ours).map_err(BackendError::Io)?;
+            Ok(self)
+        });
+        let started = start(meeting);
+        drop(childs);
+        let recorder = watching
+            .join()
+            .map_err(|_| BackendError::Command("the audit observer failed".into()))??;
+        Ok((started?, recorder))
     }
 
     /// Stop recording and collect the trace. A helper that does not hand it all
@@ -192,36 +221,6 @@ impl Recorder {
         }
         trace
     }
-}
-
-/// Run a held target under observation, returning how it ended with the trace.
-///
-/// The target arrives stopped before exec. It is released only after the helper
-/// confirms it is watching. The trace carries the run's peaks and says when a
-/// timeout cut it short.
-pub fn record(mut recorder: Recorder, mut run: RunHandle) -> Result<(Exit, Trace), BackendError> {
-    let pid = run.pid();
-    let cgroup = run.cgroup_id().unwrap_or(NO_CGROUP);
-    if cgroup == NO_CGROUP {
-        eprintln!(
-            "bailey: warning: no cgroup for this run, so observation follows the \
-             process tree; a process that is born and reaped between passes can \
-             be missed. Run `bailey doctor` for why."
-        );
-    }
-    let released = wait_for_stop(pid)
-        .and_then(|()| recorder.observe(pid, cgroup))
-        .and_then(|()| resume(pid));
-    if let Err(error) = released {
-        let _ = run.kill();
-        let _ = run.wait();
-        return Err(error);
-    }
-    let outcome = run.wait()?;
-    let mut trace = recorder.finish();
-    note_timeout(&mut trace, &outcome);
-    trace.usage = Some(outcome.usage);
-    Ok((outcome.exit, trace))
 }
 
 /// Record a timeout as a loss of the trace, beside any the observer reported.
@@ -248,55 +247,6 @@ fn lose(trace: &mut Trace, what: String) {
         Some(loss) => format!("{loss}; {what}"),
         None => what,
     });
-}
-
-/// Wait for the target to reach its pre-exec stop.
-fn wait_for_stop(pid: u32) -> Result<(), BackendError> {
-    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-    loop {
-        let mut status: libc::c_int = 0;
-        let result = unsafe {
-            libc::waitpid(
-                pid as libc::pid_t,
-                &mut status,
-                libc::WUNTRACED | libc::WNOHANG,
-            )
-        };
-        if result > 0 && libc::WIFSTOPPED(status) {
-            return Ok(());
-        }
-        if result > 0 {
-            return Err(BackendError::Unsupported(
-                "the target exited before it could be observed".into(),
-            ));
-        }
-        if Instant::now() > deadline {
-            let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
-            return Err(BackendError::Unsupported(
-                "the target did not stop for observation within the timeout".into(),
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-}
-
-/// Release the target, and stop tracing it.
-///
-/// The target was stopped by the exec trap of its own `PTRACE_TRACEME`, so
-/// detaching is what lets it run; it then executes with no tracer attached.
-fn resume(pid: u32) -> Result<(), BackendError> {
-    let result = unsafe {
-        libc::ptrace(
-            libc::PTRACE_DETACH,
-            pid as libc::pid_t,
-            std::ptr::null_mut::<libc::c_void>(),
-            std::ptr::null_mut::<libc::c_void>(),
-        )
-    };
-    if result != 0 {
-        return Err(BackendError::Io(std::io::Error::last_os_error()));
-    }
-    Ok(())
 }
 
 /// Have reads from `stream` wait again, after a bounded one.
@@ -445,39 +395,24 @@ fn resolve_relative(pid: u32, dirfd: i32, path: &Path) -> Option<PathBuf> {
 /// Run `target` under observation via the privileged helper, without
 /// confinement. Kept for callers that explicitly opt out of the audit envelope.
 pub fn run_unconfined(target: &Target) -> Result<(Exit, Trace), BackendError> {
-    let mut recorder = Recorder::start()?;
+    let recorder = Recorder::start()?;
 
     let mut command = Command::new(&target.program);
     command.args(&target.args);
     if let Some(cwd) = &target.cwd {
         command.current_dir(cwd);
     }
-    // Safety: single-threaded at this point, and the closure only raises a
-    // signal on itself.
-    unsafe {
-        command.pre_exec(|| {
-            libc::ptrace(
-                libc::PTRACE_TRACEME,
-                0,
-                std::ptr::null_mut::<libc::c_void>(),
-                std::ptr::null_mut::<libc::c_void>(),
-            );
-            Ok(())
-        });
-    }
-
-    let mut child = command.spawn().map_err(BackendError::starting)?;
-    let handle = PidFd::of_child(&mut child).map_err(BackendError::Io)?;
-    let pid = child.id();
-    // An unconfined run has no cgroup of its own to scope to.
-    let released = wait_for_stop(pid)
-        .and_then(|()| recorder.observe(pid, NO_CGROUP))
-        .and_then(|()| resume(pid));
-    if let Err(error) = released {
-        let _ = handle.signal(libc::SIGKILL);
-        let _ = child.wait();
-        return Err(error);
-    }
+    let ((mut child, handle), recorder) = recorder.watch(|meeting| {
+        unsafe {
+            command.pre_exec(move || {
+                meeting.announce(None)?;
+                meeting.keep()
+            })
+        };
+        let mut child = command.spawn().map_err(BackendError::starting)?;
+        let handle = PidFd::of_child(&mut child).map_err(BackendError::Io)?;
+        Ok((child, handle))
+    })?;
     let status = {
         let _following = signals::follow(&handle);
         child.wait().map_err(BackendError::Io)?
@@ -498,6 +433,8 @@ pub fn run_unconfined(target: &Target) -> Result<(Exit, Trace), BackendError> {
 
 #[cfg(test)]
 mod tests {
+    use bailey_common::NO_CGROUP;
+
     use super::*;
     use crate::backend::enforce::EnforceBackend;
     use crate::backend::probe::{HELPER_PATHS, HelperCheck};
@@ -519,13 +456,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_target_whose_observer_fails_is_ended() {
-        let backend = EnforceBackend {
-            stop_before_exec: true,
-            summary: crate::backend::enforce::Summary::Quiet,
-            ..EnforceBackend::default()
-        };
+    fn sleeping() -> (crate::policy::Policy, Target) {
         let target = Target {
             program: "/bin/sleep".into(),
             args: vec!["60".into()],
@@ -539,10 +470,38 @@ mod tests {
                 at: None,
             });
         }
-        let run = backend.spawn(&policy, &target).unwrap();
-        let pid = run.pid();
-        assert!(record(recorder("printf wrong"), run).is_err());
-        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+        (policy, target)
+    }
+
+    #[test]
+    fn a_target_whose_observer_fails_is_not_executed() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut policy, target) = sleeping();
+        policy.home = Some(home.path().into());
+        for isolate in [false, crate::backend::isolation::available()] {
+            let started = Instant::now();
+            let watched = recorder("head -c 12 > /dev/null; printf wrong").watch(|meeting| {
+                let backend = EnforceBackend {
+                    isolate,
+                    meeting: Some(meeting),
+                    summary: crate::backend::enforce::Summary::Quiet,
+                    ..EnforceBackend::default()
+                };
+                let run = backend.spawn(&policy, &target);
+                assert!(run.is_err());
+                run
+            });
+            let error = watched.err().unwrap().to_string();
+            assert!(error.contains("unrecognised acknowledgement"), "{error}");
+            assert!(started.elapsed() < HANDSHAKE_TIMEOUT);
+        }
+    }
+
+    #[test]
+    fn a_run_that_fails_before_its_target_is_watched_says_why() {
+        let watched = recorder("sleep 60")
+            .watch(|_| Err::<(), _>(BackendError::Command("no such thing".into())));
+        assert_eq!(watched.err().unwrap().to_string(), "no such thing");
     }
 
     /// The kernel cuts a path that does not fit its record, and a cut path names
@@ -582,7 +541,12 @@ mod tests {
             sent.display()
         );
         let mut recorder = recorder(&script);
-        recorder.observe(1, NO_CGROUP).unwrap();
+        recorder
+            .observe(Scope {
+                pid: 1,
+                cgroup: NO_CGROUP,
+            })
+            .unwrap();
         let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
         while !sent.exists() {
             assert!(Instant::now() < deadline, "the helper waits for a reader");

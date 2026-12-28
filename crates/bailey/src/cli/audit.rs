@@ -6,20 +6,18 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::backend::audit::{AuditBackend, ObserverChoice};
-use crate::backend::enforce::{Exit, describe_duration};
-use crate::backend::{probe, world};
+use crate::backend::probe;
+use crate::cli::explain::{Explanation, Invocation, Observation, ungranted};
 use crate::cli::flags::{PolicyArgs, WorkspaceArgs, parse_name, parse_timeout};
 use crate::cli::live::{register, unregistered};
-use crate::cli::profile::policy_with_own_storage;
 use crate::event::Observer;
 use crate::hooks::Lifecycle;
 use crate::launch::Launch;
 use crate::launch::firewall::pin_destinations;
 use crate::launch::network::collect_publish_ports;
 use crate::launch::root::refuse_root;
-use crate::launch::target::{split_command, target_dir};
+use crate::launch::target::split_command;
 use crate::policy::Egress;
-use crate::reconcile::{self, Finding, Risk};
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct AuditArgs {
@@ -34,7 +32,7 @@ pub(crate) struct AuditArgs {
     /// Write the recorded access trace to this file as JSON.
     #[arg(long)]
     save_trace: Option<PathBuf>,
-    /// Namespace isolation, which audit cannot use yet and rejects.
+    /// Namespace isolation, which an audit does not use and rejects.
     #[arg(long)]
     isolate: bool,
     /// Run the target with no confinement at all. It will have your full
@@ -60,10 +58,8 @@ pub(crate) fn cmd_audit(args: AuditArgs) -> anyhow::Result<i32> {
     refuse_root()?;
     if args.isolate {
         anyhow::bail!(
-            "`audit` cannot use namespace isolation yet: the recorder needs the \
-             target stopped at exec, and that stop is not inherited across the \
-             fork that puts it in a PID namespace. Audit without `--isolate`, or \
-             enforce with `bailey run`."
+            "an audit does not use namespace isolation, so that its trace names the \
+             paths of the host. `bailey run --explain` records a run with isolation."
         );
     }
     let target = split_command(args.command.clone())?;
@@ -78,7 +74,6 @@ pub(crate) fn cmd_audit(args: AuditArgs) -> anyhow::Result<i32> {
         );
     }
     launch.report_rejected();
-    let target_dir = target_dir(&launch.target.program);
 
     // The target listens on the host itself here, so what a run would publish
     // is a port it means to bind.
@@ -136,8 +131,6 @@ pub(crate) fn cmd_audit(args: AuditArgs) -> anyhow::Result<i32> {
     }
     let backend = AuditBackend {
         unconfined: args.unconfined,
-        // Not defaulted on, unlike `run`: see the check above.
-        isolate: false,
         observer: args.observer,
         timeout: args.timeout,
         claim,
@@ -187,29 +180,15 @@ pub(crate) fn cmd_audit(args: AuditArgs) -> anyhow::Result<i32> {
             Err(error) => unsaved = Some(unwritable(path, &error)),
         }
     }
-    if let Some(path) = args.save_trace.as_ref().filter(|_| unsaved.is_none()) {
-        // Carrying this run's flags across matters more than it looks: generating
-        // against a different policy reconciles the same trace against different
-        // grants, and reports a wildly different set of findings without saying
-        // that is what happened.
-        let flags: String = args
-            .policy
-            .words()
-            .iter()
-            .map(|word| format!(" {}", crate::strings::shell_quoted(word)))
-            .collect();
-        eprintln!("bailey: turn it into a policy with the same policy this run used:");
-        eprintln!(
-            "bailey:   bailey profile generate{flags} --trace {} --target {}",
-            path.display(),
-            target.program.display()
-        );
-    }
 
-    let mut effective = policy_with_own_storage(policy, &target.program);
-    effective.network.bind_ports.extend(&published);
-    let findings = reconcile::reconcile(&trace.events, &effective, &pins, &target_dir);
-    print_findings(&findings, exit);
+    let mut policy = policy.clone();
+    policy.network.bind_ports.extend(&published);
+    let program = &target.program;
+    let ungranted = ungranted(&trace.events, &policy, program, &pins, Observation::Audit);
+    let explanation = Explanation::of(ungranted);
+    let invocation = Invocation::new(&args.policy, Vec::new(), &args.command);
+    let saved = args.save_trace.as_deref().filter(|_| unsaved.is_none());
+    print!("{}", explanation.told("audit", exit, &invocation, saved));
     if trace.observer == Observer::Seccomp {
         eprintln!(
             "bailey: note: recorded with the seccomp fallback observer, which is less \
@@ -220,169 +199,4 @@ pub(crate) fn cmd_audit(args: AuditArgs) -> anyhow::Result<i32> {
         );
     }
     unsaved.map_or(Ok(exit.code), Err)
-}
-
-/// Report what the run touched that the policy does not grant.
-///
-/// The exit status is part of the report. A trace is only evidence about the
-/// work the target actually did, so "nothing ungranted" from a run that failed
-/// says nothing about whether the policy is sufficient: the target may have
-/// stopped long before reaching what it needs.
-fn print_findings(findings: &[Finding], exit: Exit) {
-    if findings.is_empty() {
-        println!("{}", nothing_observed(exit));
-        return;
-    }
-    let exit_code = exit.code;
-    if let Some(timeout) = exit.timed_out {
-        println!(
-            "audit: the run was ended by its timeout of {}, so this trace may stop \
-             short of what it needs",
-            describe_duration(timeout)
-        );
-    } else if exit_code != 0 {
-        println!(
-            "audit: the target exited {exit_code}, so this trace may stop short of what \
-             it needs"
-        );
-        if let Some(hint) = command_not_found_hint(exit_code) {
-            println!("{hint}");
-        }
-    }
-
-    let (denied, open): (Vec<_>, Vec<_>) = findings.iter().partition(|f| f.denied);
-    let (unresolved, known): (Vec<_>, Vec<_>) = open.into_iter().partition(|f| f.unresolved);
-    let (high, low): (Vec<_>, Vec<_>) = known.into_iter().partition(|f| f.risk.is_high());
-
-    println!("audit: {} ungranted access(es) observed", findings.len());
-    if !high.is_empty() {
-        println!("\nHIGH RISK (review before granting):");
-        for finding in high {
-            let reason = match &finding.risk {
-                Risk::High(reason) => reason.as_str(),
-                Risk::Low => "",
-            };
-            println!("  [{:?}] {} ({reason})", finding.kind, describe(finding));
-        }
-    }
-    if !low.is_empty() {
-        println!("\nroutine (safe to grant):");
-        for finding in low {
-            println!("  [{:?}] {}", finding.kind, describe(finding));
-        }
-    }
-    if !denied.is_empty() {
-        println!("\nrefused by a denial or a read-only path in the policy, whatever it grants:");
-        for finding in denied {
-            println!("  [{:?}] {}", finding.kind, describe(finding));
-        }
-    }
-    if !unresolved.is_empty() {
-        println!("\nunresolved (relative paths whose directory could not be read):");
-        for finding in unresolved {
-            println!("  [{:?}] {}", finding.kind, describe(finding));
-        }
-    }
-}
-
-/// What to say when a trace holds nothing the policy does not already grant.
-///
-/// From a run that worked, that is the answer everyone wants. From one that
-/// failed it is close to meaningless, and reads like a clean bill of health,
-/// which is the worst way for this to be wrong.
-fn nothing_observed(exit: Exit) -> String {
-    if let Some(timeout) = exit.timed_out {
-        return format!(
-            "audit: no ungranted access observed before the run was ended by its timeout \
-             of {}. Nothing here says the policy is sufficient.",
-            describe_duration(timeout)
-        );
-    }
-    let exit_code = exit.code;
-    if exit_code == 0 {
-        return "audit: no ungranted access observed".into();
-    }
-    let mut message = format!(
-        "audit: no ungranted access observed, but the target exited {exit_code}, so this \
-         trace is of a run that did not do its work. Nothing here says the policy is \
-         sufficient."
-    );
-    if let Some(hint) = command_not_found_hint(exit_code) {
-        message.push('\n');
-        message.push_str(&hint);
-    }
-    message
-}
-
-/// Explain the status a shell returns for a program it could not find.
-///
-/// The way to get it here is an interpreter: a `#!/usr/bin/env foo` script whose
-/// `foo` lives under the home, which the built `PATH` does not name. Nothing is
-/// recorded for it either, because a program that never looks somewhere never
-/// opens anything there, and the trace can only hold what was opened.
-fn command_not_found_hint(exit_code: i32) -> Option<String> {
-    (exit_code == 127).then(|| {
-        format!(
-            "audit: 127 is what a shell returns for a program it could not find, and \
-             nothing is recorded for a path that was never looked at. The sandbox PATH \
-             is `{}`, so an interpreter installed under your home is not on it. Grant \
-             its directory and pass PATH through, or name it by absolute path.",
-            world::SANDBOX_PATH
-        )
-    })
-}
-
-fn describe(finding: &Finding) -> String {
-    use crate::event::Resource;
-    match &finding.resource {
-        Resource::Path(path) => path.display().to_string(),
-        Resource::Net { host, port } => match host {
-            Some(host) => format!("{host}:{port}"),
-            None => format!("port {port}"),
-        },
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn exited(code: i32) -> Exit {
-        Exit {
-            code,
-            signal: None,
-            timed_out: None,
-        }
-    }
-
-    #[test]
-    fn a_timed_out_audit_does_not_read_as_the_targets_failure() {
-        let ended = Exit {
-            code: 124,
-            signal: None,
-            timed_out: Some(Duration::from_secs(5)),
-        };
-        let said = nothing_observed(ended);
-        assert!(said.contains("timeout of 5s"), "{said}");
-        assert!(!said.contains("exited 124"), "{said}");
-    }
-
-    #[test]
-    fn a_clean_trace_from_a_failed_run_is_not_a_clean_bill_of_health() {
-        let worked = nothing_observed(exited(0));
-        assert_eq!(worked, "audit: no ungranted access observed");
-
-        let failed = nothing_observed(exited(1));
-        assert!(failed.contains("did not do its work"), "{failed}");
-        assert!(
-            !failed.contains("127 is what a shell returns"),
-            "the interpreter hint belongs to 127 alone: {failed}"
-        );
-
-        // The case that prompted this: a `#!/usr/bin/env node` script whose node
-        // is installed under the home, so nothing is ever opened to record.
-        let missing = nothing_observed(exited(127));
-        assert!(missing.contains("did not do its work"), "{missing}");
-        assert!(missing.contains(world::SANDBOX_PATH), "{missing}");
-    }
 }

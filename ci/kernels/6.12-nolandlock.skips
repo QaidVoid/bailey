@@ -92,3 +92,10 @@ skip_log::the_skip_log_receives_distinct_variant_keys[first] # the canary runs, 
 skip_log::the_skip_log_receives_distinct_variant_keys[second] # the canary runs, so both keys are expected
 workspace::execute_is_not_implied # nothing refuses execution without Landlock
 workspace::refused_when_tmpfs_lacks_user_attributes # this kernel's tmpfs holds user attributes
+explain::a_directory_that_was_missing_is_granted_whole[audit] # Landlock unavailable
+explain::a_file_that_is_to_be_created_is_granted_by_its_directory[audit] # Landlock unavailable
+explain::what_a_careful_user_would_judge_is_not_in_the_command[audit] # Landlock unavailable
+explain::a_directory_that_holds_what_was_left_out_is_not_granted[audit] # Landlock unavailable
+explain::a_link_is_judged_by_where_it_leads[audit] # Landlock unavailable
+explain::what_an_audit_does_not_provide_is_said # Landlock unavailable
+docs::the_audit_guide_works # Landlock unavailable

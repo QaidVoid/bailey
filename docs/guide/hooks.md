@@ -59,11 +59,11 @@ explanation rather than rejected:
 ```
 bailey: warning: `hooks.on_violation` in ./bailey.toml is ignored; it was
 removed because Landlock denies silently and no signal reaches bailey to
-trigger it. Use `bailey audit` to see what a program wanted.
+trigger it. Use `bailey run --explain` to see what a program wanted.
 ```
 
 For the question the hook was there to answer, "what is this program trying to
-reach", [`bailey audit`](/guide/audit) answers it more completely and works
+reach", [`bailey run --explain`](/guide/audit) answers it more completely and works
 today.
 
 ## Exit status

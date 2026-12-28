@@ -295,14 +295,6 @@ fn a_target_that_ends_before_its_timeout_is_unaffected() {
 }
 
 #[test]
-fn a_target_cannot_be_held_under_isolation() {
-    let mut backend = backend(true);
-    backend.stop_before_exec = true;
-    let error = backend.spawn(&policy(None), &shell("exit 0")).err();
-    assert!(error.unwrap().to_string().contains("cannot be held"));
-}
-
-#[test]
 fn a_caller_that_ignores_child_exits_still_gets_the_status() {
     let dir = tempfile::tempdir().unwrap();
     for isolate in modes() {

@@ -26,15 +26,18 @@ Check that the layer you expected is listed. Each is labelled with the walk that
 found it, `target` or `working dir`, which is usually enough to explain a config
 that did not apply.
 
-Then find out what it wanted:
+Then run it again and let bailey say what the policy did not grant it:
 
 ```sh
-bailey audit --save-trace trace.json ./program
+bailey run --explain ./program
 ```
 
-Without any observer installed (no helper, and a kernel older than the
-seccomp fallback needs), `strace -f -e trace=file ./program` outside the
-sandbox gives you a rougher version of the same answer.
+The output ends with the command that grants it. See
+[auditing a program](/guide/audit).
+
+Without any observer (no helper, and a kernel older than the seccomp fallback
+needs), `strace -f -e trace=file ./program` outside the sandbox gives you a
+rougher version of the same answer.
 
 ## Something that exists says "No such file or directory"
 
@@ -93,9 +96,8 @@ The [toolchain profiles](/guide/profiles#toolchains) do this for the common vers
 managers, so `--profile mise` is enough here. `path` is better than passing your own
 `PATH` through, which would name directories the policy does not grant.
 
-Note that `bailey audit` cannot help you find this one: a program that never
-looks somewhere opens nothing there, so there is nothing to record. The audit
-says so when the target exits 127.
+Neither `--explain` nor `bailey audit` can help you find this one: a program that
+never looks somewhere opens nothing there, so there is nothing to record.
 
 ## A `bailey.toml` next to the program is ignored
 
@@ -168,15 +170,16 @@ remedy:
   served by your uid: the manager bailey would ask is not the caller's own, and
   nothing is sent to one it cannot prove is.
 
-## Relative paths fail under `--isolate`
+## Relative paths fail
 
 ```
 cat: ./file.txt: No such file or directory
 ```
 
-The target keeps the directory you invoked it from, but under `--isolate` that
-directory only exists inside the sandbox if the policy grants it. Where it does
-not, the run says so and starts in the private home instead:
+The target keeps the directory you invoked it from, but under isolation that
+directory only exists inside the sandbox if the policy grants it, or something
+beneath it. Where it does not, the run says so and starts in the private home
+instead:
 
 ```
 bailey: warning: the target cannot see the current directory, so it starts in its
@@ -184,7 +187,8 @@ private home, /home/you/.local/share/bailey/tool/home. Pass `--allow-read .` to 
 directory, and `--allow-write .` to let it change files there.
 ```
 
-Grant the directory, and the relative path resolves.
+Grant the directory, and the relative path resolves. If only a part of the directory
+is granted, the target starts there and sees that part alone. The run says that too.
 
 ## The audit helper will not start
 

@@ -5,11 +5,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::backend::Target;
+use crate::backend::audit::{ObserverChoice, record};
 use crate::backend::enforce::{EnforceBackend, Outcome, Summary};
 use crate::backend::isolation;
 use crate::backend::report::RunReport;
+use crate::event::Trace;
 use crate::hooks::Lifecycle;
 use crate::launch::Launch;
+use crate::launch::firewall::Pin;
 use crate::launch::network::{Prepared, prepare_network, proxy_guard_limit};
 use crate::launch::status;
 use crate::policy::Policy;
@@ -25,6 +28,8 @@ pub(crate) struct Options {
     /// Writable paths granted on the caller's behalf.
     pub implicit_write: Vec<PathBuf>,
     pub claim: Option<Arc<Claim>>,
+    /// Whether what the target accesses is recorded.
+    pub is_observed: bool,
 }
 
 /// How a run ended.
@@ -35,7 +40,15 @@ pub(crate) enum Ended {
     Here {
         outcome: Outcome,
         report: Box<RunReport>,
+        /// What the target accessed, where it was observed.
+        observed: Option<Box<Observed>>,
     },
+}
+
+/// What was recorded of a run, and the addresses its policy names stood for.
+pub(crate) struct Observed {
+    pub trace: Trace,
+    pub pins: Vec<Pin>,
 }
 
 impl Ended {
@@ -96,9 +109,22 @@ fn within(
         claim: options.claim,
         ..ground.backend
     };
+    if options.is_observed {
+        let pins = backend.pins.clone();
+        let recorded = record(ObserverChoice::Auto, backend, policy, target, |_| {})?;
+        return Ok(Ended::Here {
+            outcome: recorded.outcome,
+            report: Box::new(recorded.report),
+            observed: Some(Box::new(Observed {
+                trace: recorded.trace,
+                pins,
+            })),
+        });
+    }
     let mut run = backend.spawn(policy, target)?;
     Ok(Ended::Here {
         outcome: run.wait()?,
         report: Box::new(run.report().clone()),
+        observed: None,
     })
 }

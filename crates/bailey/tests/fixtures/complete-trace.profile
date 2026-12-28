@@ -3,7 +3,6 @@
 # than you want.
 [filesystem]
 read = ["/opt/app/share", "/srv/app/config.toml"]
-write = ["/var/tmp/app/out.log"]
 execute = ["/opt/tool/bin/run"]
 
 [network]

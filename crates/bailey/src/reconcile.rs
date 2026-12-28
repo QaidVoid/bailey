@@ -14,13 +14,14 @@
 //! them, since a profile that applies nothing is free and a live one derived
 //! from a single run is a gamble.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeSet, VecDeque};
 use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 
 use crate::backend::world;
 use crate::event::{AccessEvent, AccessKind, Resolution, Resource, Usage};
 use crate::policy::{Access, DenyRule, Destination, Egress, Policy, ResourceLimits};
+use crate::proposal::{Grants, Host, Proposal, Withheld};
 
 /// The risk assigned to an ungranted access.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,12 +58,13 @@ pub struct Finding {
 }
 
 /// Diff `trace` against `policy` and return the ungranted accesses, classified
-/// by risk. Findings are deduplicated and sorted for a stable presentation.
+/// by risk, for which the directories in `own` are the user's to grant. Findings
+/// are deduplicated and sorted for a stable presentation.
 pub(crate) fn reconcile(
     trace: &[AccessEvent],
     policy: &Policy,
     pins: &[crate::launch::firewall::Pin],
-    target_dir: &Path,
+    own: &[PathBuf],
 ) -> Vec<Finding> {
     let mut seen = BTreeSet::new();
     let mut findings = Vec::new();
@@ -78,7 +80,7 @@ pub(crate) fn reconcile(
         findings.push(Finding {
             kind: event.kind,
             resource: event.resource.clone(),
-            risk: classify(&event.resource, target_dir),
+            risk: classify(event.kind, &event.resource, own),
             unresolved: event.resolution == Resolution::Unresolved,
             denied: fs_denied(event, policy),
         });
@@ -103,72 +105,43 @@ pub fn generate_profile(findings: &[Finding]) -> (String, Vec<String>) {
 }
 
 fn generate_profile_under_home(findings: &[Finding], home: Option<&Path>) -> (String, Vec<String>) {
-    let mut read = BTreeSet::new();
-    let mut write = BTreeSet::new();
-    let mut execute = BTreeSet::new();
-    let mut connects = BTreeSet::new();
-    let mut bind_ports = BTreeSet::new();
-    let mut withheld = Vec::new();
+    let exists = &|path: &Path| path.symlink_metadata().is_ok();
+    let host = Host {
+        home,
+        exists,
+        secret_in: &secret_in,
+        judged: BTreeSet::new(),
+    };
+    generate_profile_on(findings, &host)
+}
 
-    let mut skipped_terminal = false;
-    for finding in findings {
-        // A relative path that could not be resolved names nothing in
-        // particular, so granting it would be guesswork.
-        if finding.unresolved || finding.denied {
-            continue;
-        }
-        // A pseudo-terminal is named per session: `/dev/pts/9` today is a
-        // different number tomorrow, so a policy naming one is stale as soon as
-        // the terminal closes. The sandbox provides the terminal it was started
-        // from, so nothing needs to grant it. Findings still report the access;
-        // it is only generating a grant from one that makes no sense.
-        if let Resource::Path(path) = &finding.resource
-            && path.starts_with("/dev/pts")
-        {
-            skipped_terminal = true;
-            continue;
-        }
-        // The never tier sits above every flag: no risk class, no include
-        // switch, and no amount of coalescing arrives at one of these.
-        if let Resource::Path(path) = &finding.resource
-            && never_generated_under_home(path, home)
-        {
-            withheld.push(display(path));
-            continue;
-        }
-        match (&finding.kind, &finding.resource) {
-            (AccessKind::Read, Resource::Path(path)) => {
-                read.insert(display(path));
-            }
-            (AccessKind::Write, Resource::Path(path)) => {
-                write.insert(display(path));
-            }
-            (AccessKind::Execute, Resource::Path(path)) => {
-                execute.insert(display(path));
-            }
-            // DNS belongs to the resolver, and the config refuses an egress
-            // rule for port 53.
-            (AccessKind::Connect, Resource::Net { port: 53, .. }) => {}
-            // A mapped address leaves as an IPv4 packet, so the rule names
-            // its IPv4 form.
-            (AccessKind::Connect, Resource::Net { host, port }) => {
-                let addr = host.as_deref().and_then(|host| host.parse::<IpAddr>().ok());
-                connects.insert((addr.map(|addr| addr.to_canonical()), *port));
-            }
-            (AccessKind::Bind, Resource::Net { port, .. }) => {
-                bind_ports.insert(*port);
-            }
-            _ => {}
-        }
-    }
+fn generate_profile_on(findings: &[Finding], host: &Host) -> (String, Vec<String>) {
+    let Proposal {
+        read,
+        write,
+        execute,
+        connects,
+        bind_ports,
+        withheld,
+        uses_terminal,
+    } = Proposal::of(findings, host);
+    let withheld = withheld
+        .into_iter()
+        .map(|(path, reason)| match reason {
+            Withheld::Never => display(&path),
+            reason => format!("{} ({reason})", path.display()),
+        })
+        .collect();
 
     // A program that was executed from outside the sandbox `PATH` cannot be found
     // by name, and the environment is not otherwise generated: nothing in a trace
     // implies a variable. An execution is the exception, because the trace says
     // exactly where the thing that ran was.
     let interpreter_dirs: BTreeSet<String> = execute
-        .iter()
-        .filter_map(|path| Path::new(path).parent())
+        .paths
+        .values()
+        .flatten()
+        .filter_map(|path| path.parent())
         .filter(|dir| {
             !world::SANDBOX_PATH
                 .split(':')
@@ -178,24 +151,31 @@ fn generate_profile_under_home(findings: &[Finding], home: Option<&Path>) -> (St
         .filter(|dir| !dir.contains(':'))
         .collect();
 
-    let (read, read_coalesced) = coalesce(read, home);
-    let (write, write_coalesced) = coalesce(write, home);
-    let (execute, execute_coalesced) = coalesce(execute, home);
-
     let mut out = String::new();
-    if read_coalesced || write_coalesced || execute_coalesced {
+    if [&read, &write, &execute]
+        .iter()
+        .any(|grants| grants.is_merged)
+    {
         out.push_str("# Directories, where many files under one were used: a grant per file\n");
         out.push_str("# is unreadable, and these are hierarchies. Narrow any that are wider\n");
         out.push_str("# than you want.\n");
     }
-    if skipped_terminal {
+    if uses_terminal {
         out.push_str("# The terminal is not granted: a pty is named per session, and the\n");
         out.push_str("# sandbox provides the one it was started from.\n");
     }
+    let created = write.created(host.exists);
+    if !created.is_empty() {
+        out.push_str("# Directories to write to, since these files did not exist to be granted:\n");
+        for path in created {
+            out.push_str(&format!("#   {}\n", crate::strings::quoted(&display(path))));
+        }
+    }
+    let list = |grants: &Grants| grants.paths.keys().map(|path| display(path)).collect();
     out.push_str("[filesystem]\n");
-    out.push_str(&toml_string_array("read", &read));
-    out.push_str(&toml_string_array("write", &write));
-    out.push_str(&toml_string_array("execute", &execute));
+    out.push_str(&toml_string_array("read", &list(&read)));
+    out.push_str(&toml_string_array("write", &list(&write)));
+    out.push_str(&toml_string_array("execute", &list(&execute)));
 
     if !connects.is_empty() || !bind_ports.is_empty() {
         out.push_str("\n[network]\n");
@@ -220,78 +200,6 @@ fn generate_profile_under_home(findings: &[Finding], home: Option<&Path>) -> (St
     }
 
     (out, withheld)
-}
-
-/// How many entries a directory needs before a grant names it rather than them.
-const COALESCE_AT: usize = 3;
-
-/// Replace many paths under one directory with the directory itself.
-///
-/// A trace of a real program is thousands of files: one run of a coding agent
-/// read 1,760, of which 192 sat in a single directory of syntax definitions. A
-/// grant per file is unreadable, and a policy nobody reads gets replaced by
-/// something far wider. Bailey's grants are hierarchies, so the useful answer is
-/// the directory.
-///
-/// This grants more than was observed, which is the trade: wide enough to read,
-/// narrow enough to mean something. It stops where a directory has fewer than
-/// [`COALESCE_AT`] entries, which is what keeps it from walking up to the home.
-fn coalesce(paths: BTreeSet<String>, home: Option<&Path>) -> (BTreeSet<String>, bool) {
-    let mut current: BTreeSet<PathBuf> = paths.iter().map(PathBuf::from).collect();
-    let mut coalesced = false;
-
-    loop {
-        let mut by_parent: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
-        for path in &current {
-            match path.parent() {
-                Some(parent) => by_parent
-                    .entry(parent.to_path_buf())
-                    .or_default()
-                    .push(path.clone()),
-                None => {
-                    by_parent.entry(path.clone()).or_default();
-                }
-            }
-        }
-
-        let mut next = BTreeSet::new();
-        let mut changed = false;
-        for (parent, children) in by_parent {
-            if children.len() >= COALESCE_AT && may_name(&parent, home) {
-                next.insert(parent);
-                changed = true;
-            } else {
-                next.extend(children);
-            }
-        }
-
-        coalesced |= changed;
-        if !changed {
-            // A path already covered by a directory in the set adds nothing.
-            return (
-                next.iter()
-                    .filter(|path| !path.ancestors().skip(1).any(|dir| next.contains(dir)))
-                    .map(|path| path.display().to_string())
-                    .collect(),
-                coalesced,
-            );
-        }
-        current = next;
-    }
-}
-
-/// Whether a directory is specific enough to name in a grant.
-///
-/// The home directory and anything above it are never the answer: a grant on the
-/// home is the thing this tool exists to avoid, and arriving at one by
-/// accumulation would be the worst way to get there. [`never_generated`] is the
-/// same rule the findings filter applies, so a direct finding and a merged one
-/// cannot disagree.
-fn may_name(dir: &Path, home: Option<&Path>) -> bool {
-    if dir.components().count() < 3 {
-        return false;
-    }
-    !never_generated_under_home(dir, home)
 }
 
 /// A MiB in bytes, the unit the suggestion speaks in.
@@ -471,22 +379,75 @@ fn fs_granted(policy: &Policy, path: &Path, access: Access) -> bool {
         .any(|(rule_path, rule_access)| rule_access.contains(access) && path.starts_with(rule_path))
 }
 
-fn classify(resource: &Resource, target_dir: &Path) -> Risk {
-    match resource {
-        Resource::Net { .. } => Risk::High("network egress".into()),
-        Resource::Path(path) => {
-            if is_credential_path(path) {
-                Risk::High("credential or secret path".into())
-            } else if is_system_path(path) || path.starts_with(target_dir) {
-                Risk::Low
-            } else {
-                Risk::High("access outside the target directory".into())
-            }
+/// Where `path` leads, which is what a grant of it covers. A file that does not
+/// exist is one in the directory it would be created in.
+pub(crate) fn followed(path: &Path) -> PathBuf {
+    let is_of_a_process = ["/proc", "/dev"].iter().any(|root| path.starts_with(root));
+    if path.is_relative() || is_of_a_process {
+        return path.to_path_buf();
+    }
+    let created = || {
+        let dir = path.parent()?.canonicalize().ok()?;
+        Some(dir.join(path.file_name()?))
+    };
+    let real = path.canonicalize().ok().or_else(created);
+    real.unwrap_or_else(|| path.to_path_buf())
+}
+
+fn classify(kind: AccessKind, resource: &Resource, own: &[PathBuf]) -> Risk {
+    let path = match resource {
+        Resource::Net { .. } if kind == AccessKind::Bind => {
+            return Risk::High("listens on a port".into());
         }
+        Resource::Net { .. } => return Risk::High("network egress".into()),
+        Resource::Path(path) => path,
+    };
+    let real = followed(path);
+    match (classify_path(kind, path, own), &real != path) {
+        (Risk::Low, true) => match classify_path(kind, &real, own) {
+            Risk::High(reason) => Risk::High(format!("leads to `{}`, {reason}", real.display())),
+            Risk::Low => Risk::Low,
+        },
+        (risk, _) => risk,
     }
 }
 
-fn is_system_path(path: &Path) -> bool {
+fn classify_path(kind: AccessKind, path: &Path, own: &[PathBuf]) -> Risk {
+    let high = |reason: &str| Risk::High(reason.into());
+    if is_credential_path(path) {
+        high("credential or secret path")
+    } else if own.iter().any(|dir| path.starts_with(dir)) {
+        match secret_in(path) {
+            Some(secret) => high(&format!("holds `{secret}`")),
+            None => Risk::Low,
+        }
+    } else if !is_system_path(path) {
+        high("outside the program's directory and the current one")
+    } else if kind == AccessKind::Write && !path.starts_with("/dev") {
+        high("changes the system")
+    } else {
+        Risk::Low
+    }
+}
+
+/// The directories whose content is the user's to grant to `target`: the one it
+/// is in, and the current one, unless they are far wider than that.
+pub(crate) fn own_directories(target: &Path) -> Vec<PathBuf> {
+    const SHARED: &[&str] = &["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc"];
+    let program = crate::launch::target::target_dir(target);
+    let is_shared = SHARED.iter().any(|root| program.starts_with(root));
+    let program = (!is_shared).then_some(program);
+    let own = program.into_iter().chain(std::env::current_dir().ok());
+    let mut own: Vec<PathBuf> = own
+        .filter(|dir| dir.components().count() >= 3 && !never_generated(dir))
+        .flat_map(|dir| [followed(&dir), dir])
+        .collect();
+    own.sort();
+    own.dedup();
+    own
+}
+
+pub(crate) fn is_system_path(path: &Path) -> bool {
     const SYSTEM_ROOTS: &[&str] = &[
         "/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc", "/proc", "/sys", "/dev", "/run", "/opt",
         "/var",
@@ -511,6 +472,8 @@ const SECRET_NAMES: &[&str] = &[
     ".npmrc",
     ".pypirc",
     "credentials.toml",
+    ".env",
+    ".env.local",
     "id_rsa",
     "id_ed25519",
 ];
@@ -532,7 +495,7 @@ pub fn never_generated(path: &Path) -> bool {
     never_generated_under_home(path, home.as_deref())
 }
 
-fn never_generated_under_home(path: &Path, home: Option<&Path>) -> bool {
+pub(crate) fn never_generated_under_home(path: &Path, home: Option<&Path>) -> bool {
     // The tier judges the path the way the kernel resolves it, so a
     // lexical `..` cannot name a longer spelling to dodge the rule with.
     let path = &normalise(path);
@@ -581,6 +544,36 @@ fn is_credential_path(path: &Path) -> bool {
     path.file_name()
         .map(|name| SECRET_NAMES.contains(&name.to_string_lossy().as_ref()))
         .unwrap_or(false)
+}
+
+/// How many entries of a directory are looked at for a secret.
+const SEARCHED: usize = 2000;
+
+/// A secret in the directory `dir`, named from there. The search is by depth
+/// and ends after [`SEARCHED`] entries.
+pub(crate) fn secret_in(dir: &Path) -> Option<String> {
+    let mut names = SECRET_COMPONENTS.iter().chain(SECRET_NAMES);
+    if let Some(name) = names.find(|name| dir.join(name).symlink_metadata().is_ok()) {
+        return Some((*name).to_owned());
+    }
+    let mut searched = 0;
+    let mut waiting = VecDeque::from([dir.to_path_buf()]);
+    while let Some(next) = waiting.pop_front() {
+        for entry in std::fs::read_dir(next).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if is_credential_path(&path) {
+                return path.strip_prefix(dir).ok().map(display);
+            }
+            searched += 1;
+            if searched == SEARCHED {
+                return None;
+            }
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                waiting.push_back(path);
+            }
+        }
+    }
+    None
 }
 
 fn display(path: &Path) -> String {
@@ -637,6 +630,18 @@ mod tests {
     use crate::policy::{DenyRule, Destination, EgressRule, FsRule, Protocol};
     use std::path::PathBuf;
 
+    /// The profile for `findings` where everything they name exists, and no
+    /// directory holds a secret.
+    fn profile_of(findings: &[Finding], home: Option<&Path>) -> (String, Vec<String>) {
+        let host = Host {
+            home,
+            exists: &|_| true,
+            secret_in: &|_| None,
+            judged: BTreeSet::new(),
+        };
+        generate_profile_on(findings, &host)
+    }
+
     fn event(kind: AccessKind, path: &str) -> AccessEvent {
         AccessEvent {
             kind,
@@ -674,10 +679,10 @@ mod tests {
             event(AccessKind::Read, "/srv/data/keep/file"),
             event(AccessKind::Write, "/srv/data/keep/file"),
         ];
-        let findings = reconcile(&trace, &policy, &[], Path::new("/usr/bin"));
+        let findings = reconcile(&trace, &policy, &[], &["/usr/bin".into()]);
         assert_eq!(findings.len(), 2, "{findings:?}");
         assert!(findings.iter().all(|finding| finding.denied));
-        let (profile, _) = generate_profile_under_home(&findings, None);
+        let (profile, _) = profile_of(&findings, None);
         assert!(!profile.contains("/srv"), "{profile}");
     }
 
@@ -690,7 +695,7 @@ mod tests {
             unresolved: false,
             denied: false,
         }];
-        let (profile, _) = generate_profile_under_home(&findings, None);
+        let (profile, _) = profile_of(&findings, None);
         let parsed: toml::Table = profile.parse().expect(&profile);
         let path = parsed["env"]["path"][0].as_str().unwrap();
         assert!(path.contains("/srv/the \"local\" tools"), "{path}");
@@ -724,7 +729,7 @@ mod tests {
             unresolved: false,
             denied: false,
         }];
-        let (profile, withheld) = generate_profile_under_home(&findings, Some(home));
+        let (profile, withheld) = profile_of(&findings, Some(home));
         assert!(
             !profile.contains("/home/user"),
             "the path normalises to the home, which is never granted: {profile}"
@@ -741,7 +746,7 @@ mod tests {
             at: None,
         });
         let trace = [event(AccessKind::Read, "/game/data.pak")];
-        let findings = reconcile(&trace, &policy, &[], Path::new("/game"));
+        let findings = reconcile(&trace, &policy, &[], &["/game".into()]);
         assert!(findings.is_empty());
     }
 
@@ -752,7 +757,7 @@ mod tests {
             event(AccessKind::Read, "/game/data.pak"),
             event(AccessKind::Read, "/game/data.pak"),
         ];
-        let findings = reconcile(&trace, &policy, &[], Path::new("/game"));
+        let findings = reconcile(&trace, &policy, &[], &["/game".into()]);
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].risk, Risk::Low);
     }
@@ -761,7 +766,7 @@ mod tests {
     fn credential_read_is_high_risk() {
         let policy = Policy::default();
         let trace = [event(AccessKind::Read, "/home/user/.ssh/id_rsa")];
-        let findings = reconcile(&trace, &policy, &[], Path::new("/game"));
+        let findings = reconcile(&trace, &policy, &[], &["/game".into()]);
         assert_eq!(findings.len(), 1);
         assert!(findings[0].risk.is_high());
     }
@@ -770,7 +775,7 @@ mod tests {
     fn egress_is_high_risk() {
         let policy = Policy::default();
         let trace = [net_event(AccessKind::Connect, 443)];
-        let findings = reconcile(&trace, &policy, &[], Path::new("/game"));
+        let findings = reconcile(&trace, &policy, &[], &["/game".into()]);
         assert_eq!(findings.len(), 1);
         assert!(findings[0].risk.is_high());
     }
@@ -784,7 +789,7 @@ mod tests {
             unresolved: false,
             denied: false,
         }];
-        let (profile, withheld) = generate_profile_under_home(&findings, None);
+        let (profile, withheld) = profile_of(&findings, None);
         assert!(profile.contains("read = [\"/game/data.pak\"]"));
         assert!(!profile.contains("egress"));
         assert!(withheld.is_empty());
@@ -803,7 +808,7 @@ mod tests {
             unresolved: false,
             denied: false,
         }];
-        let (profile, _) = generate_profile_under_home(&findings, None);
+        let (profile, _) = profile_of(&findings, None);
         let parsed: toml::Table =
             toml::from_str(&profile).expect("a generated profile always parses as TOML");
         let granted = parsed
@@ -839,7 +844,7 @@ mod tests {
                 denied: false,
             })
             .collect();
-        let (profile, withheld) = generate_profile_under_home(&findings, Some(home));
+        let (profile, withheld) = profile_of(&findings, Some(home));
         for path in paths {
             assert!(
                 !profile.contains(path),
@@ -861,7 +866,7 @@ mod tests {
             unresolved: false,
             denied: false,
         }];
-        let (profile, withheld) = generate_profile_under_home(&findings, Some(home));
+        let (profile, withheld) = profile_of(&findings, Some(home));
         assert!(profile.contains("/game/data.pak"));
         assert!(withheld.is_empty());
     }
@@ -884,7 +889,7 @@ mod tests {
                 denied: false,
             })
             .collect();
-        let (profile, _) = generate_profile_under_home(&findings, Some(home));
+        let (profile, _) = profile_of(&findings, Some(home));
         for leaf in ["a", "b", "c"] {
             assert!(
                 profile.contains(&format!("/users/tester/.config/{leaf}")),
@@ -1010,7 +1015,7 @@ mod tests {
     }
 
     fn findings_for(events: &[AccessEvent], policy: &Policy, pins: &[Pin]) -> Vec<Finding> {
-        reconcile(events, policy, pins, Path::new("/game"))
+        reconcile(events, policy, pins, &["/game".into()])
     }
 
     /// An address rule is bounded by the address it names, not just the port.
@@ -1506,7 +1511,7 @@ mod tests {
             connect_finding(Some("1.2.3.4"), 443),
             connect_finding(Some("5.6.7.8"), 443),
         ];
-        let (profile, _) = generate_profile_under_home(&findings, None);
+        let (profile, _) = profile_of(&findings, None);
         assert_eq!(
             egress_line(&profile),
             Some(
@@ -1527,7 +1532,7 @@ mod tests {
             connect_finding(Some("9.9.9.9"), 443),
             connect_finding(None, 443),
         ];
-        let (profile, _) = generate_profile_under_home(&findings, None);
+        let (profile, _) = profile_of(&findings, None);
         assert_eq!(
             egress_line(&profile),
             Some(
@@ -1546,7 +1551,7 @@ mod tests {
             connect_finding(Some("1.2.3.4"), 443),
             connect_finding(Some("2001:0db8::1"), 443),
         ];
-        let (profile, _) = generate_profile_under_home(&findings, None);
+        let (profile, _) = profile_of(&findings, None);
         assert_eq!(
             egress_line(&profile),
             Some(
@@ -1562,7 +1567,7 @@ mod tests {
     #[test]
     fn a_mapped_host_is_written_as_ipv4() {
         let findings = [connect_finding(Some("::ffff:1.2.3.4"), 443)];
-        let (profile, _) = generate_profile_under_home(&findings, None);
+        let (profile, _) = profile_of(&findings, None);
         assert_eq!(
             egress_line(&profile),
             Some("egress_allow = [{ host = \"1.2.3.4\", port = 443 }]"),
@@ -1578,7 +1583,7 @@ mod tests {
             connect_finding(None, 443),
             connect_finding(Some("example.com"), 8443),
         ];
-        let (profile, _) = generate_profile_under_home(&findings, None);
+        let (profile, _) = profile_of(&findings, None);
         assert_eq!(
             egress_line(&profile),
             Some("egress_allow = [{ host = \"*\", port = 443 }, { host = \"*\", port = 8443 }]"),
@@ -1592,7 +1597,7 @@ mod tests {
     fn a_hostile_host_is_not_emitted() {
         let hostile = "1.2.3.4\", port = 1 }]\n[hooks]\npre_launch = [\"id\"]\n#";
         let findings = [connect_finding(Some(hostile), 443)];
-        let (profile, _) = generate_profile_under_home(&findings, None);
+        let (profile, _) = profile_of(&findings, None);
         let parsed: toml::Table =
             toml::from_str(&profile).expect("a generated profile always parses as TOML");
         assert!(parsed.get("hooks").is_none(), "{profile}");
@@ -1606,7 +1611,7 @@ mod tests {
     #[test]
     fn the_fallback_comment_precedes_egress_allow() {
         let findings = [connect_finding(Some("1.2.3.4"), 443)];
-        let (profile, _) = generate_profile_under_home(&findings, None);
+        let (profile, _) = profile_of(&findings, None);
         let expected = format!("egress = \"allow\"\n{FALLBACK}egress_allow = [");
         assert!(profile.contains(&expected), "{profile}");
     }
@@ -1616,7 +1621,7 @@ mod tests {
     #[test]
     fn a_dns_connect_generates_no_network_section() {
         let findings = [connect_finding(Some("9.9.9.9"), 53)];
-        let (profile, _) = generate_profile_under_home(&findings, None);
+        let (profile, _) = profile_of(&findings, None);
         assert!(!profile.contains("[network]"), "{profile}");
         assert!(!profile.contains("egress"), "{profile}");
         assert!(!profile.contains(FALLBACK), "{profile}");
@@ -1636,7 +1641,7 @@ mod tests {
             unresolved: false,
             denied: false,
         }];
-        let (profile, _) = generate_profile_under_home(&findings, None);
+        let (profile, _) = profile_of(&findings, None);
         assert!(profile.contains("bind_ports = [8080]"), "{profile}");
         assert!(!profile.contains(FALLBACK), "{profile}");
     }

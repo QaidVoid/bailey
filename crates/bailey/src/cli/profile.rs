@@ -1,16 +1,15 @@
 //! `bailey profile`.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use clap::Subcommand;
 
-use crate::backend::world::World;
+use crate::cli::explain::{Observation, ungranted};
 use crate::cli::flags::PolicyArgs;
 use crate::event::{Observer, Trace};
 use crate::launch::firewall::pin_destinations;
-use crate::launch::target::{absolute, resolve_target, target_dir};
+use crate::launch::target::{absolute, resolve_target};
 use crate::launch::{Launch, bare};
-use crate::policy::Access;
 use crate::profiles;
 use crate::reconcile::{self, Finding};
 
@@ -79,33 +78,6 @@ pub(crate) fn cmd_profile(args: ProfileArgs) -> anyhow::Result<i32> {
     }
 }
 
-/// The policy as it stood at run time, including what the sandbox provides on
-/// its own.
-///
-/// The private home and the terminal are provided by the backend rather than
-/// written in anyone's config, so a plain reconciliation reports a program
-/// reading its own settings, or writing to its own terminal, as ungranted
-/// access. Every audited program does that, and a findings list full of what the
-/// sandbox itself handed over is one nobody reads. The terminal matters twice
-/// over: a generated profile would name this session's pty, which is a different
-/// number tomorrow.
-pub(crate) fn policy_with_own_storage(
-    policy: &crate::policy::Policy,
-    target: &Path,
-) -> crate::policy::Policy {
-    let mut effective = policy.clone();
-    // Audit does not isolate, so the home the target used is the host one.
-    let world = World::derive(target, policy, false);
-    for path in world.home_host.into_iter().chain(world.terminal) {
-        effective.filesystem.push(crate::policy::FsRule {
-            path,
-            access: Access::READ | Access::WRITE,
-            at: None,
-        });
-    }
-    effective
-}
-
 fn cmd_profile_generate(args: GenerateArgs) -> anyhow::Result<i32> {
     let text = std::fs::read_to_string(&args.trace)?;
     let trace: Trace = serde_json::from_str(&text).map_err(|err| {
@@ -126,14 +98,17 @@ fn cmd_profile_generate(args: GenerateArgs) -> anyhow::Result<i32> {
     }
 
     let target = resolve_target(args.target.as_os_str()).unwrap_or_else(|_| absolute(&args.target));
-    let target_dir = target_dir(&target);
     let Launch { target, policy, .. } = Launch::of(bare(target), &args.policy, None)?;
 
-    let mut effective = policy_with_own_storage(&policy, &target.program);
-    let published = &policy.network.publish_ports;
-    effective.network.bind_ports.extend(published);
-    let pins = pin_destinations(&effective)?;
-    let findings = reconcile::reconcile(&trace.events, &effective, &pins, &target_dir);
+    let pins = pin_destinations(&policy)?;
+    let findings = ungranted(
+        &trace.events,
+        &policy,
+        &target.program,
+        &pins,
+        Observation::Audit,
+    )
+    .findings;
 
     // Counted apart from the high-risk ones. A finding whose path could not be
     // resolved is dropped whatever the flags say, so folding it into the
@@ -197,6 +172,7 @@ fn cmd_profile_generate(args: GenerateArgs) -> anyhow::Result<i32> {
         .policy
         .words()
         .iter()
+        .flatten()
         .map(|word| crate::strings::shell_quoted(word))
         .collect();
     if !base.is_empty() {

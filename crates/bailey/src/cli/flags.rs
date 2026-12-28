@@ -33,14 +33,18 @@ impl PolicyArgs {
         Ok(grants.into_iter().chain(self.network.layers()).collect())
     }
 
-    /// These flags as words of a command line that repeats them.
-    pub(crate) fn words(&self) -> Vec<String> {
+    /// These flags as words of a command line that repeats them. `None` where
+    /// one is not UTF-8.
+    pub(crate) fn words(&self) -> Option<Vec<String>> {
         let grants = &self.quick_grants;
         let network = &self.network;
         let ports = |ports: &[u16]| ports.iter().map(u16::to_string).collect::<Vec<_>>();
-        let config = self.config.iter().map(|path| path.display().to_string());
+        let config = match &self.config {
+            Some(path) => Some(path.to_str()?.to_owned()),
+            None => None,
+        };
         let values = [
-            ("-c", config.collect()),
+            ("-c", config.into_iter().collect()),
             ("-p", self.profile.clone()),
             ("--allow-read", grants.allow_read.clone()),
             ("--allow-write", grants.allow_write.clone()),
@@ -64,7 +68,7 @@ impl PolicyArgs {
             ("--proxy-net", network.proxy_net),
             ("--no-proxy-net", network.no_proxy_net),
         ];
-        values
+        let words = values
             .into_iter()
             .flat_map(|(flag, values): (&str, Vec<String>)| {
                 values
@@ -76,8 +80,8 @@ impl PolicyArgs {
                     .into_iter()
                     .filter(|(_, given)| *given)
                     .map(|(flag, _)| flag.to_owned()),
-            )
-            .collect()
+            );
+        Some(words.collect())
     }
 }
 
@@ -440,6 +444,18 @@ pub(crate) struct WorkspaceArgs {
 }
 
 impl WorkspaceArgs {
+    /// These flags as words of a command line that repeats them.
+    pub(crate) fn words(&self) -> Vec<String> {
+        let overlay = self.overlay.iter();
+        let mut words: Vec<String> = overlay
+            .flat_map(|path| ["--overlay".to_owned(), path.clone()])
+            .collect();
+        if self.dry_run {
+            words.push("--dry-run".to_owned());
+        }
+        words
+    }
+
     pub(crate) fn apply(&self, workspace: &mut Workspace) -> anyhow::Result<()> {
         if let Some(raw) = &self.overlay {
             let path = config::expand_flag_path(raw)
@@ -532,6 +548,7 @@ mod tests {
     use crate::cli::{Cli, Command};
     use crate::policy::{Broker, NetworkMode, NetworkPolicy};
     use clap::Parser;
+    use std::os::unix::ffi::OsStringExt;
     use std::path::Path;
 
     fn workspace(overlay: Option<&str>, dry_run: bool, configured: Option<&str>) -> Workspace {
@@ -678,9 +695,14 @@ mod tests {
         };
         for skipped in ["no-proxy-net", "proxy-net egress-proxy"] {
             let parsed = Only::try_parse_from(given(skipped)).unwrap().policy;
-            let words = std::iter::once("bailey".to_owned()).chain(parsed.words());
+            let words = std::iter::once("bailey".to_owned()).chain(parsed.words().unwrap());
             assert_eq!(Only::try_parse_from(words).unwrap().policy, parsed);
         }
+        let unspeakable = PolicyArgs {
+            config: Some(std::ffi::OsString::from_vec(vec![0xff]).into()),
+            ..PolicyArgs::default()
+        };
+        assert_eq!(unspeakable.words(), None);
     }
 
     /// The HTTP flags describe the same layer their TOML spelling does:

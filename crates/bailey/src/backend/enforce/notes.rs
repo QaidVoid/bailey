@@ -137,8 +137,17 @@ pub(super) fn report_decision(
     }
 }
 
-/// Say that the target does not start where the caller is.
+/// Say that the target does not start where the caller is, or sees only a part
+/// of that.
 pub(super) fn note_hidden_directory(world: &World, report: &mut RunReport) {
+    if world.cwd != world.home_inside {
+        return report.note(
+            "warning: the target sees only what the policy grants in the current directory. \
+             Pass `--allow-read .` to show it all of that, and `--allow-write .` to let it \
+             change files there."
+                .to_owned(),
+        );
+    }
     let landed = world
         .home_host
         .as_deref()

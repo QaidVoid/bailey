@@ -41,11 +41,13 @@ fn write_trace(dir: &std::path::Path, name: &str, observer: &str) -> std::path::
     trace
 }
 
-/// Generate a profile from `trace`, naming `target` beside it.
+/// Generate a profile from `trace`, naming `target` beside it. The home is
+/// another directory.
 fn generate(dir: &std::path::Path, trace: &std::path::Path) -> std::process::Output {
     let target = dir.join("game");
     fs::write(&target, "").unwrap();
     bailey_at(dir)
+        .env("HOME", env!("CARGO_TARGET_TMPDIR"))
         .args(["profile", "generate", "--trace"])
         .arg(trace)
         .arg("--target")
@@ -86,16 +88,7 @@ fn generate_excludes_high_risk_by_default() {
     )
     .unwrap();
 
-    let target = dir.path().join("game");
-    fs::write(&target, "").unwrap();
-
-    let output = bailey_at(dir.path())
-        .args(["profile", "generate", "--trace"])
-        .arg(&trace)
-        .arg("--target")
-        .arg(&target)
-        .output()
-        .unwrap();
+    let output = generate(dir.path(), &trace);
 
     assert!(output.status.success());
     let profile = String::from_utf8_lossy(&output.stdout);
@@ -513,12 +506,14 @@ fn many_files_in_one_directory_become_the_directory() {
 /// A trace with reads of `/`, the home, and a credential, generated with
 /// `--include-high-risk`: the flag can include high-risk findings, but the
 /// never tier sits above it. The connect is still granted, and stderr names
-/// everything that was left out.
+/// the credential. A run has a root and a home of its own.
 #[test]
 fn credentials_and_home_are_never_generated() {
     let dir = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
     let trace = dir.path().join("trace.json");
+    fs::create_dir(home.path().join(".ssh")).unwrap();
+    fs::write(home.path().join(".ssh/id_ed25519"), "").unwrap();
     let home_dir = home.path().display();
     fs::write(
         &trace,
@@ -559,12 +554,8 @@ fn credentials_and_home_are_never_generated() {
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("never generated 3 access(es)"),
+        stderr.contains("never generated 1 access(es)"),
         "the count is on stderr: {stderr}"
-    );
-    assert!(
-        stderr.contains(&home_dir.to_string()),
-        "the home is named: {stderr}"
     );
     assert!(
         stderr.contains("id_ed25519"),
@@ -580,6 +571,9 @@ fn direct_directory_findings_are_never_generated() {
     let dir = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
     let trace = dir.path().join("trace.json");
+    for secret in [".config", ".ssh"] {
+        fs::create_dir(home.path().join(secret)).unwrap();
+    }
     let target_dir = dir.path().display();
     let home_dir = home.path().display();
     fs::write(
@@ -622,9 +616,8 @@ fn direct_directory_findings_are_never_generated() {
     );
 }
 
-/// A target that lives directly in the home and reads it: without the never
-/// tier this produced `read = ["<home>"]` with no flags at all, because a
-/// read under the target directory is routine. The home is still the home.
+/// What lies beside a target is routine, unless that is the home. The home
+/// itself is not granted even where everything is asked for.
 #[test]
 fn a_home_directory_target_does_not_grant_home() {
     let home = tempfile::tempdir().unwrap();
@@ -641,26 +634,18 @@ fn a_home_directory_target_does_not_grant_home() {
     )
     .unwrap();
 
-    let target = home.path().join("game");
-    fs::write(&target, "").unwrap();
-
-    let output = bailey_at(home.path())
-        .args(["profile", "generate", "--trace"])
-        .arg(&trace)
-        .arg("--target")
-        .arg(&target)
-        .env("HOME", home.path())
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-
-    let profile = String::from_utf8_lossy(&output.stdout);
-    let granted = read_paths(&profile, "read");
-    assert_eq!(
-        granted,
-        vec![format!("{home_dir}/data.pak")],
-        "the file under the target is routine, the home itself is not: {profile}"
-    );
+    for (flags, granted) in [
+        (&[][..], vec![]),
+        (
+            &["--include-high-risk".as_ref()],
+            vec![format!("{home_dir}/data.pak")],
+        ),
+    ] {
+        let output = generate_with(home.path(), &trace, flags);
+        assert!(output.status.success());
+        let profile = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(read_paths(&profile, "read"), granted, "{profile}");
+    }
 }
 
 /// The read paths of a generated profile, parsed from its TOML.

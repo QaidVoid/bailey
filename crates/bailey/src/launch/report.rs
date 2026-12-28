@@ -68,7 +68,9 @@ pub(crate) fn reported(
     let ended = run();
     let text = match &ended {
         Ok(Ended::Elsewhere(_)) => return ended,
-        Ok(Ended::Here { outcome, report }) => report.to_json(outcome.exit),
+        Ok(Ended::Here {
+            outcome, report, ..
+        }) => report.to_json(outcome.exit),
         Err(error) => refusal(error),
     };
     if let Err(error) = writeln!(file, "{text}") {

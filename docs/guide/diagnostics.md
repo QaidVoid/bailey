@@ -89,7 +89,7 @@ A trusted helper that cannot load, or that speaks another protocol, says so:
 ```
   helper: found but cannot load (/usr/local/bin/bailey-bpf-helper)
     grant it capabilities: setcap cap_bpf,cap_perfmon+ep /usr/local/bin/bailey-bpf-helper
-  helper: wrong protocol (/usr/local/bin/bailey-bpf-helper): speaks 1, this build speaks 2
+  helper: wrong protocol (/usr/local/bin/bailey-bpf-helper): speaks 2, this build speaks 3
 ```
 
 ## After a run
@@ -148,8 +148,9 @@ bailey run --report run.json ./program
 whether `--timeout` did. [Using bailey from scripts](/guide/scripts) describes the
 other fields.
 
-When a program fails on a terminal, bailey names the `bailey audit` command that shows
-what the policy did not grant it. `--quiet` leaves that out.
+When a program fails on a terminal, bailey names the same command with `--explain`, which
+runs it again and shows what the policy did not grant it. `--quiet` leaves that out. See
+[auditing a program](/guide/audit).
 
 ## Shell completions and a man page
 

@@ -719,8 +719,9 @@ kernel's audit subsystem enabled at boot (`audit=1`) plus permission to read its
 records, and a normal desktop provides neither. A program that fails under
 enforcement gives you its own error and nothing more.
 
-`bailey audit` is the answer to "what was it trying to reach", and it records
-every access rather than only the denied ones.
+`bailey run --explain` and `bailey audit` are the answer to "what was it trying to
+reach". They watch the program from outside, and compare what it tried with the policy.
+What they say is as complete as [the observer](/guide/audit#without-the-helper) is.
 
 ### An open descriptor of the caller is passed on
 

@@ -120,7 +120,8 @@ bailey profile list
 
 If a program will not start, its policy is missing something it needs, usually a
 system path or a device. Widen the profile, add a `bailey.toml` next to the
-program, or record a session with `bailey audit` and let the trace tell you.
+program, or add `--explain` and let bailey print the command that grants what
+was missing.
 
 ## Configuration
 
@@ -187,9 +188,10 @@ layers marked `not applied` and the access that remains.
 ## Audit workflow
 
 Audit mode runs a program while recording the filesystem and network access of
-its process tree, then compares that trace against the current policy and flags
-everything ungranted, calling out high-risk access separately: network egress,
-credential and dotfile reads, and anything outside the program's own directory.
+its process tree, then compares that trace against the current policy and
+prints the command that grants the rest. What you should judge yourself is listed
+separately: network egress, credentials, and anything outside the program's own
+directory. `bailey run --explain` does the same for one run that fails.
 
 Start beside `program` and your trusted `bailey.toml`. Use a fresh trace name:
 
@@ -258,7 +260,7 @@ Being clear about the edges matters more than sounding complete.
   missed, and the run says so.
 - **A denied access is not reported.** Landlock denies silently, and seeing a
   denial needs the kernel's audit subsystem enabled at boot plus permission to
-  read its records. Use `bailey audit` to find out what a program wanted.
+  read its records. Use `bailey run --explain` to find out what a program wanted.
 - **The seccomp filter is a denylist,** covering kernel and module control,
   cross-process reach, namespace and mount control, filesystem paths Landlock
   cannot see, descriptor and ring bypasses, terminal injection, and memory

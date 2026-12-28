@@ -485,7 +485,7 @@ fn apply_layer(acc: &mut Accumulator, layer: &Layer) -> Result<(), ConfigError> 
             eprintln!(
                 "bailey: warning: `hooks.on_violation` in {} is ignored; it was \
                  removed because Landlock denies silently and no signal reaches \
-                 bailey to trigger it. Use `bailey audit` to see what a program \
+                 bailey to trigger it. Use `bailey run --explain` to see what a program \
                  wanted.",
                 layer.path.display()
             );

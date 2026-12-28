@@ -16,9 +16,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::backend::audit_helper::{self, Recorder};
 use crate::backend::audit_notify::Supervisor;
-use crate::backend::enforce::{self, EnforceBackend, Exit};
-use crate::backend::{BackendError, Target, audit_helper};
+use crate::backend::enforce::{self, EnforceBackend, Exit, Outcome, RunHandle};
+use crate::backend::meeting::Meeting;
+use crate::backend::report::RunReport;
+use crate::backend::{BackendError, Target};
 use crate::event::{Observer, Trace};
 use crate::policy::{Access, FsRule, Policy};
 use crate::registry::Claim;
@@ -53,12 +56,6 @@ pub struct AuditBackend {
     /// Run the target with no confinement at all. An explicit opt-out for
     /// software the user already trusts.
     pub unconfined: bool,
-    /// Reconstruct the target's world with namespaces during the audit.
-    ///
-    /// Not usable yet: the recorder holds the target at its exec trap, and
-    /// `PTRACE_TRACEME` is not inherited across the fork the isolation layer
-    /// performs to make the target PID 1, so the stop never reaches bailey.
-    pub isolate: bool,
     /// Which observer records the trace.
     pub observer: ObserverChoice,
     /// End the target once this long has passed since it was executed.
@@ -101,126 +98,131 @@ impl AuditBackend {
         let envelope = envelope(policy, target);
         report_envelope(&envelope, policy);
 
-        match self.observer {
-            ObserverChoice::Ebpf => {
-                let recorder = audit_helper::Recorder::start()?;
-                self.record_ebpf(recorder, &envelope, target)
-            }
-            ObserverChoice::Seccomp => self.record_seccomp(&envelope, target),
-            ObserverChoice::Auto => match audit_helper::Recorder::start() {
-                Ok(recorder) => self.record_ebpf(recorder, &envelope, target),
-                Err(helper_error) => {
-                    eprintln!(
-                        "bailey: warning: {helper_error}; recording with the \
-                         seccomp fallback observer instead. It is less complete \
-                         than eBPF, and each observed open, exec and connect \
-                         waits for bailey."
-                    );
-                    self.record_seccomp(&envelope, target)
-                        .map_err(|fallback_error| {
-                            BackendError::Command(format!(
-                                "both audit observers failed. The eBPF helper: \
-                             {helper_error}. The seccomp fallback: {fallback_error}"
-                            ))
-                        })
-                }
-            },
-        }
-    }
-
-    /// The eBPF path: the recorder is already running, so spawn held at exec,
-    /// hand the target over, and funnel through [`audit_helper::record`].
-    fn record_ebpf(
-        &self,
-        recorder: audit_helper::Recorder,
-        envelope: &Policy,
-        target: &Target,
-    ) -> Result<(Exit, Trace), BackendError> {
         let backend = EnforceBackend {
-            isolate: self.isolate,
-            stop_before_exec: true,
             // The audit output is the point of the run; a layer summary on top
             // of it would bury the findings.
             summary: enforce::Summary::Quiet,
-            verbose: false,
-            // Scoping observation to a cgroup is race-free, so a run gets one
-            // whether or not the policy sets limits.
-            always_cgroup: true,
-            implicit_write: Vec::new(),
-            network: None,
-            guard_in_place: false,
-            audit_listener: None,
-            pins: Vec::new(),
-            mounted: Vec::new(),
-            ca_bundle: None,
             timeout: self.timeout,
-            keep_in_init: Vec::new(),
             claim: self.claim.clone(),
+            ..EnforceBackend::default()
         };
-        audit_helper::record(recorder, backend.spawn(envelope, target)?)
+        let warn = |error: &BackendError| {
+            eprintln!(
+                "bailey: warning: {error}; recording with the seccomp fallback observer \
+                 instead. It is less complete than eBPF, and each observed open, exec and \
+                 connect waits for bailey."
+            );
+        };
+        let recorded = record(self.observer, backend, &envelope, target, warn)?;
+        Ok((recorded.outcome.exit, recorded.trace))
     }
+}
 
-    /// The seccomp fallback path: a supervisor thread answers the target's
-    /// notifications while the same envelope confines it.
-    ///
-    /// The target is not held at exec: its exec is itself a notified syscall,
-    /// and the supervisor started here answers it. Usage still comes from
-    /// [`enforce::RunHandle::wait`], so a fallback trace carries the
-    /// run's peaks exactly as an eBPF trace does.
-    fn record_seccomp(
-        &self,
-        envelope: &Policy,
-        target: &Target,
-    ) -> Result<(Exit, Trace), BackendError> {
-        let (handover_parent, handover_child) = UnixStream::pair().map_err(BackendError::Io)?;
-        let supervisor = Supervisor::start(handover_parent);
-        let backend = EnforceBackend {
-            isolate: self.isolate,
-            // The exec is observed through the listener, so there is no
-            // ptrace stop to wait for.
-            stop_before_exec: false,
-            summary: enforce::Summary::Quiet,
-            verbose: false,
-            always_cgroup: true,
-            implicit_write: Vec::new(),
-            network: None,
-            guard_in_place: false,
-            audit_listener: Some(handover_child.as_raw_fd()),
-            pins: Vec::new(),
-            mounted: Vec::new(),
-            ca_bundle: None,
-            timeout: self.timeout,
-            keep_in_init: Vec::new(),
-            claim: self.claim.clone(),
-        };
-        let mut run = match backend.spawn(envelope, target) {
-            Ok(run) => {
-                // The child has its own copy of the socket from the fork;
-                // this copy only keeps the handover socket alive.
-                drop(handover_child);
-                run
+/// A run that has ended, and what it accessed.
+pub(crate) struct Recorded {
+    pub outcome: Outcome,
+    pub report: RunReport,
+    pub trace: Trace,
+}
+
+/// Run `target` in `backend` and record what it accesses.
+///
+/// Where the choice is left open and the eBPF helper cannot run, `falling_back`
+/// is told why before the fallback records.
+pub(crate) fn record(
+    observer: ObserverChoice,
+    mut backend: EnforceBackend,
+    policy: &Policy,
+    target: &Target,
+    falling_back: impl FnOnce(&BackendError),
+) -> Result<Recorded, BackendError> {
+    // Watching a cgroup misses nothing, so a run gets one whether or not the
+    // policy sets limits.
+    backend.always_cgroup = true;
+    let helper_error = match observer {
+        ObserverChoice::Seccomp => None,
+        ObserverChoice::Ebpf | ObserverChoice::Auto => match Recorder::start() {
+            Ok(recorder) => return record_ebpf(recorder, backend, policy, target),
+            Err(error) if observer == ObserverChoice::Ebpf => return Err(error),
+            Err(error) => {
+                falling_back(&error);
+                Some(error)
             }
-            Err(spawn_error) => {
-                // The child is gone or never armed; the handover socket
-                // reaching end of file is what ends the supervisor. A failure
-                // the supervisor recorded, such as an unreadable target under
-                // a hardened ptrace policy, is the run's own verdict.
-                drop(handover_child);
-                let outcome = supervisor.finish();
-                if let Some(failure) = outcome.failure {
-                    return Err(BackendError::Command(failure));
-                }
-                return Err(nested_or(spawn_error));
-            }
-        };
-        let ended = run.wait()?;
-        let outcome = supervisor.finish();
-        let mut trace = Trace::new(outcome.events, outcome.dropped);
-        trace.observer = Observer::Seccomp;
-        trace.loss = outcome.loss;
-        audit_helper::note_timeout(&mut trace, &ended);
-        trace.usage = Some(ended.usage);
-        Ok((ended.exit, trace))
+        },
+    };
+    record_seccomp(backend, policy, target).map_err(|error| match helper_error {
+        _ if matches!(error, BackendError::NotExecuted(_)) => error,
+        Some(helper_error) => BackendError::Command(format!(
+            "both audit observers failed. The eBPF helper: {helper_error}. The seccomp \
+             fallback: {error}"
+        )),
+        None => error,
+    })
+}
+
+/// Have the helper watch the run from the execution of its target on.
+fn record_ebpf(
+    recorder: Recorder,
+    mut backend: EnforceBackend,
+    policy: &Policy,
+    target: &Target,
+) -> Result<Recorded, BackendError> {
+    let (mut run, recorder) = recorder.watch(|meeting| {
+        backend.meeting = Some(meeting);
+        backend.spawn(policy, target)
+    })?;
+    if run.cgroup_id().is_none() {
+        eprintln!(
+            "bailey: warning: no cgroup for this run, so observation follows the \
+             process tree; a process that is born and reaped between passes can \
+             be missed. Run `bailey doctor` for why."
+        );
+    }
+    let outcome = run.wait()?;
+    Ok(finished(recorder.finish(), outcome, &run))
+}
+
+/// Have a supervisor thread answer the notifications of the target, whose
+/// execution is the first of them.
+fn record_seccomp(
+    mut backend: EnforceBackend,
+    policy: &Policy,
+    target: &Target,
+) -> Result<Recorded, BackendError> {
+    let (ours, childs) = UnixStream::pair().map_err(BackendError::Io)?;
+    let supervisor = Supervisor::start(ours);
+    backend.meeting = Some(Meeting::Notified(childs.as_raw_fd()));
+    let spawned = backend.spawn(policy, target);
+    // The end of this connection is what ends the supervisor of a run that never
+    // handed over its listener.
+    drop(childs);
+    let mut run = match spawned {
+        Ok(run) => run,
+        // A failure the supervisor recorded, such as an unreadable target under
+        // a hardened ptrace policy, is the run's own verdict.
+        Err(error) => {
+            return Err(match supervisor.finish().failure {
+                Some(failure) => BackendError::Command(failure),
+                None => nested_or(error),
+            });
+        }
+    };
+    let outcome = run.wait()?;
+    let observed = supervisor.finish();
+    let mut trace = Trace::new(observed.events, observed.dropped);
+    trace.observer = Observer::Seccomp;
+    trace.loss = observed.loss;
+    Ok(finished(trace, outcome, &run))
+}
+
+/// Add to `trace` the peaks of the run, and that a timeout cut it short.
+fn finished(mut trace: Trace, outcome: Outcome, run: &RunHandle) -> Recorded {
+    audit_helper::note_timeout(&mut trace, &outcome);
+    trace.usage = Some(outcome.usage.clone());
+    Recorded {
+        report: run.report().clone(),
+        outcome,
+        trace,
     }
 }
 
@@ -230,7 +232,7 @@ impl AuditBackend {
 /// with that errno. Both name the same cause to the user.
 fn nested_or(error: BackendError) -> BackendError {
     match error {
-        BackendError::Io(err)
+        BackendError::Io(err) | BackendError::NotExecuted(err)
             if err
                 .raw_os_error()
                 .is_some_and(|errno| errno == libc::EBUSY || errno == libc::EINVAL) =>
@@ -245,7 +247,8 @@ fn nested_or(error: BackendError) -> BackendError {
     }
 }
 
-/// Widen `policy` enough for a target to run while being observed.///
+/// Widen `policy` enough for a target to run while being observed.
+///
 /// The widening is deliberately narrow: read access to the target's own
 /// directory, which is what a program most often needs and most often lacks
 /// before its profile exists. Network policy is untouched, so a target audited
@@ -281,6 +284,7 @@ fn report_envelope(envelope: &Policy, policy: &Policy) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event::{AccessKind, Resource};
     use crate::test_support::skip;
 
     /// A trivial target that exits at once.
@@ -367,7 +371,6 @@ mod tests {
             let policy = system_floor();
             let outcome = AuditBackend {
                 unconfined: false,
-                isolate: false,
                 observer: ObserverChoice::Seccomp,
                 timeout: None,
                 claim: None,
@@ -402,6 +405,48 @@ mod tests {
         }
     }
 
+    /// The process that executes the target of an isolated run is a grandchild,
+    /// in namespaces of its own.
+    #[test]
+    fn a_run_with_isolation_is_recorded() {
+        let _env = crate::test_support::env_lock();
+        let _window = crate::backend::audit_notify::SUPERVISE_LOCK.lock();
+        let fallback = crate::backend::probe::fallback_status();
+        if !matches!(fallback, crate::backend::probe::FallbackStatus::Available)
+            || !crate::backend::isolation::available()
+        {
+            skip("needs the fallback observer and user namespaces");
+            return;
+        }
+        let backend = EnforceBackend {
+            isolate: true,
+            summary: enforce::Summary::Quiet,
+            ..EnforceBackend::default()
+        };
+        let target = Target {
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), "exec /bin/cat /etc/no-such-file".into()],
+            cwd: None,
+        };
+        let home = tempfile::tempdir().unwrap();
+        let mut policy = system_floor();
+        policy.home = Some(home.path().into());
+        let recorded = record(ObserverChoice::Seccomp, backend, &policy, &target, |_| {});
+        let recorded = recorded.unwrap();
+        assert_eq!(recorded.outcome.exit.code, 1);
+        assert_eq!((recorded.trace.dropped, &recorded.trace.loss), (0, &None));
+        let accessed = |kind, path: &str| {
+            let events = &recorded.trace.events;
+            events.iter().any(|event| {
+                event.kind == kind && event.resource == Resource::Path(PathBuf::from(path))
+            })
+        };
+        assert_eq!(recorded.trace.events[0].kind, AccessKind::Execute);
+        assert!(accessed(AccessKind::Execute, "/bin/sh"));
+        assert!(accessed(AccessKind::Execute, "/bin/cat"));
+        assert!(accessed(AccessKind::Read, "/etc/no-such-file"));
+    }
+
     /// Every observer path through `run_and_record` returns a trace whose
     /// usage is `Some`, measured or explained. A second observer added later
     /// (the unprivileged fallback's seccomp notification) must go through the
@@ -419,7 +464,6 @@ mod tests {
         let policy = system_floor();
         let (unconfined, trace) = AuditBackend {
             unconfined: true,
-            isolate: false,
             observer: ObserverChoice::Auto,
             timeout: None,
             claim: None,

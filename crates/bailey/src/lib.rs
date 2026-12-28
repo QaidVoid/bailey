@@ -34,6 +34,7 @@ pub mod hooks;
 pub(crate) mod launch;
 pub mod policy;
 pub mod profiles;
+pub(crate) mod proposal;
 pub mod reconcile;
 pub mod registry;
 pub mod strings;

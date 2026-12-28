@@ -1,91 +1,143 @@
 # Auditing a program
 
 Writing a policy by guessing what a program needs is miserable and produces
-policies that are too wide. Audit mode replaces the guessing with a recording.
+policies that are too wide. bailey can record what a program tries, and say
+which flags would have let it.
 
-Start in the directory containing `program` and your trusted `bailey.toml`.
-This example also uses an explicit config you have reviewed, `./audit.toml`,
-and the `untrusted` profile. Choose a fresh trace name.
+The program of the examples reads `settings.conf` from the directory it is in, and
+writes to `data/save` there.
 
+## Explain a run
+
+Add `--explain` to a run that fails:
+
+<!-- example: exits 1 -->
 ```sh
-bailey audit -p untrusted -c ./audit.toml --save-trace trace.json "$PWD/program"
+bailey run --explain ./program
 ```
 
-## What it does
-
-The program runs while bailey records the filesystem and network access of its
-process tree, and reports everything the resolved policy does not already
-grant. Two observers can do the recording, chosen with `--observer`:
-
-- **eBPF** (the default when available): the privileged helper loads programs
-  that hook the kernel below the syscalls and stream events out.
-- **seccomp** (the fallback): a seccomp notification listener answers the
-  target's opens, execs and connects one by one, with no helper and no
-  privilege.
-
-By default bailey starts the eBPF helper and falls back to seccomp when the
-helper cannot run, saying so. See [Without the helper](#without-the-helper).
-
-When the program exits, the trace is diffed against your current resolved
-policy, and everything the policy does not already grant is reported:
-
+<!-- output -->
 ```
-audit: 34 ungranted access(es) observed
+bailey: the program exited 1, and the policy did not grant all that it tried. It may need more once it gets further.
 
-HIGH RISK (review before granting):
-  [Connect] 93.184.216.34:443 (network egress)
-  [Read] /home/you/.ssh/id_ed25519 (credential or secret path)
-
-routine (safe to grant):
-  [Read] /usr/share/mygame/assets.pak
-  [Write] /home/you/.local/share/mygame/save.dat
+This command grants it:
+  bailey run --allow-read ./settings.conf ./program
 ```
 
-Review both lists. Even a routine access may be unnecessary. High-risk
-accesses stay out of the supplement by default.
+The run is the one you would have without the flag, with its isolation, its network
+and its status. Nothing is added to it when the program succeeds. Observing costs a
+little time for each file it opens and each program it starts, so it is off by
+default. On a terminal, a run that fails names the command with `--explain` in it.
 
-## Risk classification
+Nothing is granted for you. Read the command, and run it if you agree.
 
-An ungranted access is high risk when it is:
+## Audit a program
 
-- **Network egress.** Every outbound destination, always.
-- **A credential path.** Anything containing `.ssh`, `.gnupg`, `.aws`,
-  `.config/gcloud`, `.password-store`, or `.mozilla`, and files named `.netrc`,
-  `.git-credentials`, `.npmrc`, `.pypirc`, `credentials.toml`, `id_rsa`, or
-  `id_ed25519`.
-- **Outside the target's own directory**, unless it is a system path such as
-  `/usr`, `/etc`, `/lib`, or `/dev`.
+`bailey audit` answers the same question for a whole session, whether or not the
+program fails:
 
-Everything else is routine.
-
-## Audit by absolute path
-
-The example uses `"$PWD/program"` to name the executable by absolute path.
-For relative paths opened by the program, Bailey needs the accessing process's
-working directory. If that directory is gone by the time the recorder looks,
-Bailey reports the accesses separately:
-
-```
-unresolved (relative paths whose directory could not be read):
-  [Read] ./data/settings.conf
+<!-- example: exits 2 -->
+```sh
+bailey audit --save-trace trace.json ./program
 ```
 
-Generation skips those paths. A relative name without its directory does not
-identify what to grant.
+<!-- output -->
+```
+audit: the program exited 2, and the policy did not grant all that it tried. It may need more once it gets further.
+
+This command grants it:
+  bailey run --allow-read ./settings.conf --allow-write ./data ./program
+
+What it grants:
+  write    ./data  to create ./data/save
+```
+
+It differs from a run in three ways:
+
+- It does not isolate the program, so the trace names the paths of the host. The
+  resolved policy still applies, and only read access to the directory of the program
+  is added. That is why the program got further here than in the run above.
+- It can save the trace, for a [profile](#generating-a-profile).
+- It prints the note of [the observer](#without-the-helper) it used.
+
+A run that did all of its work under the policy ends with
+
+```
+audit: every access was granted, so the policy did not get in the way
+```
+
+After a failure, the same finding says less. The program may have stopped before it
+reached what it needs, and the output says so.
+
+## What the command grants
+
+The flags are the grants that the program lacked, in their shortest form:
+
+- **Three or more files in one directory become the directory.** A list of files is
+  not read by anyone. A directory is never named for its files where something in it or
+  below it is a secret such as `.env`, or is left for you to judge, and neither is your
+  home. The search for secrets ends after 2,000 entries.
+- **The current directory is named as a whole** where the program could not see it and
+  began in its private home, and nothing says which file it wanted.
+- **A file that does not exist is granted through its directory**, since there is nothing
+  to grant yet. The output says which file that is for. Where the directory is your home
+  or belongs to the system, there is no flag, and the file is listed below with the
+  reason.
+- **What a run has of its own needs no grant.** Your program gets a private home, a
+  private `/tmp` and a private `/dev/shm`, so what it creates there is not listed.
+- **A path that does not exist and was only looked for** is counted, and needs nothing.
+
+With more than eight grants, the output names the two commands that make a profile
+instead.
+
+## What is left out of it
+
+Everything that you should judge yourself is listed below the command, with the
+reason, and is not in it:
+
+```
+Left out, for you to judge:
+  connect  93.184.216.34:443  (network egress)
+  read     ~/.ssh/id_ed25519  (credential or secret path)
+```
+
+These are:
+
+- **Network egress, and listening on a port.** Every destination, always.
+- **A credential or a secret.** Anything containing `.ssh`, `.gnupg`, `.aws`,
+  `.config/gcloud`, `.password-store`, or `.mozilla`, and files named `.env`,
+  `.env.local`, `.netrc`, `.git-credentials`, `.npmrc`, `.pypirc`, `credentials.toml`,
+  `id_rsa`, or `id_ed25519`. So is a directory that holds one of them.
+- **A link that leads to one of these**, with the place that it leads to.
+- **A path outside the directory of the program and the one you are in**, unless it is a
+  system path such as `/usr`, `/etc`, `/lib`, or `/dev`.
+- **A write to a system path** outside `/dev`.
+
+A refused `mkdir`, `rm` or `mv` is [not recorded](#what-each-observer-sees). When a
+program fails on one, grant its directory with `--allow-write`.
+
+Three more lists can follow:
+
+- **What only a run provides**, such as a private `/tmp`, when an audited program failed.
+- **What a `deny` or a `read_only` in your policy refuses**, whatever else you grant.
+- **Relative paths whose directory could not be read.** They name nothing in particular,
+  so they cannot be granted. That happens with the eBPF observer when a program changed
+  its directory and was gone before bailey looked.
 
 ## Generating a profile
 
 Generation compares the saved events with the policy it resolves **now**.
 Stay in the audit directory with the same target, profile, config files and
-trust decisions. Repeat any `-p` and `-c` options. One trace gave 11 findings
-against the original policy and 1736 against the bare floor.
+trust decisions, and repeat any `-p` and `-c` options and any grants. Compared with a
+narrower policy, the same trace asks for far more.
 
-Save the supplement in a fresh directory. Never redirect to `bailey.toml` or
-`audit.toml`: the shell would empty that input before Bailey read it.
+Save the grants in a fresh directory. Never redirect to your `bailey.toml`: the shell
+would empty it before bailey read it.
 
+<!-- example -->
 ```sh
 review=$(mktemp -d) &&
-  bailey profile generate -p untrusted -c ./audit.toml --trace trace.json --target "$PWD/program" > "$review/grants.toml" &&
+  bailey profile generate --trace trace.json --target ./program > "$review/grants.toml" &&
   printf 'Review %s\n' "$review/grants.toml"
 ```
 
@@ -94,18 +146,13 @@ directory grant that covers more than the individual files observed. If
 generation fails or you reject the supplement, stop without editing the
 policy or changing trust.
 
-Merge only the grants you choose into the original `bailey.toml`. Keep
-`audit.toml` in place. The supplement cannot replace either file. It omits
-existing grants and cannot reconstruct your environment. Keep your `[env]`
-settings and review any proposed `PATH` change separately.
+Merge only the grants you choose into the original `bailey.toml`, or pass the file
+itself with `-c`. It cannot replace what you had: it omits existing grants and cannot
+reconstruct your environment. Keep your `[env]` settings and review any proposed `PATH`
+change separately.
 
-Read the whole edited file, including hooks. If you approve it, renew trust
-and inspect the resulting policy:
-
-```sh
-bailey trust ./bailey.toml &&
-  bailey show -p untrusted -c ./audit.toml "$PWD/program"
-```
+Read the whole edited file, including hooks. If you approve it, renew the trust with
+`bailey trust ./bailey.toml`, and inspect the result with `bailey show ./program`.
 
 ### What to look for during review
 
@@ -125,12 +172,13 @@ does not grant them.
 Above every flag sits a never tier. `/`, your home directory and its ancestors,
 and credential paths (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config/gcloud` and
 friends) are never written into a generated profile, whatever their risk and
-whatever flags are passed. A direct finding of one is left out, and so is a
-directory that coalescing would otherwise arrive at by merging its children:
+whatever flags are passed. The files named above as secrets are among them. A direct
+finding of one is left out, and so is a directory that merging its children would
+otherwise arrive at:
 
 ```
-bailey: never generated 3 access(es): /, /home/you, /home/you/.ssh/id_ed25519. \
-Write any grant you still want by hand; no flag changes this.
+bailey: never generated 1 access(es): /home/you/.ssh/id_ed25519. Write any grant you
+still want by hand; no flag changes this.
 ```
 
 Read the excluded list before reaching for `--include-high-risk`. A game that
@@ -228,8 +276,9 @@ fallback is available on this host, under `audit:`.
 | Opens by the target, however named | Every one, seen at `do_filp_open` | `open`, `openat`, `openat2` |
 | Opens the kernel makes on the target's behalf (ELF and script interpreters) | Seen | Not seen |
 | Executions | Every one, seen at `do_open_execat` | `execve` |
+| Making, moving, linking, removing and changing the mode of files | Not seen | Not seen |
 | Outbound connects | IPv4 and IPv6 | IPv4 and IPv6 (`AF_INET`, `AF_INET6`) |
-| Relative paths | Resolved against the accessing process's working directory | Same |
+| Relative paths | Resolved against the directory the run began in, and once a process has changed its own, against the one the process has when bailey looks | Resolved against the accessing process's working directory |
 | Delivery | Streamed from the kernel, off the target's critical path | Each observed syscall waits for bailey |
 | Privilege | Helper with `CAP_BPF`, `CAP_PERFMON`, kernel BTF | None; Linux 5.5+ |
 

@@ -54,6 +54,7 @@ exit status.
 | `--isolate` | Accepted and redundant: isolation is the default |
 | `--overlay <PATH>` | Work on this directory copy-on-write, in place of the one the policy names. See [a copy-on-write workspace](/guide/workspace) |
 | `--dry-run` | List what the target would change and drop it. Uses the overlay the policy names, or the working directory |
+| `--explain` | Watch what the target tries and, if it fails, print the command that grants what the policy did not. Needs [an observer](/guide/audit#without-the-helper), and cannot be combined with `--json`. See [auditing a program](/guide/audit) |
 | `--quiet` | Do not print what the run enforced |
 | `-v, --verbose` | Also print how each layer is set up: what chose the network mode, what egress it admits, and what refuses nested namespaces |
 | `--json` | Print what the run enforced as JSON to standard output, after what the target printed there |
@@ -177,7 +178,8 @@ bailey audit [OPTIONS] <TARGET> [ARGS]...
 ```
 
 Runs the target while recording its filesystem and network access, then prints the
-accesses the current policy does not grant, split into high-risk and routine.
+`bailey run` command that grants what the current policy does not, and what is left
+for you to judge.
 
 | Option | Description |
 | --- | --- |
@@ -199,9 +201,8 @@ The seccomp observer records outbound connects only for IPv4 and IPv6
 (`AF_INET`, `AF_INET6`); other address families, including UNIX sockets, are
 not recorded. The eBPF observer records the same IPv4 and IPv6 coverage.
 
-Audit the target by its absolute path. A path opened relatively cannot be
-resolved after the fact, and an unresolved finding is reported but never
-generated into a profile. See [auditing a program](/guide/audit).
+A path that was opened relatively cannot always be resolved after the fact. It is
+then reported, but neither the command nor a generated profile grants it. See [auditing a program](/guide/audit).
 
 Unlike `run`, audit does not isolate. The recorder needs the target held at
 `exec`, and that stop is not inherited across the fork that puts it in a PID

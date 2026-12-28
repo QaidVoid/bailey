@@ -113,8 +113,7 @@ what the filesystem policy says.
 
 ## Audit it once
 
-Games touch a lot. Record a session, then read the output rather than piping it
-straight into a profile:
+Games touch a lot. Record a session, and read the output before you grant any of it:
 
 ```sh
 bailey audit --save-trace game.json ~/games/thegame/thegame

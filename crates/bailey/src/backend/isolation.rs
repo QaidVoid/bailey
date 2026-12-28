@@ -24,6 +24,7 @@ use nix::unistd::{chdir, pivot_root};
 use crate::backend::enforce::{reap, set_open_files_limit};
 use crate::backend::fdpass::send_fds;
 use crate::backend::idmap::Range;
+use crate::backend::meeting::Meeting;
 use crate::backend::pidfd::PidFd;
 
 /// Hostname a target sees, in place of the machine's own.
@@ -549,12 +550,13 @@ pub fn enter(plan: &IsolationPlan, guard: Option<u32>, handoff: RawFd) -> io::Re
 /// Only a failure to start the target or to hand it over returns, so the
 /// caller can report it through the usual spawn-error path. On success the
 /// process never returns: it exits from inside.
-pub fn run_as_init(
+pub(crate) fn run_as_init(
     program: &Path,
     args: &[OsString],
     env: &[(OsString, OsString)],
     cwd: Option<&Path>,
     open_files: Option<u64>,
+    meeting: Option<Meeting>,
     handoff: RawFd,
 ) -> io::Result<()> {
     let mut command = Command::new(program);
@@ -572,11 +574,30 @@ pub fn run_as_init(
     if let Some(count) = open_files {
         unsafe { command.pre_exec(move || set_open_files_limit(count)) };
     }
+    if let Some(meeting) = meeting {
+        unsafe {
+            command.pre_exec(move || {
+                if let Meeting::Notified(_) = meeting {
+                    be_readable()?;
+                }
+                meeting.keep()
+            })
+        };
+    }
     let pid = command.spawn()?.id();
     let supervisor = hand_over(unsafe { OwnedFd::from_raw_fd(handoff) }, pid)?;
     let status = supervise(pid);
     let _ = send_status(supervisor.as_raw_fd(), status);
     unsafe { libc::_exit(status_code(status)) }
+}
+
+/// Let an observer on the host read this process, which has only the target's
+/// execution before it.
+fn be_readable() -> io::Result<()> {
+    match unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
 }
 
 /// The wait status of a process that exited with 1.

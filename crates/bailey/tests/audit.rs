@@ -1200,10 +1200,7 @@ fn timed_out_audit_reported(observer: &str) {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(124), "{stderr}");
-    assert!(
-        stdout.contains(ungranted.to_str().unwrap()),
-        "{stdout}{stderr}"
-    );
+    assert!(stdout.contains("read     ./ungranted"), "{stdout}{stderr}");
     assert!(stdout.contains("ended by its timeout of 2s"), "{stdout}");
     assert!(!stdout.contains("exited 124"), "{stdout}");
     assert!(stderr.contains("ended by its timeout of 2s"), "{stderr}");

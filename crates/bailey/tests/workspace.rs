@@ -1136,7 +1136,9 @@ fn a_layer_on_the_disk_outlives_a_bailey_that_was_keeping_it() {
     let user = User::new();
     user.configure(&format!("{ON_DISK}on_exit = \"keep\"\n"));
     let kept = user.run(&[], "echo x > a").succeeded();
-    assert!(!kept.stderr.contains("warning"), "{}", kept.stderr);
+    let mut said = kept.stderr.lines();
+    let is_warned = said.any(|line| line.contains("warning") && !line.contains("this kernel"));
+    assert!(!is_warned, "{}", kept.stderr);
     let layer = user.layers().pop().unwrap();
     let store = user.path("state/bailey/changes");
     let (kept, live) = (store.join(&layer), store.join(format!(".live-{layer}")));
@@ -1616,7 +1618,7 @@ fn a_target_cannot_forge_what_the_layer_records() {
 
 /// A program that fails on a terminal is met with the command that explains it.
 #[test]
-fn a_failed_program_is_followed_by_the_audit_to_run() {
+fn a_failed_program_is_followed_by_the_command_that_explains_it() {
     if !overlays() {
         return;
     }
@@ -1624,11 +1626,14 @@ fn a_failed_program_is_followed_by_the_audit_to_run() {
     let failing = ["run", "/bin/sh", "-c", "exit 3"];
     let (code, said) = Terminal::start(user.command(&failing)).finish();
     assert_eq!(code, Some(3), "{said}");
-    assert!(said.contains("bailey audit /bin/sh -c 'exit 3'"), "{said}");
+    assert!(
+        said.contains("bailey run --explain /bin/sh -c 'exit 3'"),
+        "{said}"
+    );
     let quiet = ["run", "--quiet", "/bin/sh", "-c", "exit 3"];
     let (code, said) = Terminal::start(user.command(&quiet)).finish();
     assert_eq!(code, Some(3), "{said}");
-    assert!(!said.contains("bailey audit"), "{said}");
+    assert!(!said.contains("--explain"), "{said}");
 }
 
 #[test]

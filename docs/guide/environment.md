@@ -156,8 +156,9 @@ that happens to live under `/tmp`.
 
 A target starts in the directory you invoked it from, so relative paths behave as
 they do outside the sandbox. Under isolation that directory only exists inside
-the sandbox if the policy grants it; where it does not, the target starts in its
-private home and the run says so:
+the sandbox if the policy grants it, or something beneath it. In the second case the
+target sees only what is granted there. Where there is neither, the target starts in
+its private home and the run says so:
 
 ```
 bailey: warning: the target cannot see the current directory, so it starts in its

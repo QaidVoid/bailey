@@ -130,7 +130,8 @@ impl World {
         // The target keeps the directory it was invoked from. Outside isolation
         // that costs nothing: an ungranted directory is unreadable wherever the
         // program stands. Inside isolation the directory only exists if it was
-        // granted, so an ungranted one falls back to the home.
+        // granted or holds something that is, so any other falls back to the
+        // home.
         let invocation_dir = std::env::current_dir().unwrap_or_else(|_| home_inside.clone());
         let kept_invocation_dir = covered_by_grant(policy, &invocation_dir);
         let cwd = if !isolated {
@@ -141,6 +142,8 @@ impl World {
             // Entering the host path would fail and drop the target into its
             // home, which reads as the grant not having worked at all.
             relocated_dir(policy, &invocation_dir).unwrap_or(invocation_dir)
+        } else if grants_within(policy, &invocation_dir, target) {
+            invocation_dir
         } else {
             home_inside.clone()
         };
@@ -456,6 +459,17 @@ fn covered_by_grant(policy: &Policy, path: &Path) -> bool {
         .flatten()
         .chain(policy.devices.iter().map(|rule| rule.path.as_path()))
         .any(|granted| path.starts_with(granted))
+}
+
+/// Whether a grant places something other than `target` beneath the host path
+/// `dir`, which then exists in the sandbox too.
+///
+/// The target is granted without being asked for. A program that is only
+/// started from its own directory keeps its files in its home.
+fn grants_within(policy: &Policy, dir: &Path, target: &Path) -> bool {
+    policy.filesystem.iter().any(|rule| {
+        rule.at.is_none() && rule.path.starts_with(dir) && rule.path != target && rule.path.exists()
+    })
 }
 
 /// Whether a `connect` entry names a socket beneath `dir`.

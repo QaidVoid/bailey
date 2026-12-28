@@ -75,7 +75,7 @@ Each of these was specified, investigated, and dropped.
   records. On a kernel with the log made readable but audit disabled, a
   deliberately triggered denial produced zero records: the hook could never have
   fired. Removed rather than carried as config that does nothing.
-  [`bailey audit`](/guide/audit) answers the same question.
+  [`bailey run --explain`](/guide/audit) answers the same question.
 
 ## Not planned
 

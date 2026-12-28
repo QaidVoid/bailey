@@ -3,12 +3,15 @@
 use std::ffi::OsString;
 use std::time::Duration;
 
-use crate::backend::enforce::Summary;
+use crate::backend::enforce::{Exit, Summary};
+use crate::backend::isolation;
+use crate::backend::probe::{self, HelperCheck, HelperStatus};
+use crate::cli::explain::{Explanation, Invocation, Observation, ungranted};
 use crate::cli::flags::{PolicyArgs, WorkspaceArgs, parse_name, parse_timeout};
 use crate::cli::live::register;
 use crate::launch::report::{Destination, reported};
 use crate::launch::root::refuse_root;
-use crate::launch::start::{Ended, Options, start};
+use crate::launch::start::{Ended, Observed, Options, start};
 use crate::launch::target::split_command;
 use crate::launch::{Launch, warn_if_home_granted};
 
@@ -45,6 +48,11 @@ pub(crate) struct RunArgs {
     /// refused too, and says whether its status is the target's or bailey's.
     #[arg(long, value_name = "FILE|fd:N", value_parser = Destination::parse)]
     report: Option<Destination>,
+    /// Record what the target accesses, and say after a failure what the policy
+    /// did not grant and which flags would. Each file it opens and each program
+    /// it starts takes a little longer.
+    #[arg(long, conflicts_with = "json")]
+    explain: bool,
     /// End the run once this long has passed since the target was executed,
     /// and exit with 124. A number of seconds, or a number followed by `s`,
     /// `m` or `h`.
@@ -71,6 +79,9 @@ fn run(args: &RunArgs) -> anyhow::Result<Ended> {
     if launch.profiles.iter().any(|name| name == "project") {
         warn_if_home_granted(&std::env::current_dir()?);
     }
+    if args.explain {
+        require_observer()?;
+    }
     let claim = register(args.name.as_deref(), &launch.target.program, &args.command)?;
     let summary = match (args.json, args.quiet) {
         (true, _) => Summary::Json,
@@ -83,43 +94,81 @@ fn run(args: &RunArgs) -> anyhow::Result<Ended> {
         verbose: args.verbose,
         timeout: args.timeout,
         claim,
+        is_observed: args.explain,
         ..Options::default()
     };
+    let is_isolated = !args.no_isolate && isolation::available();
     let ended = start(&mut launch, options)?;
-    let code = ended.code();
-    if let Ended::Here { outcome, .. } = &ended
-        && outcome.exit.signal.is_none()
+    let Ended::Here {
+        outcome, observed, ..
+    } = &ended
+    else {
+        return Ok(ended);
+    };
+    if ended.code() == 0 {
+        return Ok(ended);
+    }
+    let mut flags = args.workspace.words();
+    if args.no_isolate {
+        flags.push("--no-isolate".to_owned());
+    }
+    let invocation = Invocation::new(&args.policy, flags, &args.command);
+    if let Some(observed) = observed {
+        let observation = Observation::Run { is_isolated };
+        explain(&launch, observed, outcome.exit, &invocation, observation);
+    } else if outcome.exit.signal.is_none()
         && outcome.exit.timed_out.is_none()
-        && code != 0
         && summary == Summary::Text
-        && launch.policy.workspace.overlay.is_none()
         && std::io::IsTerminal::is_terminal(&std::io::stderr())
+        && let Some(command) = invocation.again(" --explain")
     {
-        suggest_audit(args, code);
+        eprintln!(
+            "bailey: the program exited {}; this runs it again and shows what the policy did not \
+             grant it: {command}",
+            ended.code()
+        );
     }
     Ok(ended)
 }
 
-/// Name the command that says what a failed program was refused, where it can be
-/// written as text.
-fn suggest_audit(args: &RunArgs, code: i32) {
-    let Some(target) = args
-        .command
-        .iter()
-        .map(|word| word.to_str().map(str::to_owned))
-        .collect::<Option<Vec<_>>>()
-    else {
-        return;
+/// Refuse a run that nothing can observe, before anything is started for it.
+fn require_observer() -> anyhow::Result<()> {
+    let Some(reason) = probe::fallback_status().reason() else {
+        return Ok(());
     };
-    let command: Vec<_> = ["bailey", "audit"]
-        .map(str::to_owned)
+    let trusted = probe::helper_candidates()
         .into_iter()
-        .chain(args.policy.words())
-        .chain(target)
-        .map(|word| crate::strings::shell_quoted(&word))
-        .collect();
-    eprintln!(
-        "bailey: the program exited {code}; this shows what the policy did not grant it: {}",
-        command.join(" ")
-    );
+        .filter(|candidate| candidate.check == HelperCheck::Trusted);
+    for candidate in trusted {
+        if let HelperStatus::Ready(_) = probe::helper_status_at(&candidate.path) {
+            return Ok(());
+        }
+    }
+    anyhow::bail!(
+        "--explain has to observe the run, and nothing can do that here: there is no working \
+         audit helper, and {reason}. `bailey doctor` says more"
+    )
+}
+
+/// Say what the policy did not grant a run that failed.
+fn explain(
+    launch: &Launch,
+    observed: &Observed,
+    exit: Exit,
+    invocation: &Invocation,
+    observation: Observation,
+) {
+    let Observed { trace, pins } = observed;
+    let program = &launch.target.program;
+    let ungranted = ungranted(&trace.events, &launch.policy, program, pins, observation);
+    let explanation = Explanation::of(ungranted);
+    eprint!("{}", explanation.told("bailey", exit, invocation, None));
+    if let Some(reason) = &trace.loss {
+        eprintln!("bailey: note: {reason}");
+    } else if trace.is_truncated() {
+        eprintln!(
+            "bailey: warning: {} access(es) could not be recorded, so this may be incomplete",
+            trace.dropped
+        );
+    }
 }
