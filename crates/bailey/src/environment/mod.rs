@@ -129,17 +129,22 @@ pub(crate) fn exists(name: &str) -> bool {
     Environment::find(name).is_ok()
 }
 
-/// The environment whose project is the current directory or the nearest one
-/// above it.
-pub(crate) fn here() -> anyhow::Result<String> {
-    let current = std::env::current_dir()?.canonicalize()?;
-    let projects: Vec<(String, PathBuf)> = Environment::all()?
-        .into_iter()
+/// Every environment's name, with the project it is for.
+pub(crate) fn projects() -> anyhow::Result<Vec<(String, PathBuf)>> {
+    let environments = Environment::all()?.into_iter();
+    Ok(environments
         .filter_map(|environment| {
             let record = environment.read().ok()?;
             Some((environment.name, record.baseline.project))
         })
-        .collect();
+        .collect())
+}
+
+/// The environment whose project is the current directory or the nearest one
+/// above it.
+pub(crate) fn here() -> anyhow::Result<String> {
+    let current = std::env::current_dir()?.canonicalize()?;
+    let projects = projects()?;
     for dir in current.ancestors() {
         let names: Vec<&str> = projects
             .iter()
@@ -315,6 +320,7 @@ pub(crate) fn apply(name: &str) -> anyhow::Result<()> {
     let upper = usage::open_own(&environment.upper())?;
     let baseline = record.baseline.clone();
     let changes = workspace::pending(&baseline, &upper, &record.denied())?;
+    eprint!("{}", changes.automatic());
     let _deferred = DeferredSignals::hold();
     let applied = workspace::commit_pending(name, &baseline, &changes, &upper, |begun| {
         record.apply = begun;

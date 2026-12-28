@@ -25,6 +25,7 @@ use commit::{Conflict, Stopped, apply, conflicts, open_project};
 use layer::{ChangeSet, Difference, Entry, Kind, LISTED, shown, size};
 use store::{Layer, Record, State};
 
+mod automatic;
 mod commit;
 pub(crate) mod layer;
 pub(crate) mod review;

@@ -70,6 +70,10 @@ When the agent exits, you see what it changed and commit, drop or keep it. Your
 files change only when you agree. A commit that meets a file you edited
 meanwhile is refused and names it.
 
+The files that a tool of yours [runs by itself](/guide/workspace#files-that-run-by-themselves),
+such as `mise.toml` and `.envrc`, are listed first. Without the overlay nothing holds
+them back.
+
 `.git` is part of the project, so commits the agent makes are part of the changes.
 To keep history out of its hands, add `read_only = ["./.git"]` to `[filesystem]`.
 

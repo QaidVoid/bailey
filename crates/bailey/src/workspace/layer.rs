@@ -11,6 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::Baseline;
+use super::automatic;
 use super::tree::{Found, Node, open_within, walk};
 
 /// How many entries the text of a summary lists.
@@ -103,6 +104,11 @@ impl Entry {
     /// Whether a summary lists this however long it is.
     fn is_marked(&self) -> bool {
         self.replaces || !self.marks().is_empty()
+    }
+
+    /// What runs this by itself once it is in the project.
+    fn runner(&self) -> Option<&'static str> {
+        automatic::runner(&self.path, &self.kind).filter(|_| self.refusal.is_none())
     }
 
     pub(super) fn is_unreadable(&self) -> bool {
@@ -360,14 +366,37 @@ impl ChangeSet {
         )
     }
 
-    /// The lines that list what differs: every marked entry, and others up to
-    /// `limit` in all.
-    pub(crate) fn listing(&self, limit: usize) -> String {
-        let marked = self.differing().filter(|entry| entry.is_marked()).count();
-        let mut room = limit.saturating_sub(marked);
+    /// The lines that name what a commit writes and a tool then runs by itself,
+    /// or nothing.
+    pub(crate) fn automatic(&self) -> String {
         let mut lines = String::new();
+        for (entry, tool) in self
+            .differing()
+            .filter_map(|entry| Some((entry, entry.runner()?)))
+        {
+            if lines.is_empty() {
+                lines.push_str(
+                    "  run on this machine by themselves once they are in the project, among the \
+                     files bailey knows of:\n",
+                );
+            }
+            let _ = writeln!(lines, "    {entry}  [{tool}]");
+        }
+        lines
+    }
+
+    /// The lines that list what differs: first what runs by itself, then every
+    /// marked entry and others up to `limit` in all.
+    pub(crate) fn listing(&self, limit: usize) -> String {
+        let mut lines = self.automatic();
+        let others = || self.differing().filter(|entry| entry.runner().is_none());
+        if !lines.is_empty() && others().next().is_some() {
+            lines.push_str("  the others:\n");
+        }
+        let marked = others().filter(|entry| entry.is_marked()).count();
+        let mut room = limit.saturating_sub(marked);
         let mut left = 0;
-        for entry in self.differing() {
+        for entry in others() {
             if !entry.is_marked() {
                 if room == 0 {
                     left += 1;

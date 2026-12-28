@@ -103,8 +103,10 @@ the agent changed too. Afterwards the layer is empty, and the home is untouched.
 the layer is empty, each start takes the project as it is, so your own commits in
 between are no conflict.
 
-Read the diff with the care a patch from a stranger deserves. A script or a file
-in `.git` runs with your authority once it is in the project.
+Read the diff with the care a patch from a stranger deserves. A changed `mise.toml`,
+`.envrc` or hook of git runs with your authority once it is in the project, without you
+starting it. `diff` and `apply` name
+[such files](/guide/workspace#files-that-run-by-themselves) first.
 
 `bailey env reset` drops the project changes and keeps the home. When both sides
 changed a file, enter the environment and copy the agent's version to its home,

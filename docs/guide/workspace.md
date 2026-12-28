@@ -107,6 +107,27 @@ or a file in `.git` that you commit runs with your authority the next time a too
 of yours picks it up, and `git status` alone is enough for some settings in
 `.git/config`.
 
+### Files that run by themselves
+
+Some files need no command of yours. mise reads `mise.toml` when you enter the directory,
+git runs its hooks, and an editor starts its tasks. A program that may write the project
+can leave you such a file, and the next prompt runs it outside the sandbox. mise trusts a
+directory and not what its file says, so it does not ask again.
+
+bailey lists the ones it knows first, with the tool that runs them:
+
+```
+bailey: workspace /home/you/projects/thing: 1 added, 2 modified, 0 deleted, 12 KiB of 2 GiB used
+  run on this machine by themselves once they are in the project, among the files bailey knows of:
+    modified  mise.toml  [mise]
+  the others:
+  added     src/new.rs
+  modified  src/main.rs
+```
+
+The list knows mise, direnv, git, husky, lefthook, pre-commit, common editors, Cargo,
+Claude Code, Cursor, CI workflows and `bailey.toml`. It cannot be complete.
+
 A `post_exit` hook runs after this, so it sees the committed project.
 
 Several names for one file count once towards the cap, and each becomes a file of
@@ -118,9 +139,9 @@ If the changes cannot be committed as asked, they are kept and bailey exits with
 1, unless the target failed with a status of its own.
 
 ::: warning The layer lives as long as bailey does
-Changes are in memory until the run ends. If bailey itself is killed, or
-interrupted with Ctrl-C, they are gone and the project is untouched. A
-`--timeout` that ends the target keeps its changes.
+Changes are in memory until the run ends. If bailey itself is killed with
+`SIGKILL`, they are gone and the project is untouched. Ctrl-C, `SIGTERM` and a
+`--timeout` end the target, and its changes are kept.
 :::
 
 ## Reviewing what was kept

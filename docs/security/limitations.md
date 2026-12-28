@@ -237,7 +237,7 @@ to one of them. A second path through the policy itself is refused.
 ### The layer is memory, and ends with bailey
 
 Without an enforced `memory` limit, `disk` is all that bounds what the layer
-takes. If bailey is killed or interrupted before the run ends, the changes are
+takes. If bailey is killed with SIGKILL before the run ends, the changes are
 lost. The project is untouched by that.
 
 The overlay is mounted on the project's directory. If you move or remove that
@@ -248,6 +248,14 @@ Bailey warns about this once the run ends.
 A process outside the sandbox that the target can reach over a granted socket may
 be handed a descriptor into the overlay. It can then still write to the layer
 while bailey reads it.
+
+### Without an overlay a file that runs by itself takes effect at once
+
+A project that is granted with `--allow-write` is the real one. A target that writes a
+`mise.toml`, an `.envrc` or a hook of git there has a tool on the host run it, at your
+next prompt or commit and with your authority. An overlay or an environment holds it
+back, and [names the ones bailey knows](/guide/workspace#files-that-run-by-themselves)
+before a commit.
 
 ### A commit is atomic per file, not as a whole
 

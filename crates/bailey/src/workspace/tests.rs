@@ -138,6 +138,32 @@ fn the_summary_lists_each_kind() {
 }
 
 #[test]
+fn what_runs_by_itself_is_listed_first() {
+    let fixture = Fixture::new(|project| {
+        fs::write(project.join("mise.toml"), "").unwrap();
+        fs::write(project.join(".envrc"), "").unwrap();
+    });
+    fixture.write("a", "new");
+    assert_eq!(fixture.changes(&[]).listing(LISTED), "  added     a\n");
+
+    fixture.write("mise.toml", "changed");
+    fixture.delete(".envrc");
+    let text = fixture.changes(&[]).listing(0);
+    let lines: Vec<_> = text.lines().skip(1).collect();
+    assert_eq!(
+        lines,
+        [
+            "    modified  mise.toml  [mise]",
+            "  the others:",
+            "  and 2 more, which `bailey changes show` lists once the layer is kept"
+        ]
+    );
+
+    let denied = fixture.changes(&["mise.toml"]);
+    assert_eq!(denied.automatic(), "", "it is not written");
+}
+
+#[test]
 fn an_unchanged_copy_is_not_reported() {
     let fixture = Fixture::new(|project| {
         fs::write(project.join("a"), "a").unwrap();

@@ -64,6 +64,7 @@ pub(crate) fn cmd_changes(args: ChangesArgs) -> anyhow::Result<i32> {
         ChangesCommand::Diff(layer) => review::diff(&layer.find()?, &resolve_helper("diff")?)?,
         ChangesCommand::Commit(layer) => {
             let layer = layer.find()?;
+            eprint!("{}", layer.record.changes.automatic());
             workspace::commit_kept(&layer.id).map_err(|refused| anyhow::anyhow!("{refused}"))?;
             for entry in layer.record.changes.refused() {
                 eprintln!("bailey: left out: {entry}");
