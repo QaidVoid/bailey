@@ -18,6 +18,7 @@ use crate::backend::BackendError;
 use crate::backend::enforce::{Exit, Summary, to_host_path};
 use crate::backend::isolation;
 use crate::backend::world::World;
+use crate::launch::signals;
 use crate::policy::{Access, FsRule, OnExit, Policy};
 pub(crate) use commit::DeferredSignals;
 use commit::{Conflict, Stopped, apply, conflicts, open_project};
@@ -590,7 +591,7 @@ fn terminal_modes() -> Option<libc::termios> {
 fn ask(project: &Path, modes: Option<&libc::termios>) -> OnExit {
     use std::io::Write as _;
 
-    reclaim_terminal();
+    signals::reclaim_terminal();
     unsafe {
         if let Some(modes) = modes {
             libc::tcsetattr(0, libc::TCSANOW, modes);
@@ -610,27 +611,6 @@ fn ask(project: &Path, modes: Option<&libc::termios>) -> OnExit {
         "c" | "commit" => OnExit::Commit,
         "d" | "discard" => OnExit::Discard,
         _ => OnExit::Keep,
-    }
-}
-
-/// Put bailey in the foreground of its terminal, if the group that was there is
-/// gone. An interactive shell leaves its own there when it exits.
-fn reclaim_terminal() {
-    use nix::sys::signal::{SigSet, Signal};
-
-    let front = unsafe { libc::tcgetpgrp(0) };
-    let gone = || {
-        let answered = unsafe { libc::kill(-front, 0) } == 0;
-        !answered && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-    };
-    if front < 0 || front > 0 && !gone() {
-        return;
-    }
-    let mut stops = SigSet::empty();
-    stops.add(Signal::SIGTTOU);
-    if let Ok(before) = stops.thread_swap_mask(nix::sys::signal::SigmaskHow::SIG_BLOCK) {
-        unsafe { libc::tcsetpgrp(0, libc::getpgrp()) };
-        let _ = before.thread_set_mask();
     }
 }
 

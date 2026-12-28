@@ -4,6 +4,8 @@
 //! the assertions are about what the shell and its children can reach, which is
 //! the property the command exists for.
 mod common;
+#[path = "common/terminal.rs"]
+mod terminal;
 
 use std::fs;
 use std::io::{Read, Write};
@@ -814,4 +816,27 @@ print('host-echo-ok')
     );
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(stdout(&output), "host-echo-ok\n", "{}", stderr(&output));
+}
+
+#[test]
+fn a_script_has_its_terminal_back_after_a_shell() {
+    let (root, project, _private) = workspace();
+    for shell in ["/bin/bash", "/bin/sh"] {
+        let script = "\"$0\" shell; read -r line; echo \"it read $line\"";
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", script, bailey()])
+            .current_dir(&project)
+            .env("HOME", root.path().join("home"))
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("TERM", "dumb")
+            .env("SHELL", shell);
+        let mut terminal = terminal::Terminal::start(command);
+        terminal.send("echo \"[$BAILEY_SANDBOX]\"\n").expect("[1]");
+        terminal.send("exit\n").send("a line\n");
+        let (code, seen) = terminal.finish();
+        assert_eq!(code, Some(0), "{shell}: {seen}");
+        assert!(seen.contains("it read a line"), "{shell}: {seen}");
+    }
 }

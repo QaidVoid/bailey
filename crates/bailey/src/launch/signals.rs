@@ -53,7 +53,29 @@ fn pass_on() {
     }
 }
 
-/// The process signals are passed on to, until this is dropped.
+/// Put bailey in the foreground of its terminal, if the group that was there is
+/// gone. An interactive shell leaves its own there when it exits.
+pub(crate) fn reclaim_terminal() {
+    use nix::sys::signal::{SigSet, Signal};
+
+    let front = unsafe { libc::tcgetpgrp(0) };
+    let gone = || {
+        let answered = unsafe { libc::kill(-front, 0) } == 0;
+        !answered && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    };
+    if front <= 0 || !gone() {
+        return;
+    }
+    let mut stops = SigSet::empty();
+    stops.add(Signal::SIGTTOU);
+    if let Ok(before) = stops.thread_swap_mask(nix::sys::signal::SigmaskHow::SIG_BLOCK) {
+        unsafe { libc::tcsetpgrp(0, libc::getpgrp()) };
+        let _ = before.thread_set_mask();
+    }
+}
+
+/// The process signals are passed on to, until this is dropped. The terminal is
+/// taken back then.
 pub(crate) struct Following<'a>(PhantomData<&'a PidFd>);
 
 /// Pass signals on to `process` from now on, and the one that came before.
@@ -67,6 +89,7 @@ pub(crate) fn follow(process: &PidFd) -> Following<'_> {
 impl Drop for Following<'_> {
     fn drop(&mut self) {
         FOLLOWED.store(-1, Ordering::SeqCst);
+        reclaim_terminal();
     }
 }
 
