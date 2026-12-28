@@ -9,11 +9,11 @@ use crate::backend::network;
 use crate::backend::world::{self, World};
 use crate::cli::flags::{PolicyArgs, WorkspaceArgs};
 use crate::hooks::{self, Hooks};
+use crate::launch::Launch;
 use crate::launch::network::{
     check_network_contradictions, collect_forwards, collect_publish_ports, network_decision,
 };
-use crate::launch::target::resolve_target;
-use crate::launch::{Launch, bare};
+use crate::launch::target::split_command;
 use crate::policy::{Access, Policy};
 use crate::profiles;
 use crate::workspace;
@@ -31,7 +31,7 @@ pub(crate) struct ShowArgs {
 }
 
 pub(crate) fn cmd_show(args: ShowArgs) -> anyhow::Result<i32> {
-    let target = bare(resolve_target(&args.command[0])?);
+    let target = split_command(args.command)?;
     let mut launch = Launch::of(target, &args.policy, None)?;
     args.workspace.apply(&mut launch.policy.workspace)?;
     print_sources(&launch);

@@ -101,6 +101,17 @@ fn a_shell_and_an_environment_have_the_same_statuses() {
 }
 
 #[test]
+fn a_mistyped_option_is_not_taken_for_a_program() {
+    let dir = tempfile::tempdir().unwrap();
+    for command in ["run", "show"] {
+        let output = output(dir.path(), &[command, "--alow-read", ".", "sh"]);
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{command}");
+        assert!(said.contains("is not an option"), "{command}: {said}");
+    }
+}
+
+#[test]
 fn a_report_says_whose_status_it_is() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("report.json");
