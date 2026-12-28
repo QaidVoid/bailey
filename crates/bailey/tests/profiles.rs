@@ -679,3 +679,58 @@ fn a_read_only_path_through_a_denied_link_stays_read_only() {
         assert!(!file.exists(), "{kept} {denied}: {said}");
     }
 }
+
+#[test]
+fn a_read_only_path_is_so_under_every_name_that_shows_it() {
+    if !bailey::backend::isolation::available() {
+        common::skip("needs user namespaces");
+        return;
+    }
+    let all = "write = [\"~/ext\", { path = \"~/ext/sub\", at = \"/z\" }]";
+    let linked = "write = [{ path = \"~/work\", at = \"/x\" }, \"~/ext\"]";
+    let through = "write = [\"~/work\", \"~/link/sub\"]";
+    for (config, names) in [
+        (
+            format!("{all}\nread_only = [\"~/ext/sub/kept\"]"),
+            &["ext/sub/kept", "/z/kept"][..],
+        ),
+        (
+            format!("{all}\nread_only = [\"~/ext\"]"),
+            &["ext", "ext/sub/kept", "/z", "/z/kept"],
+        ),
+        (
+            format!("{linked}\nread_only = [\"/x/out/sub/kept\"]\ndeny = [\"/x/out\"]"),
+            &["ext/sub/kept"],
+        ),
+        (
+            format!("{through}\nread_only = [\"~/work/out/sub/kept\"]\ndeny = [\"~/work/out\"]"),
+            &["link/sub/kept"],
+        ),
+    ] {
+        let user = User::new("", &[]);
+        fs::create_dir_all(user.path("ext/sub/kept")).unwrap();
+        std::os::unix::fs::symlink("../ext", user.path("work/out")).unwrap();
+        std::os::unix::fs::symlink("ext", user.path("link")).unwrap();
+        fs::write(
+            user.path("policy.toml"),
+            format!("[filesystem]\n{config}\n"),
+        )
+        .unwrap();
+        let mut command = user.command(&["run", "-c"]);
+        command.arg(user.path("policy.toml"));
+        let script = "for dir; do echo x > $dir/file; done; echo ran";
+        command.args(["/bin/sh", "-c", script, "sh"]);
+        command.args(names.iter().map(|name| user.path(name)));
+        let output = command.output().unwrap();
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.stdout, b"ran\n", "{config}: {said}");
+        assert_eq!(
+            said.matches("Read-only file system").count(),
+            names.len(),
+            "{config}: {said}"
+        );
+        for place in ["ext/file", "ext/sub/file", "ext/sub/kept/file"] {
+            assert!(!user.path(place).exists(), "{config}: {place}: {said}");
+        }
+    }
+}

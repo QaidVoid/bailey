@@ -77,6 +77,7 @@ pub struct Conceal {
 /// anything about: asking it of `visible` for a relocated grant asks about a
 /// name that exists nowhere, so a lost path is skipped in silence and a name
 /// that happens to collide with a host directory errors on the wrong path.
+#[derive(Clone)]
 pub struct ReadOnly {
     /// Where the path lives on the host.
     pub host: PathBuf,

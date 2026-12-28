@@ -256,8 +256,7 @@ pub(super) fn build_isolation_plan(
         let source = bind.source.canonicalize();
         (source.unwrap_or_else(|_| bind.source.clone()), bind)
     };
-    let sources: Vec<(PathBuf, &BindMount)> = binds.iter().map(resolved).collect();
-    let project = overlay.as_ref().map(resolved);
+    let sources: Vec<(PathBuf, &BindMount)> = binds.iter().chain(&overlay).map(resolved).collect();
     let shown = |path: &Path| {
         let mut all = binds.iter().chain(&overlay);
         all.any(|bind| path.starts_with(&bind.source))
@@ -281,13 +280,10 @@ pub(super) fn build_isolation_plan(
             Err(error) if shown(path) => return Err(unreadable_denial(path, &error)),
             Err(_) => continue,
         };
-        let carriers: Vec<&(PathBuf, &BindMount)> = match &project {
-            Some(project) if place.starts_with(&project.0) => vec![project],
-            _ => sources
-                .iter()
-                .filter(|(source, _)| place.starts_with(source))
-                .collect(),
-        };
+        let carriers: Vec<&(PathBuf, &BindMount)> = sources
+            .iter()
+            .filter(|(source, _)| place.starts_with(source))
+            .collect();
         if carriers.is_empty() {
             continue;
         }
@@ -330,26 +326,38 @@ pub(super) fn build_isolation_plan(
     // where the target sees it. The host spelling travels with it, because the
     // question of whether the sandbox lost the path can only be asked there.
     //
-    // A denial covers the link that an entry may lead through, so the entry then
-    // goes where it really is, unless that is withheld as well.
-    let island = |path: &PathBuf| {
-        let host = match denied(path) {
-            true => path.canonicalize().ok().filter(|real| !denied(real))?,
-            false => path.clone(),
-        };
-        let visible = to_visible_path(policy, &host);
-        let covered = conceal.iter().any(|cover| visible.starts_with(&cover.path));
-        (!covered).then_some(ReadOnly { host, visible })
-    };
-    let islands = policy.read_only.iter().filter_map(island);
+    // It holds under every name that shows the place, as a denial does. A name
+    // that is withheld needs no entry.
+    let mut islands = Vec::new();
+    for path in &policy.read_only {
+        let host = to_host_path(policy, path);
+        let mut names = Vec::new();
+        if !denied(&host) {
+            names.push(to_visible_path(policy, path));
+        }
+        if let Some(real) = host.canonicalize().ok().filter(|real| !denied(real)) {
+            for (source, bind) in &sources {
+                if let Ok(relative) = real.strip_prefix(source) {
+                    names.push(bind.at.join(relative).components().collect());
+                } else if source.starts_with(&real) {
+                    names.push(bind.at.clone());
+                }
+            }
+        }
+        names.retain(|name| !conceal.iter().any(|cover| name.starts_with(&cover.path)));
+        islands.extend(names.into_iter().map(|visible| ReadOnly {
+            host: host.clone(),
+            visible,
+        }));
+    }
     let grants = unwritable_beneath_implicit(policy, world, implicit_write)
         .into_iter()
         .chain(metadata_read_only(policy))
         .filter(|entry| !denied(&entry.host));
-    let mut read_only: Vec<ReadOnly> = islands.chain(grants).collect();
+    let mut read_only: Vec<ReadOnly> = islands.iter().cloned().chain(grants).collect();
     read_only.sort_by(|a, b| a.visible.cmp(&b.visible));
     read_only.dedup_by(|a, b| a.visible == b.visible);
-    let writable = writable_beneath(policy, &read_only);
+    let writable = writable_beneath(policy, &islands, &read_only);
 
     // The interception bundle: bound read-only over every
     // system trust path the reconstructed root carries, and the host's own
@@ -542,18 +550,17 @@ fn unwritable_beneath_implicit(
 
 /// Writable grants beneath a path in `read_only` that the policy does not name
 /// as an island, as the target sees them. An island holds for all beneath it.
-fn writable_beneath(policy: &Policy, read_only: &[ReadOnly]) -> Vec<PathBuf> {
-    let islands: Vec<PathBuf> = policy
-        .read_only
-        .iter()
-        .map(|path| to_visible_path(policy, path))
-        .collect();
+fn writable_beneath(policy: &Policy, islands: &[ReadOnly], read_only: &[ReadOnly]) -> Vec<PathBuf> {
     let mut writable: Vec<PathBuf> = policy
         .filesystem
         .iter()
         .filter(|rule| rule.access.contains(policy::Access::WRITE))
         .map(|rule| rule.visible().clone())
-        .filter(|path| !islands.iter().any(|island| path.starts_with(island)))
+        .filter(|path| {
+            !islands
+                .iter()
+                .any(|island| path.starts_with(&island.visible))
+        })
         .filter(|path| {
             read_only
                 .iter()

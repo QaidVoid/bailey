@@ -137,7 +137,9 @@ write = ["~/.local/share/thing"]
 read_only = ["~/.local/share/thing/versions"]
 ```
 
-Unlike `deny`, the contents stay readable; only writes are refused. It is
+Unlike `deny`, the contents stay readable; only writes are refused. That holds
+under every name the target has for the path, also where another grant shows it
+elsewhere with `at`. It is
 enforced by mounting the path over itself read-only, which the VFS honours
 whatever Landlock says, so it needs the isolation layer. That is the default;
 under `--no-isolate` the run warns and the path stays writable.
