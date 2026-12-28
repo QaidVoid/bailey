@@ -344,6 +344,7 @@ mod tests {
     /// that refuses a fallback audit; only an inherited listener does.
     #[test]
     fn a_fallback_audit_runs_over_inherited_plain_filters() {
+        let _env = crate::test_support::env_lock();
         if !matches!(
             crate::backend::probe::fallback_status(),
             crate::backend::probe::FallbackStatus::Available
@@ -355,6 +356,9 @@ mod tests {
         // libtest worker thread does not reach `/proc/self/status` on every
         // kernel, and the target would inherit nothing. The fork makes the
         // inherited stack real.
+        //
+        // The child runs far more than a call or two, so no other thread may hold
+        // the environment when it is made: the child would wait for it forever.
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0, "fork failed: {}", std::io::Error::last_os_error());
         if pid == 0 {

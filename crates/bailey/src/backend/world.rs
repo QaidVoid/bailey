@@ -681,6 +681,7 @@ mod tests {
 
     #[test]
     fn a_value_that_is_not_text_is_passed_as_it_is() {
+        let _env = crate::test_support::env_lock();
         use std::os::unix::ffi::OsStringExt;
 
         let value = OsString::from_vec(b"\xff".to_vec());
@@ -700,6 +701,7 @@ mod tests {
 
     #[test]
     fn caller_secrets_do_not_reach_the_target() {
+        let _env = crate::test_support::env_lock();
         unsafe { std::env::set_var("BAILEY_TEST_SECRET", "hunter2") };
         let policy = policy_granting(&["/usr"]);
         let world = World::derive(Path::new("/opt/game/game"), &policy, false);
@@ -715,6 +717,7 @@ mod tests {
 
     #[test]
     fn named_variables_are_passed_and_denied() {
+        let _env = crate::test_support::env_lock();
         unsafe { std::env::set_var("BAILEY_TEST_PASSED", "yes") };
         unsafe { std::env::set_var("BAILEY_TEST_PREFIXED", "yes") };
         let mut policy = policy_granting(&["/usr"]);
@@ -745,6 +748,7 @@ mod tests {
     /// the value travels to the broker alone.
     #[test]
     fn a_credential_env_name_is_denied_when_passed_and_set() {
+        let _env = crate::test_support::env_lock();
         unsafe { std::env::set_var("BAILEY_CRED_SOURCE", "secret-value") };
         let mut policy = policy_granting(&["/usr"]);
         policy.env.pass = vec!["BAILEY_CRED_*".into()];
@@ -802,6 +806,7 @@ mod tests {
 
     #[test]
     fn display_variables_follow_their_grant() {
+        let _env = crate::test_support::env_lock();
         unsafe { std::env::set_var("XDG_RUNTIME_DIR", "/run/user/4242") };
         unsafe { std::env::set_var("WAYLAND_DISPLAY", "wayland-0") };
 

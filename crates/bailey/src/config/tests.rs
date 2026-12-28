@@ -411,6 +411,7 @@ fn a_connect_entry_in_the_same_layer_as_its_deny_is_refused() {
 /// that turns out to be a directory are all shapes a real session has.
 #[test]
 fn the_wayland_template_never_grants_above_the_socket() {
+    let _env = crate::test_support::env_lock();
     let runtime = tempfile::tempdir().unwrap();
     let rt = runtime.path();
     fs::create_dir(rt.join("sub")).unwrap();
@@ -1480,6 +1481,7 @@ fn an_unknown_dns_value_is_rejected_naming_the_layer() {
 
 #[test]
 fn variables_expand_in_paths() {
+    let _env = crate::test_support::env_lock();
     unsafe { std::env::set_var("BAILEY_TEST_DIR", "/run/user/4242") };
     let layers = [layer(
         "/base",
@@ -1537,6 +1539,7 @@ fn a_path_naming_an_unset_variable_is_dropped() {
 
 #[test]
 fn a_grant_an_unset_variable_emptied_is_dropped() {
+    let _env = crate::test_support::env_lock();
     unsafe { std::env::remove_var("BAILEY_TEST_EMPTY_GRANT") };
     let layers = [layer(
         "/base",
@@ -1551,6 +1554,7 @@ fn a_grant_an_unset_variable_emptied_is_dropped() {
 
 #[test]
 fn env_values_expand_like_paths_do() {
+    let _env = crate::test_support::env_lock();
     unsafe { std::env::set_var("BAILEY_TEST_BIN", "/opt/toolchain/bin") };
     let layers = [layer(
         "/base",
@@ -1720,6 +1724,7 @@ fn flag_paths_resolve_against_the_working_directory() {
 
 #[test]
 fn flag_paths_expand_variables() {
+    let _env = crate::test_support::env_lock();
     unsafe { std::env::set_var("BAILEY_TEST_FLAG_PATH", "/opt/flag") };
     assert_eq!(
         expand_flag_path("${BAILEY_TEST_FLAG_PATH}/bin").unwrap(),
