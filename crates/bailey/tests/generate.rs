@@ -384,9 +384,11 @@ fn a_recorded_run_produces_a_policy_that_run_accepts() {
     let dir = tempfile::tempdir().unwrap();
     // The program and its data share a directory, so reading the data is a
     // routine finding rather than a high-risk one held back for review.
-    let program = dir.path().join("program");
+    let place = dir.path().join("place");
+    fs::create_dir(&place).unwrap();
+    let program = place.join("program");
     common::copy_program("/bin/cat", &program);
-    let data = dir.path().join("data.txt");
+    let data = place.join("data.txt");
     fs::write(&data, "recorded\n").unwrap();
 
     // Without a policy for it, the data is not granted and the read fails.

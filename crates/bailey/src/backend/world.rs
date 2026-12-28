@@ -465,11 +465,16 @@ fn covered_by_grant(policy: &Policy, path: &Path) -> bool {
 /// `dir`, which then exists in the sandbox too.
 ///
 /// The target is granted without being asked for. A program that is only
-/// started from its own directory keeps its files in its home.
+/// started from its own directory keeps its files in its home. So does one
+/// started from `/`, since the system directories of every run lie there.
 fn grants_within(policy: &Policy, dir: &Path, target: &Path) -> bool {
-    policy.filesystem.iter().any(|rule| {
-        rule.at.is_none() && rule.path.starts_with(dir) && rule.path != target && rule.path.exists()
-    })
+    dir != Path::new("/")
+        && policy.filesystem.iter().any(|rule| {
+            rule.at.is_none()
+                && rule.path.starts_with(dir)
+                && rule.path != target
+                && rule.path.exists()
+        })
 }
 
 /// Whether a `connect` entry names a socket beneath `dir`.

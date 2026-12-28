@@ -2,7 +2,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::backend::Target;
 use crate::launch::status::{NOT_EXECUTED, NOT_FOUND, Unusable};
@@ -70,7 +70,7 @@ pub(crate) fn resolve_target(name: &OsStr) -> anyhow::Result<PathBuf> {
     let shown = name.display();
     let unusable = |status, reason| Unusable { reason, status };
     let found = if name.as_encoded_bytes().contains(&b'/') {
-        absolute(Path::new(name))
+        without_steps_up(absolute(Path::new(name)))
     } else {
         on_path(name)
             .ok_or_else(|| unusable(NOT_FOUND, format!("`{shown}` was not found on PATH")))?
@@ -129,6 +129,17 @@ fn toml_string(path: &Path) -> String {
 
 pub(crate) fn absolute(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// `path` with the directory it is in resolved where it has a `..`, since a
+/// sandbox may not have the directory that the step leads out of.
+fn without_steps_up(path: PathBuf) -> PathBuf {
+    if !path.components().any(|part| part == Component::ParentDir) {
+        return path;
+    }
+    let dir = path.parent().and_then(|dir| dir.canonicalize().ok());
+    let place = dir.zip(path.file_name()).map(|(dir, name)| dir.join(name));
+    place.unwrap_or(path)
 }
 
 /// The directory the target actually lives in.

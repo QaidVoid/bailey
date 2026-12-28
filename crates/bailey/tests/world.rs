@@ -389,6 +389,41 @@ fn no_staging_directory_is_left_behind() {
 }
 
 #[test]
+fn a_run_from_the_root_begins_in_its_private_home() {
+    if !isolation_active() {
+        return common::skip("isolation unavailable on this host");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().canonicalize().unwrap();
+    let output = Command::new(bailey())
+        .args(["run", "/bin/sh", "-c", "pwd; echo x > file"])
+        .current_dir("/")
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", home.join("data"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(stdout_of(&output), home.to_str().unwrap());
+}
+
+/// The directory a `..` leads out of is not in the sandbox.
+#[test]
+fn a_target_is_found_through_a_step_up() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["tool", "project"] {
+        fs::create_dir(dir.path().join(name)).unwrap();
+    }
+    std::os::unix::fs::symlink("/bin/true", dir.path().join("tool/works")).unwrap();
+    let output = Command::new(bailey())
+        .args(["run", "../tool/works"])
+        .current_dir(dir.path().join("project"))
+        .env("XDG_DATA_HOME", dir.path().join("data"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
 fn a_target_under_the_home_keeps_its_private_home() {
     let dir = tempfile::tempdir().unwrap();
     let home = std::env::var("HOME").unwrap();

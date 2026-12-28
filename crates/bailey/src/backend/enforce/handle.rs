@@ -216,6 +216,7 @@ pub(super) fn start_plain(
     confine: impl FnMut() -> io::Result<()> + Send + Sync + 'static,
 ) -> Result<Started, BackendError> {
     unsafe { command.pre_exec(confine) };
+    isolation::execute_only(&mut command).map_err(BackendError::Io)?;
     let mut child = command.spawn().map_err(BackendError::starting)?;
     let pid = child.id();
     Ok(Started {

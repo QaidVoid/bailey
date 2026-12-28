@@ -6,10 +6,11 @@
 //! the enforcement `pre_exec`, before Landlock and seccomp are applied, and is
 //! fully unprivileged via the user namespace.
 
-use std::ffi::{CString, OsString};
+use std::ffi::{CString, OsStr, OsString};
 use std::fs;
 use std::io::{self, Read};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -584,11 +585,39 @@ pub(crate) fn run_as_init(
             })
         };
     }
+    execute_only(&mut command)?;
     let pid = command.spawn()?.id();
     let supervisor = hand_over(unsafe { OwnedFd::from_raw_fd(handoff) }, pid)?;
     let status = supervise(pid);
     let _ = send_status(supervisor.as_raw_fd(), status);
     unsafe { libc::_exit(status_code(status)) }
+}
+
+/// Have `command` fail where the kernel cannot execute its program, which is a
+/// path. The standard library may give such a file to `sh` instead, depending
+/// on what else is to be done before the execution. The variables that were set
+/// on `command` are the whole environment.
+pub(crate) fn execute_only(command: &mut Command) -> io::Result<()> {
+    let text = |words: &[&OsStr]| CString::new(words.join(OsStr::new("=")).into_vec());
+    let program = text(&[command.get_program()])?;
+    let args = std::iter::once(command.get_program()).chain(command.get_args());
+    let args = args
+        .map(|arg| text(&[arg]))
+        .collect::<Result<Vec<_>, _>>()?;
+    let env = command.get_envs();
+    let env = env.filter_map(|(key, value)| Some(text(&[key, value?])));
+    let env = env.collect::<Result<Vec<_>, _>>()?;
+    let pointers = |texts: &[CString]| -> Vec<*const libc::c_char> {
+        let texts = texts.iter().map(|text| text.as_ptr());
+        texts.chain([std::ptr::null()]).collect()
+    };
+    let execute = move || {
+        let (args, env) = (pointers(&args), pointers(&env));
+        unsafe { libc::execve(program.as_ptr(), args.as_ptr(), env.as_ptr()) };
+        Err(io::Error::last_os_error())
+    };
+    unsafe { command.pre_exec(execute) };
+    Ok(())
 }
 
 /// Let an observer on the host read this process, which has only the target's
