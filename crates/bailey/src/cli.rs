@@ -1634,7 +1634,8 @@ fn egress_ruleset(
     ruleset.push_str(
         "\tchain output {\n\
          \t\ttype filter hook output priority 0; policy drop;\n\
-         \t\tct state established,related accept\n",
+         \t\tct state established,related accept\n\
+         \t\ticmpv6 type nd-neighbor-solicit accept\n",
     );
     if denied_any.elements(false).is_some() {
         ruleset.push_str("\t\tip daddr @denied4 drop\n");
@@ -5307,6 +5308,19 @@ mod tests {
 
     /// The chain a plain allowed run gets: policy drop, replies accepted,
     /// namespace loopback kept alive, and nothing else open.
+    /// Without the lookup IPv6 works only while the router's address is
+    /// still remembered from before the rules were installed.
+    #[test]
+    fn the_egress_chain_lets_ipv6_look_up_its_router() {
+        let network = crate::policy::NetworkPolicy {
+            egress: Egress::DenyAll,
+            ..Default::default()
+        };
+        let rules = egress_ruleset(&[], &network, &[], &[]);
+        assert_eq!(rules.matches("icmpv6").count(), 1, "{rules}");
+        assert!(rules.contains("\t\ticmpv6 type nd-neighbor-solicit accept\n"));
+    }
+
     #[test]
     fn the_egress_chain_defaults_to_drop_and_keeps_loopback() {
         let network = crate::policy::NetworkPolicy {
