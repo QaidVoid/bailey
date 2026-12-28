@@ -68,6 +68,18 @@ pub fn environments() -> bool {
     }
 }
 
+/// Copy the program at `from`, to be started from `to`.
+///
+/// Another process does it. A test that forks meanwhile would inherit a
+/// descriptor of the copy that is open for writing, and nothing can be executed
+/// while one is.
+pub fn copy_program(from: impl AsRef<Path>, to: impl AsRef<Path>) {
+    let copied = std::process::Command::new("cp")
+        .args([from.as_ref(), to.as_ref()])
+        .status();
+    assert!(copied.unwrap().success());
+}
+
 /// The current thread's name, `None` when there is none to report.
 ///
 /// A missing name means the check has no test to attribute the skip to, so

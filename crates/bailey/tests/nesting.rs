@@ -34,7 +34,7 @@ fn project(store: &Path) -> (tempfile::TempDir, PathBuf) {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("project");
     fs::create_dir(&dir).unwrap();
-    fs::copy(bailey(), dir.join("bailey-bin")).unwrap();
+    common::copy_program(bailey(), dir.join("bailey-bin"));
 
     let config = dir.join("bailey.toml");
     fs::write(&config, "[filesystem]\nread = [\".\"]\n").unwrap();

@@ -2,6 +2,7 @@ audit::a_fallback_trace_carries_measured_usage # this kernel reports no pids.pea
 audit::a_short_lived_child_is_recorded_when_scoping_by_cgroup[ebpf] # no audit helper configured
 audit::a_timed_out_audit_reports_what_it_recorded[ebpf] # no audit helper configured
 audit::an_audit_of_a_network_mode_it_cannot_honour_names_the_gap[ebpf] # no audit helper configured
+audit::an_audit_takes_the_flags_of_a_run[ebpf] # no audit helper configured
 audit::an_ungranted_egress_attempt_is_refused_during_an_audit[ebpf] # no audit helper configured
 audit::an_unmeasured_peak_says_why[ebpf] # no audit helper configured
 ? audit::auto_falls_back_without_a_helper # a helper is discoverable without BAILEY_BPF_HELPER

@@ -254,7 +254,7 @@ fn a_read_only_island_covers_a_write_grant_inside_it() {
 #[test]
 fn a_program_named_relatively_starts_where_it_is_not_granted() {
     let (home, project) = project_in_home("");
-    fs::copy("/bin/true", project.join("program")).unwrap();
+    common::copy_program("/bin/true", project.join("program"));
     let output = run_in_project(home.path(), &project, &["run", "./program"]);
     assert!(output.status.success(), "{output:?}");
     if isolation_active() {

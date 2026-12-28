@@ -392,7 +392,7 @@ fn a_recorded_run_produces_a_policy_that_run_accepts() {
     // The program and its data share a directory, so reading the data is a
     // routine finding rather than a high-risk one held back for review.
     let program = dir.path().join("program");
-    fs::copy("/bin/cat", &program).unwrap();
+    common::copy_program("/bin/cat", &program);
     let data = dir.path().join("data.txt");
     fs::write(&data, "recorded\n").unwrap();
 

@@ -74,26 +74,13 @@ fn a_helper_outside_the_fixed_paths_is_ignored() {
         fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let bailey_copy = beside.join("bailey");
-    fs::copy(bailey(), &bailey_copy).unwrap();
+    common::copy_program(bailey(), &bailey_copy);
 
-    // The copy was just written, and a test forking in parallel can hold its
-    // descriptor for a moment, which the kernel answers with ETXTBSY.
-    let output = (0..100)
-        .find_map(|_| {
-            match pinned_program(&bailey_copy, env.path())
-                .arg("doctor")
-                .env("PATH", &on_path)
-                .env("BAILEY_BPF_HELPER", on_path.join("bailey-bpf-helper"))
-                .output()
-            {
-                Err(error) if error.raw_os_error() == Some(libc::ETXTBSY) => {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                    None
-                }
-                other => Some(other),
-            }
-        })
-        .expect("the copy became executable")
+    let output = pinned_program(&bailey_copy, env.path())
+        .arg("doctor")
+        .env("PATH", &on_path)
+        .env("BAILEY_BPF_HELPER", on_path.join("bailey-bpf-helper"))
+        .output()
         .unwrap();
     let report = String::from_utf8_lossy(&output.stdout);
 
@@ -940,7 +927,7 @@ fn a_nested_fallback_audit_is_refused() {
 
     let dir = tempfile::tempdir().unwrap();
     let inner = dir.path().join("bailey-bin");
-    fs::copy(bailey(), &inner).unwrap();
+    common::copy_program(bailey(), &inner);
     let config = dir.path().join("audit.toml");
     fs::write(
         &config,
@@ -993,7 +980,7 @@ fn an_audit_inside_bailey_run_records() {
 
     let dir = tempfile::tempdir().unwrap();
     let inner = dir.path().join("bailey-bin");
-    fs::copy(bailey(), &inner).unwrap();
+    common::copy_program(bailey(), &inner);
     let config = dir.path().join("run.toml");
     fs::write(
         &config,

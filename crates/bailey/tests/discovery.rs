@@ -1,5 +1,7 @@
 //! Integration tests for config discovery and argument handling.
 
+mod common;
+
 use std::fs;
 use std::process::Command;
 
@@ -72,7 +74,7 @@ fn target_arguments_are_not_parsed_by_bailey() {
 fn target_outside_system_paths_runs_without_config() {
     let dir = tempfile::tempdir().unwrap();
     let program = dir.path().join("program");
-    fs::copy("/bin/true", &program).unwrap();
+    common::copy_program("/bin/true", &program);
 
     let output = Command::new(bailey())
         .arg("run")

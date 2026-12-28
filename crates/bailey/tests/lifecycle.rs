@@ -75,7 +75,17 @@ impl Fixture {
     /// Start a run in a process group of its own, send it `signal` once its
     /// target is up, and return how it ended.
     fn interrupted(&self, signal: i32, whole_group: bool, args: &[&str]) -> Output {
-        let child = self.command(args).process_group(0).spawn().unwrap();
+        let mut command = self.command(args);
+        command.process_group(0);
+        // A shell that starts the tests in the background has it ignored, which
+        // the target would inherit.
+        unsafe {
+            command.pre_exec(move || {
+                libc::signal(signal, libc::SIG_DFL);
+                Ok(())
+            });
+        }
+        let child = command.spawn().unwrap();
         let pid = child.id() as i32;
         let up = Instant::now() + Duration::from_secs(20);
         let ready = self.path("data/ready");
