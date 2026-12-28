@@ -40,8 +40,7 @@ pub(crate) struct Proposal {
 pub(crate) enum Withheld {
     /// It is the home, something above it, or a secret.
     Never,
-    /// The path does not exist, and could only be created in a directory that
-    /// is not to be granted.
+    /// The path has to be created, in a directory that is not to be granted.
     CreatedIn(PathBuf, String),
 }
 
@@ -51,7 +50,7 @@ impl std::fmt::Display for Withheld {
             Self::Never => f.write_str("a grant of it would cover your home or a secret"),
             Self::CreatedIn(dir, reason) => write!(
                 f,
-                "it does not exist, and `{}`, where it would be created, {reason}",
+                "it has to be created in `{}`, which {reason}",
                 dir.display()
             ),
         }
@@ -112,7 +111,11 @@ impl Proposal {
                 AccessKind::Write => &mut proposal.write,
                 _ => &mut proposal.execute,
             };
-            match host.place(path, created.contains(path)) {
+            let made_in = match &finding.made_in {
+                None if created.contains(path) => host.above(path),
+                made_in => made_in.as_deref(),
+            };
+            match host.place(path, made_in) {
                 Ok(place) => {
                     let observed = grants.paths.entry(place).or_default();
                     observed.insert(path.clone());
@@ -137,38 +140,45 @@ impl Proposal {
 }
 
 impl Host<'_> {
-    /// The path to grant for `path`, which is its directory where it has to be
-    /// created.
-    fn place(&self, path: &Path, is_created: bool) -> Result<PathBuf, Withheld> {
+    /// The nearest directory above `path` that exists.
+    fn above<'a>(&self, path: &'a Path) -> Option<&'a Path> {
+        let mut above = path.ancestors().skip(1);
+        above.find(|dir| (self.exists)(dir))
+    }
+
+    /// The path to grant for `path`, which is `made_in` where it has to be
+    /// created there.
+    fn place(&self, path: &Path, made_in: Option<&Path>) -> Result<PathBuf, Withheld> {
         let is_never = |path: &Path| never_generated_under_home(path, self.home);
         if is_never(path) || is_never(&followed(path)) {
             return Err(Withheld::Never);
         }
-        if !is_created {
+        let Some(dir) = made_in else {
             return Ok(path.to_path_buf());
-        }
-        let mut above = path.ancestors().skip(1);
-        let dir = above.find(|dir| (self.exists)(dir)).unwrap_or(path);
+        };
         let refused = if !self.may_name(dir) || is_system_path(dir) {
             "is too wide to grant".to_owned()
-        } else if let Some(secret) = self.held_back_in(dir) {
-            format!("holds `{secret}`")
+        } else if let Some(reason) = self.held_back_in(dir) {
+            reason
         } else {
             return Ok(dir.to_path_buf());
         };
         Err(Withheld::CreatedIn(dir.to_path_buf(), refused))
     }
 
-    /// What lies in `dir` that a grant of it must not cover.
+    /// Why a grant of `dir` must not stand for what lies in it.
     fn held_back_in(&self, dir: &Path) -> Option<String> {
-        let mut judged = self
-            .judged
-            .iter()
-            .filter_map(|path| path.strip_prefix(dir).ok());
-        match judged.next() {
-            Some(rest) => Some(rest.display().to_string()),
-            None => (self.secret_in)(dir),
-        }
+        let judged = self.judged.iter();
+        let beneath = judged.filter_map(|path| path.strip_prefix(dir).ok());
+        let named = beneath.map(|rest| rest.display().to_string());
+        let secret = named
+            .filter(|rest| !rest.is_empty())
+            .chain((self.secret_in)(dir))
+            .next();
+        let is_judged = || self.judged.contains(dir);
+        secret
+            .map(|secret| format!("holds `{secret}`"))
+            .or_else(|| is_judged().then(|| "is left for you to judge".to_owned()))
     }
 
     /// Whether a directory is specific enough to name in a grant.

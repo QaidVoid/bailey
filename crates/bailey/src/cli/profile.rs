@@ -101,14 +101,7 @@ fn cmd_profile_generate(args: GenerateArgs) -> anyhow::Result<i32> {
     let Launch { target, policy, .. } = Launch::of(bare(target), &args.policy, None)?;
 
     let pins = pin_destinations(&policy)?;
-    let findings = ungranted(
-        &trace.events,
-        &policy,
-        &target.program,
-        &pins,
-        Observation::Audit,
-    )
-    .findings;
+    let findings = ungranted(&trace, &policy, &target.program, &pins, Observation::Audit).findings;
 
     // Counted apart from the high-risk ones. A finding whose path could not be
     // resolved is dropped whatever the flags say, so folding it into the

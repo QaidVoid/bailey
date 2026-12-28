@@ -55,6 +55,9 @@ pub struct Finding {
     /// Whether a denial or a read-only path in the policy refuses it, which no
     /// further grant changes.
     pub denied: bool,
+    /// The directory to grant where the run made the path itself, since a grant
+    /// of what was not there is skipped.
+    pub made_in: Option<PathBuf>,
 }
 
 /// Diff `trace` against `policy` and return the ungranted accesses, classified
@@ -83,6 +86,7 @@ pub(crate) fn reconcile(
             risk: classify(event.kind, &event.resource, own),
             unresolved: event.resolution == Resolution::Unresolved,
             denied: fs_denied(event, policy),
+            made_in: None,
         });
     }
 
@@ -694,6 +698,7 @@ mod tests {
             risk: Risk::Low,
             unresolved: false,
             denied: false,
+            made_in: None,
         }];
         let (profile, _) = profile_of(&findings, None);
         let parsed: toml::Table = profile.parse().expect(&profile);
@@ -728,6 +733,7 @@ mod tests {
             risk: Risk::Low,
             unresolved: false,
             denied: false,
+            made_in: None,
         }];
         let (profile, withheld) = profile_of(&findings, Some(home));
         assert!(
@@ -788,6 +794,7 @@ mod tests {
             risk: Risk::Low,
             unresolved: false,
             denied: false,
+            made_in: None,
         }];
         let (profile, withheld) = profile_of(&findings, None);
         assert!(profile.contains("read = [\"/game/data.pak\"]"));
@@ -807,6 +814,7 @@ mod tests {
             risk: Risk::Low,
             unresolved: false,
             denied: false,
+            made_in: None,
         }];
         let (profile, _) = profile_of(&findings, None);
         let parsed: toml::Table =
@@ -842,6 +850,7 @@ mod tests {
                 risk: Risk::Low,
                 unresolved: false,
                 denied: false,
+                made_in: None,
             })
             .collect();
         let (profile, withheld) = profile_of(&findings, Some(home));
@@ -865,6 +874,7 @@ mod tests {
             risk: Risk::Low,
             unresolved: false,
             denied: false,
+            made_in: None,
         }];
         let (profile, withheld) = profile_of(&findings, Some(home));
         assert!(profile.contains("/game/data.pak"));
@@ -887,6 +897,7 @@ mod tests {
                 risk: Risk::Low,
                 unresolved: false,
                 denied: false,
+                made_in: None,
             })
             .collect();
         let (profile, _) = profile_of(&findings, Some(home));
@@ -1488,6 +1499,7 @@ mod tests {
             risk: Risk::High("egress".to_owned()),
             unresolved: false,
             denied: false,
+            made_in: None,
         }
     }
 
@@ -1640,6 +1652,7 @@ mod tests {
             risk: Risk::Low,
             unresolved: false,
             denied: false,
+            made_in: None,
         }];
         let (profile, _) = profile_of(&findings, None);
         assert!(profile.contains("bind_ports = [8080]"), "{profile}");

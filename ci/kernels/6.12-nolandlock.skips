@@ -48,6 +48,8 @@ enforce::the_file_limit_is_reported_as_enforced # Landlock unavailable
 enforce::the_url_broker_refuses_non_web_schemes_through_a_run # Landlock unavailable
 enforce::ungranted_path_is_denied # Landlock unavailable
 env::only_a_named_port_is_reached # the host has no address of its own
+explain::a_command_that_cannot_be_repeated_still_has_its_grants_listed[audit] # Landlock unavailable
+explain::a_program_that_the_run_makes_is_granted_by_its_directory # Landlock unavailable
 generate::a_recorded_run_produces_a_policy_that_run_accepts # no audit helper with capabilities on this host
 ? hook::a_hook_that_is_off_does_nothing # a shell the snippets target is not installed
 ? hook::a_shell_asks_once_for_a_project # a shell the snippets target is not installed

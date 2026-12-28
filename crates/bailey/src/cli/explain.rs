@@ -9,7 +9,7 @@ use crate::backend::enforce::{Exit, describe_duration};
 use crate::backend::isolation;
 use crate::backend::world::{SANDBOX_PATH, World};
 use crate::cli::flags::PolicyArgs;
-use crate::event::{AccessEvent, AccessKind, Resolution, Resource};
+use crate::event::{AccessEvent, AccessKind, Resolution, Resource, Trace};
 use crate::launch::firewall::Pin;
 use crate::policy::{Access, Egress, FsRule, NetworkMode, Policy};
 use crate::proposal::{Host, Proposal};
@@ -41,10 +41,10 @@ pub(crate) struct Ungranted {
     hidden: Option<Finding>,
 }
 
-/// The accesses of a run of `program` that `policy` does not grant and a run
-/// does not provide itself.
+/// The accesses in `trace`, of a run of `program`, that `policy` does not grant
+/// and a run does not provide itself.
 pub(crate) fn ungranted(
-    events: &[AccessEvent],
+    trace: &Trace,
     policy: &Policy,
     program: &Path,
     pins: &[Pin],
@@ -52,6 +52,8 @@ pub(crate) fn ungranted(
 ) -> Ungranted {
     let is_isolated = observation == Observation::Run { is_isolated: true };
     let mut provided = policy.clone();
+    let rules = &mut provided.filesystem;
+    rules.retain(|rule| made_in(trace, &rule.path).is_none());
     let world = World::derive(program, policy, is_isolated);
     let storage = world.home_host.iter().filter(|_| !is_isolated);
     let project = policy.workspace.overlay.iter();
@@ -69,11 +71,19 @@ pub(crate) fn ungranted(
     provided.network.bind_ports.extend(published);
 
     let events: Vec<AccessEvent> = match is_isolated {
-        true => events.iter().map(|event| meant(event, &world)).collect(),
-        false => events.to_vec(),
+        true => {
+            let events = trace.events.iter();
+            events.map(|event| meant(event, &world)).collect()
+        }
+        false => trace.events.clone(),
     };
     let own = own_directories(program);
     let mut findings = reconcile(&events, &provided, pins, &own);
+    for finding in &mut findings {
+        if let Resource::Path(path) = &finding.resource {
+            finding.made_in = made_in(trace, path);
+        }
+    }
     let hidden = hidden_directory(&world).filter(|_| is_isolated);
     let is_private = is_isolated && policy.network.mode != NetworkMode::Host;
     let has_egress = policy.network.egress != Egress::DenyAll;
@@ -118,6 +128,23 @@ pub(crate) fn ungranted(
         provided: left_to_a_run,
         hidden,
     }
+}
+
+/// The directory that the run in `trace` made `path` in, if it did. That is the
+/// nearest one above that was there when the run began.
+fn made_in(trace: &Trace, path: &Path) -> Option<PathBuf> {
+    let began = trace.began?;
+    let is_made = |path: &Path| match path.symlink_metadata() {
+        Ok(meta) => meta.created().is_ok_and(|created| created >= began),
+        Err(_) => trace.events.iter().any(|event| {
+            event.kind == AccessKind::Write
+                && matches!(&event.resource, Resource::Path(it) if it.starts_with(path))
+        }),
+    };
+    let mut above = path.ancestors().skip(1);
+    is_made(path)
+        .then(|| above.find(|dir| !is_made(dir)))?
+        .map(Path::to_path_buf)
 }
 
 /// Whether `finding` is more than a look for something that does not exist.
@@ -436,20 +463,27 @@ impl Explanation {
                 true => ("These commands make a profile of it", run.profile(trace)),
                 false => ("This command grants it", run.again(&flags)),
             };
-            if let Some(commands) = commands {
-                let _ = write!(text, "\n{what}:\n  {commands}\n");
-            }
-            let is_long = grants.len() > FEW_GRANTS;
+            let is_listed = grants.len() > FEW_GRANTS || commands.is_none();
+            text.push_str(&match &commands {
+                Some(commands) => format!("\n{what}:\n  {commands}\n"),
+                None => "\nNo command can be printed, because this one has a word that is not \
+                         UTF-8.\n"
+                    .to_owned(),
+            });
             let lines: Vec<String> = grants
                 .iter()
                 .map(|(verb, _, path, observed)| (verb, path, stands_for(path, observed)))
-                .filter(|(_, _, stands_for)| is_long || !stands_for.is_empty())
+                .filter(|(_, _, stands_for)| is_listed || !stands_for.is_empty())
                 .map(|(verb, path, stands_for)| {
                     format!("  {verb:<8} {}{stands_for}\n", spelled(path))
                 })
                 .collect();
             if !lines.is_empty() {
-                let _ = write!(text, "\nWhat it grants:\n{}", lines.concat());
+                let title = match commands {
+                    Some(_) => "What it grants",
+                    None => "What the policy would have to grant",
+                };
+                let _ = write!(text, "\n{title}:\n{}", lines.concat());
             }
         }
         let groups = [

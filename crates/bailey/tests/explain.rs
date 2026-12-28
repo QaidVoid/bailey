@@ -142,6 +142,48 @@ fn a_file_that_is_to_be_created_is_granted_by_its_directory() {
 }
 
 #[test]
+fn a_program_that_the_run_makes_is_granted_by_its_directory() {
+    let Some(user) = User::new() else { return };
+    if !has_landlock() {
+        common::skip("Landlock unavailable");
+        return;
+    }
+    if user.path("project").metadata().unwrap().created().is_err() {
+        common::skip("this filesystem does not say when a file was created");
+        return;
+    }
+    let target = "/bin/sh -c 'mkdir -p new; echo \"#!/bin/sh\" > new/tool; chmod +x new/tool; \
+                  ./new/tool'";
+    let policy = "--allow-read . --allow-write . --allow-exec ./new/tool";
+    for bailey in both() {
+        let bailey = format!("{bailey} {policy}");
+        user.is_told(&bailey, target, &format!("{policy} --allow-exec ."));
+        fs::remove_dir_all(user.path("project/new")).unwrap();
+    }
+}
+
+#[test]
+fn a_command_that_cannot_be_repeated_still_has_its_grants_listed() {
+    let Some(user) = User::new() else { return };
+    let name = r#""$(printf 'z\377')""#;
+    for bailey in both() {
+        let said = user.shell(&format!("bailey {bailey} /bin/cat data/a {name}"));
+        let said = said.stdout + &said.stderr;
+        assert!(said.contains("not UTF-8"), "{said}");
+        assert!(said.contains("  read     ./data/a\n"), "{said}");
+    }
+}
+
+#[test]
+fn the_reason_against_a_new_file_names_the_secret() {
+    let Some(user) = User::new() else { return };
+    user.write("project/out/.env", "x");
+    let said = user.shell("cd out; bailey audit /bin/sh -c 'ls; echo x > new; exit 1'");
+    let reason = "which holds `.env`";
+    assert!(said.stdout.contains(reason), "{}", said.stdout);
+}
+
+#[test]
 fn what_a_careful_user_would_judge_is_not_in_the_command() {
     let Some(user) = User::new() else { return };
     user.write("home/.ssh/id_ed25519", "key");
@@ -394,7 +436,7 @@ fn a_run_that_works_is_not_explained() {
 #[test]
 fn what_a_run_provides_needs_no_grant() {
     let Some(user) = User::new() else { return };
-    let script = "mkdir -p ~/.cache/x; echo 1 > ~/.cache/x/y; cat ~/.cache/x/y; echo 2 > /tmp/z; \
+    let script = "mkdir ~/.cache ~/.cache/x; echo 1 > ~/.cache/x/y; cat ~/.cache/x/y; echo 2 > /tmp/z; \
                   cat /tmp/z; echo 3 > note; exit 4";
     let failed = user.shell(&format!("bailey run --explain /bin/sh -c '{script}'"));
     assert_eq!((failed.code, failed.stdout.as_str()), (Some(4), "1\n2\n"));

@@ -184,7 +184,7 @@ pub(crate) fn cmd_audit(args: AuditArgs) -> anyhow::Result<i32> {
     let mut policy = policy.clone();
     policy.network.bind_ports.extend(&published);
     let program = &target.program;
-    let ungranted = ungranted(&trace.events, &policy, program, &pins, Observation::Audit);
+    let ungranted = ungranted(&trace, &policy, program, &pins, Observation::Audit);
     let explanation = Explanation::of(ungranted);
     let invocation = Invocation::new(&args.policy, Vec::new(), &args.command);
     let saved = args.save_trace.as_deref().filter(|_| unsaved.is_none());

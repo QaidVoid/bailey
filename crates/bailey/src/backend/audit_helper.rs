@@ -27,7 +27,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use bailey_common::{
     ACK, AccessRecord, FAMILY_INET, FAMILY_INET6, FRAME_RECORD, FRAME_SUMMARY, HELLO, KIND_BIND,
@@ -442,6 +442,7 @@ fn resolve_relative(pid: u32, dirfd: i32, path: &Path) -> Option<PathBuf> {
 /// Run `target` under observation via the privileged helper, without
 /// confinement. Kept for callers that explicitly opt out of the audit envelope.
 pub fn run_unconfined(target: &Target) -> Result<(Exit, Trace), BackendError> {
+    let began = SystemTime::now();
     let recorder = Recorder::start()?;
 
     let mut command = Command::new(&target.program);
@@ -465,6 +466,7 @@ pub fn run_unconfined(target: &Target) -> Result<(Exit, Trace), BackendError> {
         child.wait().map_err(BackendError::Io)?
     };
     let mut trace = recorder.finish();
+    trace.began = Some(began);
     // An unconfined run has no cgroup of its own, so there are no peaks to
     // read, and the trace says so rather than leaving them absent silently.
     trace.usage = Some(Usage {

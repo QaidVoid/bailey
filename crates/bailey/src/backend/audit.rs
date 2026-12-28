@@ -14,7 +14,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crate::backend::audit_helper::{self, Recorder};
 use crate::backend::audit_notify::Supervisor;
@@ -130,6 +130,19 @@ pub(crate) struct Recorded {
 /// Where the choice is left open and the eBPF helper cannot run, `falling_back`
 /// is told why before the fallback records.
 pub(crate) fn record(
+    observer: ObserverChoice,
+    backend: EnforceBackend,
+    policy: &Policy,
+    target: &Target,
+    falling_back: impl FnOnce(&BackendError),
+) -> Result<Recorded, BackendError> {
+    let began = SystemTime::now();
+    let mut recorded = observe(observer, backend, policy, target, falling_back)?;
+    recorded.trace.began = Some(began);
+    Ok(recorded)
+}
+
+fn observe(
     observer: ObserverChoice,
     mut backend: EnforceBackend,
     policy: &Policy,

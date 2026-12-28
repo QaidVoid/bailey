@@ -160,7 +160,7 @@ fn explain(
 ) {
     let Observed { trace, pins } = observed;
     let program = &launch.target.program;
-    let ungranted = ungranted(&trace.events, &launch.policy, program, pins, observation);
+    let ungranted = ungranted(trace, &launch.policy, program, pins, observation);
     let explanation = Explanation::of(ungranted);
     eprint!("{}", explanation.told("bailey", exit, invocation, None));
     if let Some(reason) = &trace.loss {

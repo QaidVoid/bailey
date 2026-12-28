@@ -6,6 +6,7 @@
 //! holes in it grants less than the program needs and looks no different.
 
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
@@ -143,6 +144,10 @@ pub struct Trace {
     /// entirely.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loss: Option<String>,
+    /// When the run began, which tells the files it made from those it found.
+    /// `None` on traces written before traces carried it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub began: Option<SystemTime>,
 }
 
 impl Trace {
@@ -163,6 +168,7 @@ impl Trace {
             usage: None,
             observer: Observer::Ebpf,
             loss: None,
+            began: None,
         }
     }
 

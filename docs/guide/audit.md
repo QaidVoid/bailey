@@ -82,7 +82,8 @@ The flags are the grants that the program lacked, in their shortest form:
 - **A file that does not exist is granted through its directory**, since there is nothing
   to grant yet. The output says which file that is for. Where the directory is your home
   or belongs to the system, there is no flag, and the file is listed below with the
-  reason.
+  reason. The same goes for a program that the run builds and then starts, since a
+  grant of the file itself is lost with the next build.
 - **What a run has of its own needs no grant.** Your program gets a private home, a
   private `/tmp` and a private `/dev/shm`, so what it creates there is not listed.
 - **A path that does not exist and was only looked for** is counted, and needs nothing.
