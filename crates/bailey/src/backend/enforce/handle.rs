@@ -16,6 +16,7 @@ use crate::backend::pidfd::PidFd;
 use crate::backend::report::RunReport;
 use crate::backend::{BackendError, fdpass, forward, fuse, isolation, relay};
 use crate::event::Usage;
+use crate::launch::signals;
 use crate::registry::{self, Claim, Process, Running};
 use crate::workspace;
 
@@ -466,6 +467,8 @@ impl RunHandle {
     /// The first call to see the end releases what the run was set up with
     /// and prints its summary. Later calls return the same outcome.
     pub fn wait(&mut self) -> Result<Outcome, BackendError> {
+        let target = self.started.target.try_clone()?;
+        let _following = signals::follow(&target);
         let mut reach = None;
         if self.outcome.is_none() && !self.started.target.wait_exit(self.deadline)? {
             match self.kill() {

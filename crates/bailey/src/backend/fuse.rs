@@ -8,6 +8,8 @@
 //! exists, exactly the standing a `pre_launch` hook has, and a config carrying
 //! one is trusted the way a config carrying hooks is.
 
+use std::fs::DirBuilder;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -50,6 +52,18 @@ impl Mounted {
     }
 }
 
+/// Where each of `mounts` goes once it is mounted, under `run_dir`.
+pub(crate) fn places(mounts: &[FuseMount], run_dir: &Path) -> Vec<Mounted> {
+    mounts
+        .iter()
+        .enumerate()
+        .map(|(index, mount)| Mounted {
+            host: run_dir.join(index.to_string()),
+            at: mount.at.clone(),
+        })
+        .collect()
+}
+
 /// The mounts of one run, unmounted when the guard drops.
 #[derive(Debug, Default)]
 pub(crate) struct FuseGuard {
@@ -65,21 +79,25 @@ impl FuseGuard {
     /// refuses the run: a policy that names a mount which is not there would
     /// otherwise start the target narrower than the policy says.
     pub(crate) fn mount(mounts: &[FuseMount], run_dir: PathBuf) -> Result<Self, BackendError> {
+        let places = places(mounts, &run_dir);
+        let private = |dir: &Path| {
+            let made = DirBuilder::new().mode(0o700).create(dir);
+            made.map_err(|error| {
+                BackendError::Command(format!("`{}` could not be made: {error}", dir.display()))
+            })
+        };
+        private(&run_dir)?;
         let mut guard = Self {
             run_dir,
             mounts: Vec::new(),
         };
-        for (index, mount) in mounts.iter().enumerate() {
-            let host = guard.run_dir.join(index.to_string());
-            std::fs::create_dir_all(&host).map_err(BackendError::Io)?;
-            let ran = run_mount(mount, &host);
-            if ran.is_err() && std::fs::remove_dir(&host).is_ok() {
+        for (mount, place) in mounts.iter().zip(places) {
+            private(&place.host)?;
+            let ran = run_mount(mount, &place.host);
+            if ran.is_err() && std::fs::remove_dir(&place.host).is_ok() {
                 return ran.map(|()| guard);
             }
-            guard.mounts.push(Mounted {
-                host,
-                at: mount.at.clone(),
-            });
+            guard.mounts.push(place);
             ran?;
         }
         Ok(guard)
@@ -170,9 +188,11 @@ fn run_mount(mount: &FuseMount, host: &Path) -> Result<(), BackendError> {
     Ok(())
 }
 
-/// The per-run directory holding this run's mountpoints.
+/// A directory for the mountpoints of a run of this process, under a name that
+/// another user cannot take first.
 pub(crate) fn run_dir() -> PathBuf {
-    PathBuf::from(format!("/tmp/{PREFIX}{}", std::process::id()))
+    let owner = std::process::id();
+    PathBuf::from(format!("/tmp/{PREFIX}{owner}-{}", super::random_suffix()))
 }
 
 /// Remove the run directory of runs that are over.
@@ -191,7 +211,7 @@ pub(crate) fn sweep_stale() {
         let Some(owner) = name
             .to_str()
             .and_then(|name| name.strip_prefix(PREFIX))
-            .and_then(|owner| owner.parse::<u32>().ok())
+            .and_then(|owner| owner.split('-').next()?.parse::<u32>().ok())
         else {
             continue;
         };

@@ -70,7 +70,7 @@ use crate::backend::enforce::ruleset::fs_access_bits;
 use crate::backend::enforce::staging::{StagingGuard, write_generated_files};
 use crate::backend::network::{self, NetworkMode};
 use crate::backend::world::{self, World};
-use crate::backend::{Backend, BackendError, Target};
+use crate::backend::{Backend, BackendError, Target, fuse};
 use crate::policy::{self, Policy};
 use crate::registry::{self, Claim};
 use crate::{environment, workspace};
@@ -127,6 +127,9 @@ pub struct EnforceBackend {
     /// client resolves inside the sandbox to the addresses the netfilter
     /// rules admit. Empty when the policy names no hostname.
     pub(crate) pins: Vec<crate::launch::firewall::Pin>,
+    /// The mounts the caller performs itself, which are placed like the ones
+    /// the policy has this backend perform.
+    pub(crate) mounted: Vec<fuse::Mounted>,
     /// The per-run directory holding the combined trust bundle, when the run
     /// intercepts. The isolation plan binds the bundle file inside it over
     /// the system bundle paths, and the run removes the directory at the end.
@@ -279,7 +282,7 @@ impl EnforceBackend {
             ));
         }
 
-        let (policy, fuse) = prepare::mount_fuse(policy, isolated, &mut report)?;
+        let (policy, fuse) = prepare::mount_fuse(policy, &self.mounted, isolated, &mut report)?;
         let (policy, relays) = prepare::serve_relays(policy, isolated, &mut report)?;
         let forwards = prepare::forwards(&policy, mode)?;
 

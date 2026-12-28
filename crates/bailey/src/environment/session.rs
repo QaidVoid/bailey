@@ -3,11 +3,10 @@
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
@@ -23,6 +22,7 @@ use crate::backend::enforce::{
 use crate::backend::network::NetworkMode;
 use crate::backend::pidfd::PidFd;
 use crate::backend::world::{self, World};
+use crate::launch::signals::{Signals, follow};
 use crate::launch::{Request, bare};
 use crate::policy::{Access, FsRule, Policy, ResourceLimits};
 use crate::workspace;
@@ -314,7 +314,7 @@ fn run(
     });
 
     let (sent, tell) = io::pipe()?;
-    let before = Signals::forward()?;
+    let before = Signals::hold()?;
     let joining = Joining {
         init: init.try_clone()?,
         procs: holder.cgroup.clone(),
@@ -351,8 +351,10 @@ fn run(
             anyhow::bail!("`{}`: {failure}", program.display());
         }
     };
-    follow(joiner.id() as i32);
+    let process = PidFd::open(joiner.id());
+    let following = process.as_ref().ok().map(follow);
     let ended = joiner.wait();
+    drop(following);
     before.restore();
     Ok(Exit::of(ended?).code)
 }
@@ -376,8 +378,9 @@ fn join_and_confine(joining: &Joining) -> io::Result<()> {
         -1 => return Err(io::Error::last_os_error()),
         0 => {}
         session => {
-            follow(session);
-            let _ = keep_only(&[]);
+            let process = PidFd::open(session as u32)?;
+            let _following = follow(&process);
+            let _ = keep_only(&[process.as_fd().as_raw_fd()]);
             let _ = drop_capabilities(false);
             let code = reap(session as u32).map_or(1, |status| Exit::of(status).code);
             unsafe { libc::_exit(code) }
@@ -419,69 +422,4 @@ fn cgroup_refused(procs: &Path, error: &io::Error) -> io::Error {
          not hold: {error}",
         procs.parent().unwrap_or(procs).display()
     ))
-}
-
-/// The process that [`forward`] passes signals on to.
-static SESSION: AtomicI32 = AtomicI32::new(0);
-
-/// A signal that arrived before there was one, or 0.
-static EARLY: AtomicI32 = AtomicI32::new(0);
-
-extern "C" fn forward(signal: libc::c_int) {
-    EARLY.store(signal, Ordering::SeqCst);
-    pass_on();
-}
-
-/// Pass signals on to `session` from now on, and the one that came before.
-fn follow(session: libc::pid_t) {
-    SESSION.store(session, Ordering::SeqCst);
-    pass_on();
-}
-
-fn pass_on() {
-    let session = SESSION.load(Ordering::SeqCst);
-    if session != 0 {
-        match EARLY.swap(0, Ordering::SeqCst) {
-            0 => {}
-            signal => unsafe {
-                libc::kill(session, signal);
-            },
-        }
-    }
-}
-
-/// What this process did with the signals a terminal or a user ends a session
-/// with, before it left them to the session.
-#[derive(Clone)]
-struct Signals(Vec<(libc::c_int, libc::sigaction)>);
-
-impl Signals {
-    /// Ignore what a terminal sends the session too, and pass on the rest.
-    fn forward() -> io::Result<Self> {
-        let passed = forward as extern "C" fn(libc::c_int) as usize;
-        let actions = [
-            (libc::SIGINT, libc::SIG_IGN),
-            (libc::SIGQUIT, libc::SIG_IGN),
-            (libc::SIGTERM, passed),
-            (libc::SIGHUP, passed),
-        ];
-        let mut before = Self(Vec::new());
-        for (signal, handler) in actions {
-            let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-            action.sa_sigaction = handler;
-            action.sa_flags = libc::SA_RESTART;
-            let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
-            if unsafe { libc::sigaction(signal, &action, &mut old) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            before.0.push((signal, old));
-        }
-        Ok(before)
-    }
-
-    fn restore(&self) {
-        for (signal, action) in &self.0 {
-            unsafe { libc::sigaction(*signal, action, std::ptr::null_mut()) };
-        }
-    }
 }

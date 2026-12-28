@@ -111,7 +111,7 @@ pub(super) fn begin_session(
 }
 
 /// Mount what the `[[fuse]]` entries name, as the caller and before any
-/// confinement exists.
+/// confinement exists, unless the caller `mounted` them already.
 ///
 /// The mounts ride into the sandbox as relocated grants of the returned policy,
 /// so they are bound, placed and covered by Landlock like any other grant. A
@@ -119,10 +119,11 @@ pub(super) fn begin_session(
 /// way a nested denial is.
 pub(super) fn mount_fuse(
     policy: Policy,
+    mounted: &[fuse::Mounted],
     isolated: bool,
     report: &mut RunReport,
 ) -> Result<(Policy, fuse::FuseGuard), BackendError> {
-    if policy.fuse.is_empty() {
+    if policy.fuse.is_empty() && mounted.is_empty() {
         return Ok((policy, fuse::FuseGuard::default()));
     }
     if !isolated {
@@ -133,12 +134,18 @@ pub(super) fn mount_fuse(
                 .into(),
         ));
     }
-    fuse::sweep_stale();
-    let guard = fuse::FuseGuard::mount(&policy.fuse, fuse::run_dir())?;
-    for mount in guard.mounts() {
+    let guard = match policy.fuse.as_slice() {
+        [] => fuse::FuseGuard::default(),
+        mounts => {
+            fuse::sweep_stale();
+            fuse::FuseGuard::mount(mounts, fuse::run_dir())?
+        }
+    };
+    let mounted = [mounted, guard.mounts()].concat();
+    for mount in &mounted {
         report.applied(&format!("fuse mount at {}", mount.at().display()));
     }
-    Ok((policy_with_fuse(&policy, guard.mounts()), guard))
+    Ok((policy_with_fuse(&policy, &mounted), guard))
 }
 
 /// Listen on what the `[[socket]]` entries name, as the caller.

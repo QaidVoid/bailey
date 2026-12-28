@@ -4,11 +4,16 @@
 //! run. A failing `pre-launch` hook aborts the run; a `post-exit` hook is
 //! best-effort and does not.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io;
+use std::path::PathBuf;
 use std::process::Command;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicI32, Ordering};
+
+use crate::backend::fuse::{self, FuseGuard, Mounted};
+use crate::launch::signals::Signals;
+use crate::policy::FuseMount;
 
 /// Commands run at defined points in a sandbox run.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -68,12 +73,21 @@ impl Hooks {
     }
 }
 
-/// The hooks of one run, which belong to the process that begins them.
+/// The hooks and the mounts of one run, which belong to the process that begins
+/// them.
 ///
-/// Once the `pre_launch` commands succeeded, the `post_exit` ones run when this
-/// is dropped, however the run went. A process forked meanwhile runs neither.
+/// Once the `pre_launch` commands succeeded, the mounts are undone and the
+/// `post_exit` commands run when this is dropped, however the run went. The
+/// signals that would end this process first are left to the target meanwhile.
+/// A process forked in between undoes nothing.
 pub(crate) struct Lifecycle<'a> {
     hooks: &'a Hooks,
+    mounts: Vec<FuseMount>,
+    /// Where the mountpoints are made, chosen before any fork, so that the
+    /// process that starts the target knows them too.
+    run_dir: PathBuf,
+    mounted: RefCell<FuseGuard>,
+    signals: RefCell<Option<Signals>>,
     owner: Cell<Option<u32>>,
     code: SharedCode,
 }
@@ -117,14 +131,45 @@ impl<'a> Lifecycle<'a> {
     pub(crate) fn of(hooks: &'a Hooks) -> io::Result<Self> {
         Ok(Self {
             hooks,
+            mounts: Vec::new(),
+            run_dir: PathBuf::new(),
+            mounted: RefCell::default(),
+            signals: RefCell::default(),
             owner: Cell::new(None),
             code: SharedCode::new(1)?,
         })
     }
 
-    pub(crate) fn begin(&self) -> Result<(), HookError> {
+    /// Perform `mounts` too, once the `pre_launch` commands succeeded.
+    pub(crate) fn mounting(mut self, mounts: Vec<FuseMount>) -> Self {
+        self.mounts = mounts;
+        self.run_dir = fuse::run_dir();
+        self
+    }
+
+    /// Where the mounts are, or will be once this began.
+    pub(crate) fn places(&self) -> Vec<Mounted> {
+        fuse::places(&self.mounts, &self.run_dir)
+    }
+
+    pub(crate) fn begin(&self) -> anyhow::Result<()> {
+        self.leave_signals()?;
         self.hooks.run_pre_launch()?;
         self.owner.set(Some(std::process::id()));
+        if !self.mounts.is_empty() {
+            fuse::sweep_stale();
+            let mounted = FuseGuard::mount(&self.mounts, self.run_dir.clone())?;
+            self.mounted.replace(mounted);
+        }
+        Ok(())
+    }
+
+    /// Leave the signals that end a run to its target from now on.
+    pub(crate) fn leave_signals(&self) -> io::Result<()> {
+        let mut signals = self.signals.borrow_mut();
+        if signals.is_none() {
+            *signals = Some(Signals::hold()?);
+        }
         Ok(())
     }
 
@@ -137,12 +182,17 @@ impl<'a> Lifecycle<'a> {
 
 impl Drop for Lifecycle<'_> {
     fn drop(&mut self) {
-        if self.owner.get() == Some(std::process::id())
-            && let Err(error) = self
-                .hooks
-                .run_post_exit(self.code.get().load(Ordering::SeqCst))
-        {
-            tell!("bailey: post-exit hook failed: {error}");
+        if self.owner.get() == Some(std::process::id()) {
+            drop(self.mounted.take());
+            let code = self.code.get().load(Ordering::SeqCst);
+            if let Err(error) = self.hooks.run_post_exit(code) {
+                tell!("bailey: post-exit hook failed: {error}");
+            }
+        } else {
+            std::mem::forget(self.mounted.take());
+        }
+        if let Some(signals) = self.signals.take() {
+            signals.restore();
         }
     }
 }

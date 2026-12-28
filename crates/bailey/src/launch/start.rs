@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::backend::enforce::{EnforceBackend, Outcome, Summary};
+use crate::backend::isolation;
 use crate::hooks::Lifecycle;
 use crate::launch::Launch;
 use crate::launch::network::{Prepared, prepare_network, proxy_guard_limit};
@@ -43,7 +44,14 @@ impl Ended {
 /// Start `launch` as `options` say, and wait for it to end.
 pub(crate) fn start(launch: &mut Launch, options: Options) -> anyhow::Result<Ended> {
     let announce = matches!(options.summary, Summary::Text | Summary::Established);
-    let hooks = Lifecycle::of(&launch.hooks)?;
+    let mounts = std::mem::take(&mut launch.policy.fuse);
+    if !mounts.is_empty() && (options.no_isolate || !isolation::available()) {
+        anyhow::bail!(
+            "the policy names fuse mounts, which need namespace isolation to be placed; \
+             run without --no-isolate, or remove the [[fuse]] entries"
+        );
+    }
+    let hooks = Lifecycle::of(&launch.hooks)?.mounting(mounts);
     let prepared = prepare_network(
         &mut launch.policy,
         proxy_guard_limit(options.no_isolate),
@@ -54,7 +62,9 @@ pub(crate) fn start(launch: &mut Launch, options: Options) -> anyhow::Result<End
         Prepared::Elsewhere(code) => return Ok(Ended::Elsewhere(code)),
         Prepared::Here(ground) => ground,
     };
+    hooks.leave_signals()?;
     let backend = EnforceBackend {
+        mounted: hooks.places(),
         isolate: !options.no_isolate,
         summary: options.summary,
         verbose: options.verbose,

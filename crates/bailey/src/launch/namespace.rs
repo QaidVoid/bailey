@@ -12,6 +12,7 @@ use crate::launch::firewall::{DNS_FORWARDER_V4, PROXY_ADDRESS_V4, PROXY_ADDRESS_
 use crate::launch::helpers::resolve_helper;
 use crate::launch::network::host_has_ipv6;
 use crate::launch::pipes::{Reader, Relay, Writer};
+use crate::launch::signals::follow;
 use crate::policy::PortForward;
 
 /// Which side of the private namespace this process ended up on.
@@ -180,6 +181,7 @@ impl Creator {
             release.send()?;
         }
         self.release = None;
+        let _following = follow(&self.process);
         Ok(reap(self.pid))
     }
 }

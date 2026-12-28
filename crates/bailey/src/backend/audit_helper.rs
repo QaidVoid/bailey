@@ -21,6 +21,7 @@ use std::mem::size_of;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::thread::JoinHandle;
@@ -71,6 +72,9 @@ impl Recorder {
         let mut process = Command::new(&helper_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            // What a terminal sends the target is not for the observer, which
+            // ends when its input does.
+            .process_group(0)
             .spawn()
             .map_err(|err| {
                 BackendError::Unsupported(format!(
@@ -450,7 +454,6 @@ pub fn run_unconfined(target: &Target) -> Result<(Exit, Trace), BackendError> {
     // Safety: single-threaded at this point, and the closure only raises a
     // signal on itself.
     unsafe {
-        use std::os::unix::process::CommandExt;
         command.pre_exec(|| {
             libc::ptrace(
                 libc::PTRACE_TRACEME,

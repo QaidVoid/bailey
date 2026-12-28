@@ -8,6 +8,7 @@ pub(crate) mod namespace;
 pub(crate) mod network;
 pub(crate) mod pipes;
 pub(crate) mod root;
+pub(crate) mod signals;
 pub(crate) mod start;
 pub(crate) mod target;
 

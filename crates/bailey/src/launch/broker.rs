@@ -2,6 +2,7 @@
 
 use std::io;
 use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -386,7 +387,6 @@ impl RunningBroker {
         port: u16,
     ) -> anyhow::Result<(Self, Option<String>)> {
         use std::os::unix::io::AsRawFd;
-        use std::os::unix::process::CommandExt as _;
         use std::process::Stdio;
 
         let helper = resolve_broker_helper().map_err(|error| {
@@ -405,7 +405,9 @@ impl RunningBroker {
             .arg(std::process::id().to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+            .stderr(Stdio::inherit())
+            // A target that a terminal interrupts may need its network to end.
+            .process_group(0);
         let listener_fd = listener.as_raw_fd();
         let log_fd = log.as_ref().map(|file| file.as_raw_fd());
         // Safety: runs in the forked child before exec, where only
