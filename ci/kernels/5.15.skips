@@ -25,6 +25,11 @@ bailey::backend::audit::tests::every_observer_path_records_a_usage # no audit he
 ? env::files_of_a_container_are_the_environments_own # no subordinate ids, or no newuidmap, on this host
 ? env::only_the_ids_of_a_container_are_mapped # no subordinate ids, or no newuidmap, on this host
 ? env::the_service_that_maps_ids_is_out_of_reach # no subordinate ids, or no newuidmap, on this host
+? containers::an_image_is_built_and_runs_as_several_users # no podman, or no subordinate ids, on this host
+? containers::a_volume_of_the_project_stays_copy_on_write # no podman, or no subordinate ids, on this host
+? containers::containers_find_each_other_and_publish_to_every_session # no podman, or no subordinate ids, on this host
+? containers::a_container_reaches_no_more_than_its_environment # no podman, or no subordinate ids, on this host
+? containers::containers_find_each_other_and_publish_to_every_session[private] # pasta is not installed
 broker::below_landlock_abi_six_the_layers_are_reported_and_unix_still_fails # this kernel has no Landlock network rules to report
 cgroup::a_cgroup_root_override_suppresses_the_scope_request # needs a systemd host
 cgroup::a_session_without_delegation_gets_a_user_scope # the session already has a delegated cgroup
