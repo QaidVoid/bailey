@@ -32,7 +32,9 @@ pub(crate) fn list(layers: &[Layer]) {
                 State::Kept => "kept",
                 State::Partial { .. } => "partial",
             },
-            crate::cli::rough_duration(store::now().saturating_sub(layer.record.kept).as_secs()),
+            crate::cli::live::rough_duration(
+                store::now().saturating_sub(layer.record.kept).as_secs()
+            ),
             layer.record.changes.counts(),
             shown(&layer.record.baseline.project)
         );

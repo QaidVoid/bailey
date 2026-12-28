@@ -19,7 +19,6 @@ use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 
 use crate::backend::world;
-use crate::cli;
 use crate::event::{AccessEvent, AccessKind, Resolution, Resource, Usage};
 use crate::policy::{Access, DenyRule, Destination, Egress, Policy, ResourceLimits};
 
@@ -62,7 +61,7 @@ pub struct Finding {
 pub(crate) fn reconcile(
     trace: &[AccessEvent],
     policy: &Policy,
-    pins: &[cli::Pin],
+    pins: &[crate::launch::firewall::Pin],
     target_dir: &Path,
 ) -> Vec<Finding> {
     let mut seen = BTreeSet::new();
@@ -403,7 +402,7 @@ fn fs_denied(event: &AccessEvent, policy: &Policy) -> bool {
     within(&policy.denied) || (event.kind == AccessKind::Write && within(&policy.read_only))
 }
 
-fn is_granted(event: &AccessEvent, policy: &Policy, pins: &[cli::Pin]) -> bool {
+fn is_granted(event: &AccessEvent, policy: &Policy, pins: &[crate::launch::firewall::Pin]) -> bool {
     if fs_denied(event, policy) {
         return false;
     }
@@ -439,7 +438,12 @@ fn is_granted(event: &AccessEvent, policy: &Policy, pins: &[cli::Pin]) -> bool {
 /// A name deny matches the addresses its pin resolved to, never every host on
 /// the port. A name with no pin refuses nothing. A portless wildcard is not
 /// emitted by the enforcement layer and refuses nothing here either.
-fn deny_matches(rule: &DenyRule, host: Option<&str>, port: u16, pins: &[cli::Pin]) -> bool {
+fn deny_matches(
+    rule: &DenyRule,
+    host: Option<&str>,
+    port: u16,
+    pins: &[crate::launch::firewall::Pin],
+) -> bool {
     if rule.port.is_some_and(|bound| bound != port) {
         return false;
     }
@@ -623,7 +627,7 @@ fn toml_egress_allow(connects: &BTreeSet<(Option<IpAddr>, u16)>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::Pin;
+    use crate::launch::firewall::Pin;
     use crate::policy::{DenyRule, Destination, EgressRule, FsRule, Protocol};
     use std::path::PathBuf;
 

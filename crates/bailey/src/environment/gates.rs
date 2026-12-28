@@ -359,7 +359,7 @@ fn a_nested_namespace_cannot_touch_the_network_rules() {
     if unavailable() {
         return;
     }
-    let Ok(nft) = crate::cli::resolve_helper("nft") else {
+    let Ok(nft) = crate::launch::helpers::resolve_helper("nft") else {
         return skip("nft is not installed");
     };
     let nft = move |rules: &str| {

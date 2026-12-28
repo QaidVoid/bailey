@@ -186,7 +186,10 @@ fn signal_name(signal: i32) -> String {
 /// Each allow rule with its protocol and port, each pinned name with the
 /// addresses it resolved to, each deny rule, and whether DNS questions are
 /// answered. One line, so the enforced list stays one list.
-fn egress_destinations_report(policy: &Policy, pins: &[crate::cli::Pin]) -> Vec<String> {
+fn egress_destinations_report(
+    policy: &Policy,
+    pins: &[crate::launch::firewall::Pin],
+) -> Vec<String> {
     use crate::policy::{Destination, Egress};
 
     let mut parts: Vec<String> = Vec::new();
@@ -292,7 +295,7 @@ pub struct EnforceBackend {
     /// The generated `/etc/hosts` built from these is what pins the names a
     /// client resolves inside the sandbox to the addresses the netfilter
     /// rules admit. Empty when the policy names no hostname.
-    pub(crate) pins: Vec<crate::cli::Pin>,
+    pub(crate) pins: Vec<crate::launch::firewall::Pin>,
     /// The per-run directory holding the combined trust bundle, when the run
     /// intercepts. The isolation plan binds the bundle file inside it over
     /// the system bundle paths, and the run removes the directory at the end.
@@ -704,7 +707,7 @@ impl EnforceBackend {
                 .iter()
                 .any(|socket| socket.service.as_deref() == Some("url-open"))
             {
-                crate::cli::resolve_helper("xdg-open")
+                crate::launch::helpers::resolve_helper("xdg-open")
                     .map_err(|err| BackendError::Command(format!("the url-open relay: {err}")))?;
             }
             let dir = relay::run_dir();
@@ -1545,7 +1548,7 @@ fn policy_with_ca_variables(policy: &Policy, path: &Path) -> Policy {
 type GeneratedFiles = (PathBuf, Vec<(PathBuf, PathBuf)>);
 
 fn write_generated_files(
-    pins: &[crate::cli::Pin],
+    pins: &[crate::launch::firewall::Pin],
     dns_forward: bool,
 ) -> io::Result<Option<GeneratedFiles>> {
     if pins.is_empty() && !dns_forward {
@@ -1571,7 +1574,7 @@ fn write_generated_files(
         let file = dir.join("resolv.conf");
         std::fs::write(
             &file,
-            format!("nameserver {}\n", crate::cli::DNS_FORWARDER_V4),
+            format!("nameserver {}\n", crate::launch::firewall::DNS_FORWARDER_V4),
         )?;
         generated.push((file, generated_destination(Path::new("/etc/resolv.conf"))));
     }
@@ -5696,7 +5699,10 @@ mod tests {
         assert!(plan.handle_connect);
     }
 
-    fn with_generated_files(pins: &[crate::cli::Pin], check: impl FnOnce(&[(PathBuf, PathBuf)])) {
+    fn with_generated_files(
+        pins: &[crate::launch::firewall::Pin],
+        check: impl FnOnce(&[(PathBuf, PathBuf)]),
+    ) {
         let (dir, files) = write_generated_files(pins, true).unwrap().unwrap();
         let guard = StagingGuard {
             dirs: Vec::new(),
@@ -5713,7 +5719,7 @@ mod tests {
     /// per address, and the forwarder address when DNS is allowed.
     #[test]
     fn generated_files_pin_names_and_name_the_forwarder() {
-        let pins = [crate::cli::Pin {
+        let pins = [crate::launch::firewall::Pin {
             name: "api.example.com".to_owned(),
             addresses: vec![
                 "203.0.113.7".parse().unwrap(),
@@ -5734,7 +5740,7 @@ mod tests {
             let resolv = String::from_utf8(std::fs::read(&files[1].0).unwrap()).unwrap();
             assert_eq!(
                 resolv,
-                format!("nameserver {}\n", crate::cli::DNS_FORWARDER_V4)
+                format!("nameserver {}\n", crate::launch::firewall::DNS_FORWARDER_V4)
             );
             assert_eq!(
                 files[1].1,
@@ -5751,7 +5757,7 @@ mod tests {
     /// the loopback name to whatever the resolver falls back to.
     #[test]
     fn generated_hosts_answer_localhost() {
-        let pins = [crate::cli::Pin {
+        let pins = [crate::launch::firewall::Pin {
             name: "api.example.com".to_owned(),
             addresses: vec!["203.0.113.7".parse().unwrap()],
         }];

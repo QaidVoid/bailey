@@ -23,7 +23,6 @@ use crate::backend::enforce::{
 use crate::backend::network::NetworkMode;
 use crate::backend::pidfd::PidFd;
 use crate::backend::world::{self, World};
-use crate::cli;
 use crate::policy::{Access, FsRule, Policy, ResourceLimits};
 use crate::workspace;
 use crate::workspace::layer::size;
@@ -182,10 +181,11 @@ pub(super) fn resolve(
     project: &Path,
     record: &Record,
 ) -> anyhow::Result<Launch> {
-    let shell = cli::resolve_shell(None)?;
+    let shell = crate::launch::target::resolve_shell(None)?;
     let grants = record.flags.grants.as_deref();
-    let mut resolved = cli::resolve_for_shell(&record.profile, &shell, project, None, grants)?;
-    cli::report_untrusted(&shell, None);
+    let mut resolved =
+        crate::launch::target::resolve_for_shell(&record.profile, &shell, project, None, grants)?;
+    crate::cli::trust::report_untrusted(&shell, None);
     let policy = &mut resolved.policy;
     policy.home = Some(environment.home());
     policy.workspace.overlay = Some(project.to_path_buf());
@@ -196,8 +196,8 @@ pub(super) fn resolve(
     let refused = |reason| anyhow::anyhow!("`{}` cannot be entered: {reason}", environment.name);
     accept::check(policy, project, &shell).map_err(refused)?;
     furnish(policy, &shell);
-    cli::apply_network_flags(policy, &record.flags.network)?;
-    let network = cli::network_decision_for_show(policy, &record.flags.network)?;
+    crate::cli::flags::apply_network_flags(policy, &record.flags.network)?;
+    let network = crate::cli::show::network_decision_for_show(policy, &record.flags.network)?;
     if network.mode == NetworkMode::LandlockOnly {
         return Err(refused(format!(
             "its network would be the host's ({}: {}), and an environment needs one of its own",

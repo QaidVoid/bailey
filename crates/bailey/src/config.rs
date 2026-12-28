@@ -1388,7 +1388,7 @@ fn parse_broker(value: &str) -> Result<crate::policy::Broker, String> {
     if value == "builtin" {
         return Ok(crate::policy::Broker::Builtin);
     }
-    crate::cli::parse_egress_proxy(value)
+    crate::cli::flags::parse_egress_proxy(value)
         .map(|(addr, port)| crate::policy::Broker::External(addr, port))
         .map_err(|err| err.to_string())
 }

@@ -24,7 +24,8 @@ use store::{Environment, Lock, Record, Run};
 
 use crate::backend::world::{World, inside_sandbox};
 use crate::backend::{isolation, random_suffix};
-use crate::cli::{Kind, Listed, refuse_root};
+use crate::cli::live::{Kind, Listed};
+use crate::launch::root::refuse_root;
 use crate::policy::Policy;
 use crate::profiles;
 use crate::workspace::layer::{shown, size};

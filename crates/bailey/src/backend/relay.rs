@@ -175,7 +175,7 @@ fn answer(client: &UnixStream, ok: bool) {
 /// than its owner can write it, the same standard every helper bailey runs
 /// with the caller's authority is held to.
 fn open_on_host(url: &str) -> bool {
-    let program = match crate::cli::resolve_helper("xdg-open") {
+    let program = match crate::launch::helpers::resolve_helper("xdg-open") {
         Ok(program) => program,
         Err(err) => {
             eprintln!("bailey: url-open: {err}");

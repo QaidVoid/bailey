@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use super::{owner, usage};
 use crate::backend::pidfd::PidFd;
 use crate::backend::random_suffix;
-use crate::cli::NetworkArgs;
+use crate::cli::flags::NetworkArgs;
 use crate::hooks::Hooks;
 use crate::policy::Policy;
 use crate::registry::{self, Process, check_name, flock, names_inode};

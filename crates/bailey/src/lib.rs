@@ -30,6 +30,7 @@ pub(crate) mod environment;
 pub mod event;
 pub mod hook;
 pub mod hooks;
+pub(crate) mod launch;
 pub mod policy;
 pub mod profiles;
 pub mod reconcile;
