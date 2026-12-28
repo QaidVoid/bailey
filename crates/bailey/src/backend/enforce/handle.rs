@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::backend::enforce::Summary;
 use crate::backend::enforce::limits::CgroupGuard;
+use crate::backend::enforce::prepare::Forwards;
 use crate::backend::enforce::staging::StagingGuard;
 use crate::backend::pidfd::PidFd;
 use crate::backend::report::RunReport;
@@ -208,7 +209,7 @@ pub(super) fn start_isolated(
 
 /// Start the target of a run without isolation as this process's child.
 pub(super) fn start_plain(
-    command: &mut Command,
+    mut command: Command,
     confine: impl FnMut() -> io::Result<()> + Send + Sync + 'static,
 ) -> io::Result<Started> {
     unsafe { command.pre_exec(confine) };
@@ -223,6 +224,35 @@ pub(super) fn start_plain(
         layer: None,
         status: None,
     })
+}
+
+/// Take the listeners the child bound, and carry what reaches them.
+pub(super) fn receive_forwards(
+    forwards: Forwards,
+    report: &mut RunReport,
+) -> Option<forward::ForwardGuard> {
+    let Forwards {
+        announce,
+        child_end,
+        ports,
+    } = forwards;
+    drop(child_end);
+    match forward::ForwardGuard::receive(&announce, &ports) {
+        Ok(guard) => {
+            guard.serve(forward::PUMP_IDLE);
+            for port in &ports {
+                report.applied(&format!(
+                    "forward 127.0.0.1:{} to host port {}",
+                    port.port, port.host_port
+                ));
+            }
+            Some(guard)
+        }
+        Err(error) => {
+            report.skipped("forward", &error.to_string());
+            None
+        }
+    }
 }
 
 /// Wait for a child that has exited or is about to.

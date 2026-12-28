@@ -5,6 +5,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::backend::report::RunReport;
 use crate::backend::{cgroup, random_suffix};
 use crate::event::Usage;
 use crate::policy::ResourceLimits;
@@ -349,6 +350,88 @@ pub(super) fn limits_skip_reason(failure: Option<&str>, scope_failure: Option<&s
     match scope_failure {
         Some(refusal) => format!("{reason}; systemd user scope: {refusal}"),
         None => reason.to_owned(),
+    }
+}
+
+/// The limits a run is held to, and what holds it to each.
+pub(super) struct Bounds {
+    pub(super) cgroup: CgroupGuard,
+    /// The process limit, where an rlimit answers for it.
+    pub(super) pids: Option<u64>,
+    /// The address-space limit, where the policy sets one or no cgroup could
+    /// carry its memory limit.
+    pub(super) address_space: Option<u64>,
+}
+
+impl Bounds {
+    /// Create the cgroup of a run, and divide its limits between that and the
+    /// rlimits.
+    ///
+    /// The cgroup exists before the fork so the target can join it before it
+    /// executes, which is what makes the limits cover every process it goes on
+    /// to create. `own_userns` says whether the run makes a user namespace.
+    pub(super) fn set(
+        resources: &ResourceLimits,
+        always_cgroup: bool,
+        own_userns: bool,
+        report: &mut RunReport,
+    ) -> Self {
+        let cgroup = CgroupGuard::create(resources, always_cgroup);
+        let procs = cgroup.procs_path();
+        // Where no cgroup bounds the process count, `RLIMIT_NPROC` can, but
+        // only on a run that makes a user namespace of its own: the count is
+        // per user within a namespace, so in the caller's it is the caller's
+        // own processes and the policy's number would refuse the first fork.
+        let pids = resources.pids_max.filter(|_| procs.is_none() && own_userns);
+        // The file size limit is an rlimit rather than a cgroup control, so it
+        // holds with or without a delegated cgroup and is reported on its own.
+        // Folding it in here would report it skipped on a host with no cgroup,
+        // when it is the one limit that still applied. A process limit met by
+        // the rlimit above is taken out for the same reason, as are the other
+        // two rlimits: the open-file limit holds on every host, and the
+        // address-space fallback is what answers a memory limit no cgroup
+        // could carry.
+        let mut via_cgroup = ResourceLimits {
+            disk_bytes: None,
+            file_bytes: None,
+            open_files: None,
+            address_space_bytes: None,
+            ..resources.clone()
+        };
+        if pids.is_some() {
+            via_cgroup.pids_max = None;
+        }
+        if via_cgroup == ResourceLimits::default() {
+            // The policy asked for none, so there is nothing to report.
+        } else if procs.is_some() {
+            report.applied("resource limits");
+            if cgroup.scope.is_some() {
+                report.applied("systemd user scope");
+            }
+        } else {
+            report.skipped(
+                "resource limits",
+                &limits_skip_reason(cgroup.failure.as_deref(), cgroup.scope_failure.as_deref()),
+            );
+        }
+        if resources.file_bytes.is_some() {
+            report.applied("file size limit");
+        }
+        if pids.is_some() {
+            report.applied("process limit");
+        }
+        if resources.open_files.is_some() {
+            report.applied("open file limit");
+        }
+        let address_space = address_space_fallback(resources, procs.is_some());
+        if address_space.is_some() {
+            report.applied("per-process address space");
+        }
+        Self {
+            cgroup,
+            pids,
+            address_space,
+        }
     }
 }
 
