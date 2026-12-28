@@ -468,12 +468,13 @@ impl Environment {
         })
     }
 
-    /// The range of `record` where a step over the storage needs it, because
-    /// something there may belong to a container.
+    /// The range of `record`, unless this host does not lend it and nothing in
+    /// the storage needs it.
     pub(super) fn borrowed(&self, record: &Record) -> Option<Range> {
+        let needed = || usage::has_others(&[&self.upper(), &self.home(), &self.tmp()]);
         record
             .range
-            .filter(|_| usage::has_others(&[&self.upper(), &self.home(), &self.tmp()]))
+            .filter(|range| range.probe().is_ok() || needed())
     }
 
     /// Where its storage is.

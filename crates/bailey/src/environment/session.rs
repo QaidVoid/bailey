@@ -20,7 +20,7 @@ use crate::backend::enforce::{
     send_setup_error, set_address_space_limit, set_file_size_limit, set_no_core_dumps,
     set_no_new_privs, set_open_files_limit, set_process_limit, setup_failure,
 };
-use crate::backend::idmap::{OWNER, lend};
+use crate::backend::idmap::{OWNER, Range, lend};
 use crate::backend::network::NetworkMode;
 use crate::backend::pidfd::PidFd;
 use crate::backend::world::{self, World};
@@ -145,7 +145,7 @@ fn attempt(
                 environment.name
             );
         }
-        give_range(&mut record)?;
+        give_range(environment, &mut record)?;
         lend(record.range, &OWNER, || {
             environment.empty_tmp()?;
             environment.renew_layer(&mut record)?;
@@ -183,26 +183,21 @@ fn attempt(
     Ok(None)
 }
 
-/// Have `record` name the ids its containers get. It keeps the ones it had, since
+/// Have `record` name the ids its containers get. It keeps the ones it had while
 /// files in the storage may belong to them.
-fn give_range(record: &mut Record) -> anyhow::Result<()> {
-    if !record.flags.containers {
-        return Ok(());
+fn give_range(environment: &Environment, record: &mut Record) -> anyhow::Result<()> {
+    record.range = environment.borrowed(record);
+    if let Some(Err(error)) = record.range.map(Range::probe) {
+        anyhow::bail!(
+            "files in `{}` may belong to the ids its containers had, which you cannot have \
+             now: {error}",
+            environment.name
+        );
     }
-    match record.range {
-        Some(earlier) if earlier.probe().is_err() => anyhow::bail!(
-            "the host no longer lends you the ids this environment was last started with, \
-             and files in it may belong to those. Have `/etc/subuid` assign {} and `/etc/subgid` \
-             assign {} again",
-            earlier.uids,
-            earlier.gids
-        ),
-        Some(_) => Ok(()),
-        None => {
-            record.range = Some(super::range()?);
-            Ok(())
-        }
+    if record.flags.containers && record.range.is_none() {
+        record.range = Some(super::range()?);
     }
+    Ok(())
 }
 
 /// Resolve what the environment is to be started with, and refuse what it

@@ -996,6 +996,26 @@ fn changes_of_the_user_are_applied_without_the_range() {
     assert_eq!(user.read("a"), "new\n");
 }
 
+/// Have an environment name ids that no host assigns.
+fn lose_range(record: &mut Value) {
+    record["range"]["uids"]["first"] = 4_000_000_000_u32.into();
+}
+
+#[test]
+fn a_lost_range_that_no_file_needs_is_replaced() {
+    if !environments() || !containers() {
+        return;
+    }
+    let user = User::without_environment();
+    user.env(&["create", "work", "--containers"]).succeeded();
+    user.enter("echo kept > ~/a").succeeded();
+    let range = user.record()["range"].clone();
+    user.env(&["stop", "work"]);
+    user.set_record(lose_range);
+    user.enter("cat ~/a").succeeded().prints("kept\n");
+    assert_eq!(user.record()["range"], range);
+}
+
 /// A container may leave files that the user can neither read nor delete.
 #[test]
 fn files_of_a_container_are_the_environments_own() {
@@ -1039,10 +1059,19 @@ end(child)
 
     let mut elsewhere = user.command(&["env", "remove", "work"]);
     elsewhere.env("BAILEY_HELPER_DIRS", user.path("none"));
-    Outcome::of(elsewhere.output().unwrap())
+    let refused = Outcome::of(elsewhere.output().unwrap())
         .exited(1)
+        .says("newuidmap");
+    assert!(!refused.stderr.contains("sudo"), "{}", refused.stderr);
+    let range = user.record()["range"].clone();
+    user.set_record(lose_range);
+    user.env(&["remove", "work"])
+        .exited(1)
+        .says("Have `/etc/subuid` assign 4000000000:65536")
         .says("sudo rm -r ");
+    user.enter("true").exited(125).says("/etc/subuid");
     assert!(theirs.symlink_metadata().is_ok());
+    user.set_record(|record| record["range"] = range);
     user.env(&["remove", "work"]).succeeded();
     let store = user.path("state/bailey/envs");
     assert_eq!(fs::read_dir(store).unwrap().count(), 0);
@@ -1076,7 +1105,7 @@ print(os.path.exists("/proc/2"))
 }
 
 #[test]
-fn ids_the_host_no_longer_assigns_are_named() {
+fn an_environment_keeps_the_ids_it_had() {
     if !environments() || !containers() {
         return;
     }
@@ -1088,12 +1117,6 @@ fn ids_the_host_no_longer_assigns_are_named() {
     user.enter("cut -d : -f 3 /etc/subuid")
         .succeeded()
         .prints("10\n");
-    user.env(&["stop", "work"]);
-    user.set_record(|record| record["range"]["uids"]["first"] = 7.into());
-    user.enter("true")
-        .exited(125)
-        .says("`/etc/subuid` assign 7:");
-    user.env(&["remove", "work"]).succeeded();
 }
 
 #[test]

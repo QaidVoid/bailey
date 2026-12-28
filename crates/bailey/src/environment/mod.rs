@@ -429,12 +429,20 @@ pub(crate) fn stop(name: &str) -> anyhow::Result<bool> {
 pub(crate) fn remove(name: &str, force: bool) -> anyhow::Result<()> {
     let (environment, _life, record) = hold(name)?;
     let range = environment.borrowed(&record);
-    if let Some(Err(error)) = range.map(Range::probe) {
+    if let Some(range) = range
+        && let Err(error) = range.probe()
+    {
+        let otherwise = match range.is_assigned() {
+            true => String::new(),
+            false => format!(
+                ". If they are gone for good, `sudo rm -r {}` deletes it, with every change that \
+                 was not applied",
+                shown(environment.dir())
+            ),
+        };
         anyhow::bail!(
-            "`{name}` may hold files that belong to ids of its containers, which this host no longer \
-             lends to you: {error}. Have `/etc/subuid` assign them again, or delete it with \
-             `sudo rm -r {}`",
-            shown(environment.dir())
+            "files in `{name}` may belong to the ids its containers had, which you cannot have \
+             now: {error}{otherwise}"
         );
     }
     lend(range, &OWNER, || {

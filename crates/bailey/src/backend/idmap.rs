@@ -13,6 +13,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use nix::sched::{CloneFlags, unshare};
+use nix::unistd::User;
 use serde::{Deserialize, Serialize};
 
 use crate::backend::isolation::{attempt, capture_host_identity};
@@ -27,6 +28,13 @@ static ENTERED: OnceLock<Range> = OnceLock::new();
 pub(crate) struct Ids {
     pub first: u32,
     pub count: u32,
+}
+
+impl Ids {
+    fn holds(self, other: Self) -> bool {
+        let end = |ids: Self| u64::from(ids.first) + u64::from(ids.count);
+        self.first <= other.first && end(other) <= end(self)
+    }
 }
 
 impl fmt::Display for Ids {
@@ -46,19 +54,7 @@ impl Range {
     /// What the host assigns to the caller, or why that cannot be used.
     pub(crate) fn of_caller() -> Result<Self, String> {
         helpers()?;
-        let user = nix::unistd::User::from_uid(nix::unistd::getuid());
-        let user = user
-            .ok()
-            .flatten()
-            .ok_or("the user running bailey has no name")?;
-        let group = nix::unistd::getgid();
-        if group != user.gid {
-            return Err(format!(
-                "bailey runs with the group {group}, and the host maps ids only for your own, {}. \
-                 Leave the shell that `newgrp` or `sg` started",
-                user.gid
-            ));
-        }
+        let user = caller()?;
         let read = |file: &str, own: u32| {
             let text = fs::read_to_string(file).unwrap_or_default();
             assigned(&text, &user.name, user.uid.as_raw(), own).ok_or_else(|| {
@@ -71,11 +67,24 @@ impl Range {
         };
         Ok(Self {
             uids: read("/etc/subuid", user.uid.as_raw())?,
-            gids: read("/etc/subgid", group.as_raw())?,
+            gids: read("/etc/subgid", user.gid.as_raw())?,
         })
     }
 
-    /// Whether this host lets the caller have the range.
+    /// Whether the host still assigns the range to the caller.
+    pub(crate) fn is_assigned(self) -> bool {
+        user().is_ok_and(|user| {
+            [("/etc/subuid", self.uids), ("/etc/subgid", self.gids)]
+                .into_iter()
+                .all(|(file, wanted)| {
+                    let text = fs::read_to_string(file).unwrap_or_default();
+                    lines(&text, &user.name, user.uid.as_raw()).any(|ids| ids.holds(wanted))
+                })
+        })
+    }
+
+    /// Whether this host lets the caller have the range, or why not and what
+    /// to do about it.
     pub(crate) fn probe(self) -> Result<(), String> {
         attempt(|| self.enter().map_err(|error| error.to_string()))
     }
@@ -84,6 +93,7 @@ impl Range {
     /// Every one that is created beneath it by bailey has it too.
     pub(crate) fn enter(self) -> io::Result<()> {
         let [uids, gids] = helpers().map_err(io::Error::other)?;
+        caller().map_err(io::Error::other)?;
         capture_host_identity();
         let own = (unsafe { libc::getuid() }, unsafe { libc::getgid() });
         create_mapped(CloneFlags::CLONE_NEWUSER, |process| {
@@ -101,6 +111,13 @@ impl Range {
                 }
             }
             Ok(())
+        })
+        .map_err(|error| match self.is_assigned() {
+            true => error,
+            false => io::Error::other(format!(
+                "{error}. Have `/etc/subuid` assign {} and `/etc/subgid` assign {} to you again",
+                self.uids, self.gids
+            )),
         })?;
         let _ = ENTERED.set(self);
         Ok(())
@@ -164,12 +181,7 @@ pub(crate) fn lend(
                 .and_then(|()| hold_only(kept, false))
                 .and_then(|()| end_with(parent));
             let entered = entered.map_err(|error| {
-                anyhow::anyhow!(
-                    "files here may belong to ids that containers had. Have `/etc/subuid` assign \
-                     {} and `/etc/subgid` assign {} to you again: {error}",
-                    range.uids,
-                    range.gids
-                )
+                anyhow::anyhow!("files here may belong to ids that containers had: {error}")
             });
             let _ = match entered.and_then(|()| body()) {
                 Ok(number) => tell.write_all(&[&[0], &number.to_ne_bytes()[..]].concat()),
@@ -209,6 +221,26 @@ fn end_with(parent: u32) -> io::Result<()> {
     }
 }
 
+fn user() -> Result<User, String> {
+    let user = User::from_uid(nix::unistd::getuid()).ok().flatten();
+    user.ok_or_else(|| "the user running bailey has no name".into())
+}
+
+/// The user running bailey, if with their own group: the host maps ids only
+/// for that.
+fn caller() -> Result<User, String> {
+    let user = user()?;
+    let group = nix::unistd::getgid();
+    if group != user.gid {
+        return Err(format!(
+            "bailey runs with the group {group}, and the host maps ids only for your own, {}. \
+             Leave the shell that `newgrp` or `sg` started",
+            user.gid
+        ));
+    }
+    Ok(user)
+}
+
 /// The programs of the host that map ids, for users and for groups.
 pub(crate) fn helpers() -> Result<[PathBuf; 2], String> {
     let find = |name| {
@@ -225,18 +257,22 @@ fn assigned(text: &str, name: &str, uid: u32, own: u32) -> Option<Ids> {
         let end = ids.first.checked_add(ids.count);
         ids.first > 0 && ids.count > 0 && end.is_some_and(|end| !(ids.first..end).contains(&own))
     };
-    text.lines()
-        .filter_map(|line| {
-            let mut fields = line.trim().split(':');
-            let whose = fields.next()?;
-            let ids = Ids {
-                first: fields.next()?.parse().ok()?,
-                count: fields.next()?.parse().ok()?,
-            };
-            (whose == name || whose == uid.to_string()).then_some(ids)
-        })
+    lines(text, name, uid)
         .filter(usable)
         .max_by_key(|ids| ids.count)
+}
+
+/// What each line of `text` assigns to the user.
+fn lines(text: &str, name: &str, uid: u32) -> impl Iterator<Item = Ids> {
+    text.lines().filter_map(move |line| {
+        let mut fields = line.trim().split(':');
+        let whose = fields.next()?;
+        let ids = Ids {
+            first: fields.next()?.parse().ok()?,
+            count: fields.next()?.parse().ok()?,
+        };
+        (whose == name || whose == uid.to_string()).then_some(ids)
+    })
 }
 
 /// Create the namespaces of `flags`, one of them for users, with the maps that
@@ -291,5 +327,20 @@ mod tests {
         assert_eq!(of("you:100000:65536\n# me\n\n"), None);
         assert_eq!(of("me:100000:0\nme:x:5\nme:7\n"), None);
         assert_eq!(of("me:900:200\nme:0:5\nme:4294967295:2\n"), None);
+    }
+
+    #[test]
+    fn a_line_holds_the_ranges_within_it() {
+        let holds = |text: &str, first, count| {
+            lines(text, "me", 1000).any(|ids| ids.holds(Ids { first, count }))
+        };
+        assert!(holds("me:100000:65536\n", 100_000, 65536));
+        assert!(holds("me:5:5\nme:100000:131072\n", 165_536, 65536));
+        assert!(!holds("me:100000:65536\n", 100_001, 65536));
+        assert!(!holds(
+            "me:200000:65536\nyou:100000:65536\n",
+            100_000,
+            65536
+        ));
     }
 }
