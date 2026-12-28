@@ -17,19 +17,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use common::overlays;
 use terminal::Terminal;
-
-/// Whether this kernel can hold a workspace overlay, recording a skip where
-/// it cannot.
-fn overlays() -> bool {
-    match bailey::backend::isolation::probe_overlay() {
-        Ok(()) => true,
-        Err(reason) => {
-            common::skip(&format!("no workspace overlay: {reason}"));
-            false
-        }
-    }
-}
 
 /// A user with a home, a store and a project of their own.
 struct User {

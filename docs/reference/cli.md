@@ -512,8 +512,8 @@ are named on stderr when a trace touches them.
 | --- | --- |
 | `BAILEY_CGROUP_ROOT` | Cgroup to create runs in, when the search finds the wrong one |
 | `XDG_CONFIG_HOME` | Location of the global config, `$XDG_CONFIG_HOME/bailey/config.toml` |
-| `XDG_STATE_HOME` | Location of kept workspace changes, `$XDG_STATE_HOME/bailey/changes`, and of environments, `$XDG_STATE_HOME/bailey/envs` |
-| `XDG_DATA_HOME` | Location of the trust store, `$XDG_DATA_HOME/bailey/trusted.toml`, and of private homes |
+| `XDG_STATE_HOME` | Location of the trust store, `$XDG_STATE_HOME/bailey/trusted.toml`, of kept workspace changes, `$XDG_STATE_HOME/bailey/changes`, and of environments, `$XDG_STATE_HOME/bailey/envs` |
+| `XDG_DATA_HOME` | Location of private homes, `$XDG_DATA_HOME/bailey/<target>/home` |
 | `HOME` | Used for `~` expansion in config, and for the global config fallback |
 
 Set by bailey, inside the sandbox:

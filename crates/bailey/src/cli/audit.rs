@@ -64,7 +64,7 @@ pub(crate) fn cmd_audit(args: AuditArgs) -> anyhow::Result<i32> {
     }
     let target = split_command(args.command.clone())?;
     let mut launch = Launch::of(target, &args.policy, None)?;
-    args.workspace.apply(&mut launch.policy.workspace)?;
+    launch.work_in(&args.workspace)?;
     if let Some(project) = &launch.policy.workspace.overlay {
         anyhow::bail!(
             "the policy names a workspace overlay on `{}`, which needs isolation; an audit \

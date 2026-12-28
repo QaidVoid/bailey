@@ -59,6 +59,7 @@ impl Fixture {
             .env("HOME", self.dir.path())
             .env("XDG_CONFIG_HOME", self.path("config"))
             .env("XDG_DATA_HOME", self.path("data"))
+            .env("XDG_STATE_HOME", self.path("state"))
             .env("PATH", format!("{}:{path}", self.path("bin").display()))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

@@ -73,6 +73,7 @@ reporting::a_timeout_that_reached_the_target_only_is_listed_as_skipped # a deleg
 ? shell::brokered_shell_children_reach_only_the_selected_egress_proxy # this pasta cannot map the host loopback for a broker
 skip_log::the_skip_log_receives_distinct_variant_keys[first] # the canary runs, so both keys are expected
 skip_log::the_skip_log_receives_distinct_variant_keys[second] # the canary runs, so both keys are expected
+trust::a_config_in_an_overlay_can_be_changed # no workspace overlay: tmpfs does not hold user extended attributes here, which needs Linux 6.6 or later, while `storage = "disk"` does not: Operation not supported (os error 95)
 workspace::a_closed_project_directory_does_not_lose_the_changes # no workspace overlay: tmpfs does not hold user extended attributes here, which needs Linux 6.6 or later, while `storage = "disk"` does not: Operation not supported (os error 95)
 workspace::a_commit_killed_part_way_is_partial # no workspace overlay: tmpfs does not hold user extended attributes here, which needs Linux 6.6 or later, while `storage = "disk"` does not: Operation not supported (os error 95)
 workspace::a_commit_never_leaves_the_project # no workspace overlay: tmpfs does not hold user extended attributes here, which needs Linux 6.6 or later, while `storage = "disk"` does not: Operation not supported (os error 95)

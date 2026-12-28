@@ -33,6 +33,7 @@ fn pinned_program(program: &Path, root: &Path) -> Command {
         ("HOME", "home"),
         ("XDG_CONFIG_HOME", "config"),
         ("XDG_DATA_HOME", "data"),
+        ("XDG_STATE_HOME", "state"),
     ] {
         let path = root.join(dir);
         fs::create_dir_all(&path).unwrap();

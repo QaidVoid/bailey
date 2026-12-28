@@ -42,6 +42,7 @@ fn project(store: &Path) -> (tempfile::TempDir, PathBuf) {
         .arg("trust")
         .arg(&config)
         .env("XDG_DATA_HOME", store)
+        .env("XDG_STATE_HOME", store.join("state"))
         .output()
         .unwrap();
 
@@ -63,6 +64,7 @@ fn outer_with(store: &Path, dir: &Path, config: Option<&Path>, script: &str) -> 
     let mut child = command
         .current_dir(dir)
         .env("XDG_DATA_HOME", store)
+        .env("XDG_STATE_HOME", store.join("state"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -120,6 +122,7 @@ fn isolation_the_outer_run_went_without_is_not_inherited() {
         .arg(&inner)
         .args(["run", "--json", "/bin/true"])
         .env("XDG_DATA_HOME", store.path())
+        .env("XDG_STATE_HOME", store.path().join("state"))
         .output()
         .unwrap();
     let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();

@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
+use crate::workspace::store::state_dir;
+
 /// Filename of the trust store within the data directory.
 const STORE_NAME: &str = "trusted.toml";
 
@@ -142,13 +144,13 @@ fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
 }
 
 impl Store {
-    /// Read the store from the user's data directory.
+    /// Read the store from the user's state directory.
     ///
     /// A missing store is an empty one, so a first run needs no setup.
     pub fn load() -> Store {
         match store_path() {
             Some(path) if path.exists() => Store::load_from(&path),
-            // Inside a sandbox the data directory is the private home, so the
+            // Inside a sandbox the state directory is in the private home, so the
             // user's store is not there and cannot be. Reading that as "nothing
             // is trusted" would report every discovered config as unaccepted.
             _ if crate::backend::world::inside_sandbox() => Store {
@@ -190,10 +192,10 @@ impl Store {
         }
     }
 
-    /// Write the store to the user's data directory.
+    /// Write the store to the user's state directory.
     pub fn save(&self) -> Result<(), String> {
         let path = store_path().ok_or_else(|| {
-            "no data directory: set XDG_DATA_HOME or HOME to record trust".to_owned()
+            "no state directory: set XDG_STATE_HOME or HOME to record trust".to_owned()
         })?;
         self.save_to(&path)
     }
@@ -352,7 +354,8 @@ impl Store {
     }
 }
 
-/// Where the trust store lives.
+/// Where the trust store lives, which is a directory that no run shows. A mount on
+/// the file alone would be gone once the store is replaced.
 pub fn store_path() -> Option<PathBuf> {
     // Inside a sandbox, `HOME` is the private home: a directory the target is
     // granted read-write and that persists between runs. A store read from
@@ -362,20 +365,7 @@ pub fn store_path() -> Option<PathBuf> {
     if crate::backend::world::inside_sandbox() {
         return None;
     }
-    if let Some(dir) = std::env::var_os("XDG_DATA_HOME")
-        && !dir.is_empty()
-    {
-        // A relative value would resolve against the working directory, which
-        // is where a project, and anything it contains, lives.
-        let dir = Path::new(&dir);
-        if dir.is_absolute() {
-            return Some(dir.join("bailey").join(STORE_NAME));
-        }
-    }
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|home| home.is_absolute())
-        .map(|home| home.join(".local/share/bailey").join(STORE_NAME))
+    state_dir().map(|state| state.join(STORE_NAME))
 }
 
 /// Whether `path` or any directory holding it can be changed by someone other

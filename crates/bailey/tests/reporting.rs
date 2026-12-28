@@ -29,7 +29,8 @@ fn run_with_config(
         .current_dir(dir.path())
         .env("HOME", dir.path())
         .env("XDG_CONFIG_HOME", dir.path().join("config"))
-        .env("XDG_DATA_HOME", dir.path().join("data"));
+        .env("XDG_DATA_HOME", dir.path().join("data"))
+        .env("XDG_STATE_HOME", dir.path().join("state"));
     for (key, value) in envs {
         command.env(key, value);
     }
@@ -138,6 +139,7 @@ fn doctor_reports_the_fallback_observer() {
         .env("HOME", dir.path())
         .env("XDG_CONFIG_HOME", dir.path().join("config"))
         .env("XDG_DATA_HOME", dir.path().join("data"))
+        .env("XDG_STATE_HOME", dir.path().join("state"))
         .output()
         .unwrap();
     let report = String::from_utf8_lossy(&output.stdout);
@@ -1017,6 +1019,7 @@ fn run_under_timeout(args: &[&str], target: &[&str]) -> (std::process::Output, t
         .env("HOME", dir.path())
         .env("XDG_CONFIG_HOME", dir.path().join("config"))
         .env("XDG_DATA_HOME", dir.path().join("data"))
+        .env("XDG_STATE_HOME", dir.path().join("state"))
         .args(args)
         .arg("-c")
         .arg(&config)
@@ -1286,6 +1289,7 @@ fn an_audit_takes_the_grants_of_a_run() {
             .env("HOME", dir.path())
             .env("XDG_CONFIG_HOME", dir.path())
             .env("XDG_DATA_HOME", dir.path())
+            .env("XDG_STATE_HOME", dir.path().join("state"))
             .args(["audit", "--observer", "seccomp"])
             .args(grants)
             .args(["/bin/cat", "notes"])
@@ -1321,6 +1325,7 @@ fn a_config_named_another_way_applies_once() {
             .env("HOME", dir.path())
             .env("XDG_CONFIG_HOME", dir.path())
             .env("XDG_DATA_HOME", dir.path())
+            .env("XDG_STATE_HOME", dir.path().join("state"))
             .args(args)
             .output()
             .unwrap()

@@ -50,7 +50,7 @@ pub(crate) fn cmd_shell(args: ShellArgs) -> anyhow::Result<i32> {
     let dir = std::env::current_dir()?;
 
     let mut launch = Launch::of(bare(shell), &args.policy, Some(&dir))?;
-    args.workspace.apply(&mut launch.policy.workspace)?;
+    launch.work_in(&args.workspace)?;
     launch.report_rejected();
     launch.warn_if_denied();
     report_nesting();

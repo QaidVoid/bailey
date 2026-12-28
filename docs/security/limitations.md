@@ -404,7 +404,13 @@ trusted config is therefore more than a policy: it is also the commands it
 names, run unconfined as the user. Trusting a config that sets hooks is
 trusting whoever can write it to run programs as you.
 
-### What is kept from a program stays where it is
+### A grant of your configuration is a way out
+
+Your shell, your desktop and your editor start programs that are named in files beneath
+`~/.config`, `~/.local` and `~`. A target that can write there can have something started later
+without a sandbox. bailey keeps only [its own files](/guide/trusting-a-config#a-program-cannot-change-its-own-config)
+out of reach of such a grant. Grant the directories that a program needs, such as
+`~/.config/thing`, or let it write to its private home.
 
 A path that is read-only or denied cannot be moved away either, nor can the directories of the
 host above it. Each of them is a mount of its own then, so moving a file across them copies it,
@@ -506,7 +512,9 @@ anyway. What weakens is everything that depended on a mount staying put:
 
 - A `read_only` island is a read-only bind the target can remount writable,
   which would let it write a path the policy only let it read. The config
-  refuses `read_only` alongside `self_fuse` rather than enforce it loosely.
+  refuses `read_only` alongside `self_fuse` rather than enforce it loosely. The
+  mounts that keep a program from changing its own config can be undone as well, which the
+  config does not refuse.
 - A `deny` beneath a grant is an empty mount the target could remove, so the
   config refuses that combination too. A `deny` no grant reaches costs
   nothing and stays.

@@ -58,12 +58,13 @@ use crate::backend::enforce::handle::{
 };
 use crate::backend::enforce::limits::Bounds;
 use crate::backend::enforce::notes::{
-    note_hidden_directory, note_runtime_dir_grant, report_decision, report_layers,
-    report_missing_isolation, report_unenforceable_denials, report_unplaced_grants,
+    note_hidden_directory, note_replaceable_links, note_runtime_dir_grant, report_decision,
+    report_layers, report_missing_isolation, report_unenforceable_denials, report_unplaced_grants,
     report_widened_grants,
 };
 use crate::backend::enforce::plan::{
-    build_isolation_plan, policy_with_ca_variables, policy_with_generated,
+    build_isolation_plan, own_config, policy_keeping_config, policy_with_ca_variables,
+    policy_with_generated,
 };
 use crate::backend::enforce::prepare::Ground;
 use crate::backend::enforce::ruleset::fs_access_bits;
@@ -246,7 +247,12 @@ impl EnforceBackend {
         }
 
         let isolated = self.isolate && userns;
-        let (policy, project) = prepare::overlay(policy)?;
+        let (mut policy, project) = prepare::overlay(policy)?;
+        let shared_home = policy.grant_real_home();
+        let policy = policy_keeping_config(policy, isolated);
+        if isolated {
+            note_replaceable_links(&policy, &own_config(), &mut report);
+        }
         let mut world = World::derive(&target.program, &policy, isolated);
         world.private_tmp |= environment.is_some();
         let terminal = match self.own_terminal && isolated && environment.is_none() {
@@ -269,6 +275,7 @@ impl EnforceBackend {
             report.note(exposure);
         }
         let mut implicit_write = self.implicit_write.clone();
+        implicit_write.extend(shared_home);
         let mut session = None;
         let mut mount = None;
         match (&project, environment) {

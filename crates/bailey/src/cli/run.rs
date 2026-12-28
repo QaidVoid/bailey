@@ -77,7 +77,7 @@ fn run(args: &RunArgs) -> anyhow::Result<Ended> {
     refuse_root()?;
     let target = split_command(args.command.clone())?;
     let mut launch = Launch::of(target, &args.policy, None)?;
-    args.workspace.apply(&mut launch.policy.workspace)?;
+    launch.work_in(&args.workspace)?;
     launch.report_rejected();
     launch.warn_if_denied();
     if launch.profiles.iter().any(|name| name == "project") {

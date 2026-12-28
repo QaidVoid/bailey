@@ -74,8 +74,9 @@ happen on the next run rather than what happened when you accepted it.
 bailey untrust ./bailey.toml
 ```
 
-The store lives at `$XDG_DATA_HOME/bailey/trusted.toml`, or
-`~/.local/share/bailey/trusted.toml`.
+The store lives at `$XDG_STATE_HOME/bailey/trusted.toml`, or
+`~/.local/state/bailey/trusted.toml`. An isolated run cannot reach that
+directory, whatever it is granted.
 
 ## Files bailey will not trust
 
@@ -100,6 +101,28 @@ The last one is a sharp edge worth stating plainly: `bailey run --config
 pointed at it. Every tool treats an explicit argument that way, and unlike
 discovery it is visible in the command you typed rather than implied by where
 your shell happens to be.
+
+## A program cannot change its own config
+
+A policy often grants the whole project, and the config lies in it. A sandboxed program can
+read that file, but it cannot write, replace or remove it. The same goes for a file you name
+with `--config`, and for your global config and profiles, however wide the grant above them is.
+A `git checkout` inside that has to change `bailey.toml` therefore fails.
+
+If you replace one of these files yourself while a run goes on, as many editors do when they
+save, the run can change the new file. Your global config and profiles stay closed to it, since
+their directory is. A changed `bailey.toml` has to be trusted again. A file named with
+`--config`, and one that a link in your config directory leads to, need no trust, so keep them
+where the program cannot write.
+
+With a [workspace overlay](/guide/agent-environments) the program can change the file, because
+you are asked about it before it reaches your project. You then have to trust it again.
+
+This needs namespace isolation, which every run has by default. An audit and a run with
+`--no-isolate` go without it, and warn when a grant covers one of these files. A program with
+[`self_fuse`](/reference/config#self-fuse) can undo it. See also what
+[a grant of your configuration](/security/limitations#a-grant-of-your-configuration-is-a-way-out)
+means.
 
 ## What this does not do
 

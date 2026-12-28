@@ -17,6 +17,7 @@ fn bailey_at(root: &std::path::Path) -> Command {
         ("HOME", "home"),
         ("XDG_CONFIG_HOME", "config"),
         ("XDG_DATA_HOME", "data"),
+        ("XDG_STATE_HOME", "state"),
     ] {
         let path = root.join(dir);
         fs::create_dir_all(&path).unwrap();

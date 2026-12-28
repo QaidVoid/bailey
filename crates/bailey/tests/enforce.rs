@@ -663,6 +663,7 @@ fn a_fuse_mount_is_performed_and_placed() {
         .args(["/bin/sh", "-c", "cat /mnt/data/inside"])
         .env("XDG_CONFIG_HOME", dir.path().join("no-config"))
         .env("XDG_DATA_HOME", dir.path().join("no-store"))
+        .env("XDG_STATE_HOME", dir.path().join("no-state"))
         .output()
         .unwrap();
     let mountpoint = fs::read_to_string(record).unwrap();
@@ -720,6 +721,7 @@ fn a_fuse_mount_without_isolation_is_refused() {
         .args(["/bin/sh", "-c", "true"])
         .env("XDG_CONFIG_HOME", dir.path().join("no-config"))
         .env("XDG_DATA_HOME", dir.path().join("no-store"))
+        .env("XDG_STATE_HOME", dir.path().join("no-state"))
         .output()
         .unwrap();
 
@@ -806,6 +808,7 @@ fn a_socket_relay_carries_a_service_into_the_sandbox() {
         .args(["/usr/bin/python3", "-c", &client])
         .env("XDG_CONFIG_HOME", dir.path().join("no-config"))
         .env("XDG_DATA_HOME", dir.path().join("no-store"))
+        .env("XDG_STATE_HOME", dir.path().join("no-state"))
         .output()
         .unwrap();
 
@@ -852,6 +855,7 @@ fn a_dbus_relay_sets_the_bus_address() {
         .env("XDG_RUNTIME_DIR", "/run/user/test")
         .env("XDG_CONFIG_HOME", dir.path().join("no-config"))
         .env("XDG_DATA_HOME", dir.path().join("no-store"))
+        .env("XDG_STATE_HOME", dir.path().join("no-state"))
         .output()
         .unwrap();
 
@@ -900,6 +904,7 @@ fn a_socket_relay_overlapping_a_grant_is_refused() {
         .args(["/bin/sh", "-c", "true"])
         .env("XDG_CONFIG_HOME", dir.path().join("no-config"))
         .env("XDG_DATA_HOME", dir.path().join("no-store"))
+        .env("XDG_STATE_HOME", dir.path().join("no-state"))
         .output()
         .unwrap();
 
@@ -954,6 +959,7 @@ fn the_url_broker_refuses_non_web_schemes_through_a_run() {
         .env("XDG_RUNTIME_DIR", "/run/user/test")
         .env("XDG_CONFIG_HOME", dir.path().join("no-config"))
         .env("XDG_DATA_HOME", dir.path().join("no-store"))
+        .env("XDG_STATE_HOME", dir.path().join("no-state"))
         .output()
         .unwrap();
 

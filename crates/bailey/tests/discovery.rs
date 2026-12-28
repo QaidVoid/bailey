@@ -28,6 +28,7 @@ fn working_directory_config_applies_to_a_system_interpreter() {
         .arg("trust")
         .arg(&config)
         .env("XDG_DATA_HOME", store.path())
+        .env("XDG_STATE_HOME", store.path().join("state"))
         .output()
         .unwrap();
 
@@ -37,6 +38,7 @@ fn working_directory_config_applies_to_a_system_interpreter() {
         .args(["show", "/usr/bin/true"])
         .current_dir(dir.path())
         .env("XDG_DATA_HOME", store.path())
+        .env("XDG_STATE_HOME", store.path().join("state"))
         .output()
         .unwrap();
 
@@ -146,6 +148,7 @@ fn command_line_grants_reach_the_policy() {
         .current_dir(dir.path())
         .env("XDG_CONFIG_HOME", dir.path().join("no-config"))
         .env("XDG_DATA_HOME", dir.path().join("no-store"))
+        .env("XDG_STATE_HOME", dir.path().join("no-state"))
         .output()
         .unwrap();
 
@@ -185,6 +188,7 @@ fn a_command_line_deny_retracts_a_config_grant() {
         .current_dir(dir.path())
         .env("XDG_CONFIG_HOME", dir.path().join("no-config"))
         .env("XDG_DATA_HOME", dir.path().join("no-store"))
+        .env("XDG_STATE_HOME", dir.path().join("no-state"))
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&base.stdout);
@@ -201,6 +205,7 @@ fn a_command_line_deny_retracts_a_config_grant() {
         .current_dir(dir.path())
         .env("XDG_CONFIG_HOME", dir.path().join("no-config"))
         .env("XDG_DATA_HOME", dir.path().join("no-store"))
+        .env("XDG_STATE_HOME", dir.path().join("no-state"))
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&denied.stdout);
@@ -219,6 +224,7 @@ fn a_relative_quick_grant_resolves_against_the_working_directory() {
         .current_dir(dir.path())
         .env("XDG_CONFIG_HOME", dir.path().join("no-config"))
         .env("XDG_DATA_HOME", dir.path().join("no-store"))
+        .env("XDG_STATE_HOME", dir.path().join("no-state"))
         .output()
         .unwrap();
 
@@ -250,6 +256,7 @@ fn a_connect_flag_reaches_the_policy() {
         .current_dir(dir.path())
         .env("XDG_CONFIG_HOME", dir.path().join("no-config"))
         .env("XDG_DATA_HOME", dir.path().join("no-store"))
+        .env("XDG_STATE_HOME", dir.path().join("no-state"))
         .output()
         .unwrap();
 
@@ -282,6 +289,7 @@ fn a_connect_flag_with_an_unset_variable_is_refused() {
         .current_dir(dir.path())
         .env("XDG_CONFIG_HOME", dir.path().join("no-config"))
         .env("XDG_DATA_HOME", dir.path().join("no-store"))
+        .env("XDG_STATE_HOME", dir.path().join("no-state"))
         .env_remove("BAILEY_NO_SUCH_VARIABLE")
         .output()
         .unwrap();
@@ -311,6 +319,7 @@ fn a_connect_flag_with_an_empty_variable_is_refused() {
         .current_dir(dir.path())
         .env("XDG_CONFIG_HOME", dir.path().join("no-config"))
         .env("XDG_DATA_HOME", dir.path().join("no-store"))
+        .env("XDG_STATE_HOME", dir.path().join("no-state"))
         .env("BAILEY_EMPTY_DISPLAY", "")
         .output()
         .unwrap();
@@ -337,6 +346,7 @@ fn a_connect_flag_on_the_runtime_directory_is_refused() {
         .current_dir(dir.path())
         .env("XDG_CONFIG_HOME", dir.path().join("no-config"))
         .env("XDG_DATA_HOME", dir.path().join("no-store"))
+        .env("XDG_STATE_HOME", dir.path().join("no-state"))
         .env("XDG_RUNTIME_DIR", dir.path().join("missing-runtime"))
         .output()
         .unwrap();
@@ -365,6 +375,7 @@ fn a_conflicting_command_line_grant_is_refused() {
         ])
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_STATE_HOME")
         .output()
         .unwrap();
 
@@ -392,6 +403,7 @@ fn desktop_profiles_resolve_their_connect_entries() {
                 .args(["show", "--profile", name, "/usr/bin/true"])
                 .env("XDG_CONFIG_HOME", dir.path().join("no-config"))
                 .env("XDG_DATA_HOME", dir.path().join("no-store"))
+                .env("XDG_STATE_HOME", dir.path().join("no-state"))
                 .env("XDG_RUNTIME_DIR", runtime.path());
             match wayland {
                 Some(value) => {

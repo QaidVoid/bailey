@@ -11,6 +11,9 @@ use std::path::{Component, Path, PathBuf};
 
 use bitflags::bitflags;
 
+use crate::backend::world::{covered_by_grant, real_home};
+use crate::workspace::resolved;
+
 bitflags! {
     /// Access rights granted on a filesystem path hierarchy or device node.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1097,11 +1100,50 @@ impl Policy {
         }
     }
 
+    /// Have `place` be read-only wherever the target could write it, and return
+    /// whether it could. A link that leads nowhere holds nothing to protect.
+    pub(crate) fn keep(&mut self, place: &Path) -> bool {
+        let real = resolved(place);
+        if real.ancestors().any(Path::is_symlink) {
+            return false;
+        }
+        let kept: Vec<PathBuf> = self
+            .writable()
+            .filter_map(|path| {
+                let root = path.canonicalize().ok()?;
+                match real.strip_prefix(&root) {
+                    Ok(rest) => Some(path.components().chain(rest.components()).collect()),
+                    Err(_) => root.starts_with(&real).then(|| path.to_path_buf()),
+                }
+            })
+            .collect();
+        let is_written = !kept.is_empty();
+        self.read_only.extend(kept);
+        self.read_only.sort();
+        self.read_only.dedup();
+        is_written
+    }
+
     /// What the target may write of the host.
     fn writable(&self) -> impl Iterator<Item = &Path> {
         let grants = self.filesystem.iter();
         let grants = grants.filter(|rule| rule.access.contains(Access::WRITE));
         grants.map(|rule| rule.path.as_path())
+    }
+
+    /// Have a private home that is the real one be a grant of it, since that is
+    /// what it comes to, and return what is granted. A grant that covers the real
+    /// home already takes the place of a private one.
+    pub(crate) fn grant_real_home(&mut self) -> Option<PathBuf> {
+        let real = real_home().filter(|real| !covered_by_grant(self, real))?;
+        let is_real = |home: &PathBuf| resolved(home) == resolved(&real);
+        self.home.take_if(|home| is_real(home))?;
+        self.filesystem.push(FsRule {
+            path: real.clone(),
+            access: Access::READ | Access::WRITE,
+            at: None,
+        });
+        Some(real)
     }
 
     /// The first link on the way to `path` that the target could replace, and so

@@ -440,6 +440,7 @@ fn run_with_helpers(
         .env("HOME", dir)
         .env("XDG_CONFIG_HOME", dir.join("config"))
         .env("XDG_DATA_HOME", dir.join("data"))
+        .env("XDG_STATE_HOME", dir.join("state"))
         .env("BAILEY_HELPER_DIRS", helpers)
         .args(["run", "-c"])
         .arg(&path)

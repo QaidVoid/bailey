@@ -215,6 +215,7 @@ fn a_credential_rides_the_broker_and_lands_nowhere_else() {
         .env("HOME", dir.path())
         .env("TMPDIR", dir.path())
         .env("XDG_DATA_HOME", dir.path().join("data"))
+        .env("XDG_STATE_HOME", dir.path().join("state"))
         .env("XDG_CONFIG_HOME", dir.path().join("config"))
         .args(["-Urnmpf", "--mount-proc"])
         .arg(python)

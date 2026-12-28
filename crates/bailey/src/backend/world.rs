@@ -459,7 +459,7 @@ fn relocated_dir(policy: &Policy, path: &Path) -> Option<PathBuf> {
 /// already sit here". Matching only the placement, as `policy_touches` does for
 /// its sandbox-side question, drops the source and loses the grant on the host
 /// path the caller asked about.
-fn covered_by_grant(policy: &Policy, path: &Path) -> bool {
+pub(crate) fn covered_by_grant(policy: &Policy, path: &Path) -> bool {
     policy
         .filesystem
         .iter()
@@ -527,7 +527,7 @@ fn passwd_home() -> Option<PathBuf> {
 }
 
 /// Create a directory and its parents, readable only by its owner.
-fn create_private_dir(path: &Path) -> std::io::Result<()> {
+pub(crate) fn create_private_dir(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new()
         .recursive(true)

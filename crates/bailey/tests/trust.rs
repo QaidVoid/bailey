@@ -1,5 +1,7 @@
 //! Integration tests for the trust gate on discovered configuration.
 
+mod common;
+
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -15,6 +17,7 @@ fn run(store: &Path, cwd: &Path, args: &[&str]) -> Output {
         .args(args)
         .current_dir(cwd)
         .env("XDG_DATA_HOME", store)
+        .env("XDG_STATE_HOME", store.join("state"))
         .output()
         .unwrap()
 }
@@ -215,7 +218,7 @@ fn a_store_that_cannot_be_read_is_not_replaced() {
     let dir = tempfile::tempdir().unwrap();
     let store = tempfile::tempdir().unwrap();
     let (config, _) = project(dir.path());
-    let records = store.path().join("bailey/trusted.toml");
+    let records = store.path().join("state/bailey/trusted.toml");
     fs::create_dir_all(records.parent().unwrap()).unwrap();
     fs::write(&records, "not a [store").unwrap();
 
@@ -250,4 +253,227 @@ fn a_config_found_and_named_applies_once() {
     ));
     assert_eq!(shown.matches("echo prepared").count(), 1, "{shown}");
     assert!(shown.contains("mount-it at /mnt/it"), "{shown}");
+}
+
+/// A home and a project whose trusted config grants both for writing.
+struct Generous(tempfile::TempDir);
+
+impl Generous {
+    fn new() -> Option<Self> {
+        if !bailey::backend::isolation::available() {
+            common::skip("isolation unavailable on this host");
+            return None;
+        }
+        let user = Self(tempfile::tempdir().unwrap());
+        for name in ["home/.config", "home/.local", "proj", "elsewhere"] {
+            fs::create_dir_all(user.path(name)).unwrap();
+        }
+        let grants = "[\".\", \"~/.config\", \"~/.local\"]";
+        let config = format!("[filesystem]\nread = {grants}\nwrite = {grants}\n");
+        fs::write(user.path("proj/bailey.toml"), config).unwrap();
+        assert!(user.bailey(&["trust", "bailey.toml"]).status.success());
+        Some(user)
+    }
+
+    fn path(&self, name: &str) -> std::path::PathBuf {
+        self.0.path().join(name)
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(bailey());
+        command
+            .args(args)
+            .current_dir(self.path("proj"))
+            .env("HOME", self.path("home"))
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_STATE_HOME");
+        command
+    }
+
+    fn bailey(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+
+    /// What `script` prints in a run, and what bailey says of it.
+    fn run(&self, flags: &[&str], script: &str) -> (String, String) {
+        let output = self.bailey(&[&["run"], flags, &["/bin/sh", "-c", script]].concat());
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        (stdout(&output), said)
+    }
+}
+
+#[test]
+fn a_target_cannot_change_what_a_later_run_goes_by() {
+    let Some(user) = Generous::new() else {
+        return;
+    };
+    let store = user.path("home/.local/state/bailey/trusted.toml");
+    let trusted = fs::read_to_string(&store).unwrap();
+    let script = "for it in bailey.toml ~/.config/bailey/config.toml ~/.config/bailey/profiles/x.toml; do \
+                  mkdir -p \"${it%/*}\" 2>/dev/null; echo '# x' >> $it && echo wrote $it; \
+                  echo '# x' > new; mv new $it && echo replaced $it; rm $it && echo removed $it; done; \
+                  cat ~/.local/state/bailey/trusted.toml; \
+                  for it in ~/.config/bailey ~/.local/state/bailey ~/.local/state; do \
+                  mv $it ~/.config/moved && echo moved $it; done; \
+                  echo x > ~/.config/other && echo x > ~/.local/state/other && echo done";
+    let (printed, said) = user.run(&["--quiet"], script);
+    assert_eq!(printed, "done\n", "{said}");
+    assert_eq!(fs::read_to_string(&store).unwrap(), trusted);
+    let config = user.path("home/.config/bailey");
+    assert_eq!(fs::read_dir(config).unwrap().count(), 0);
+    let (printed, said) = user.run(&["--quiet"], "cat other || echo x > other && echo again");
+    assert_eq!(printed, "again\n", "the config still applies: {said}");
+}
+
+/// A mount on a file is gone once the file is replaced from outside.
+#[test]
+fn what_is_trusted_stays_out_of_reach_when_it_changes_during_a_run() {
+    let Some(user) = Generous::new() else {
+        return;
+    };
+    let script = "touch ready; until [ -e go ]; do sleep 0.05; done; \
+                  echo '# x' >> ~/.local/state/bailey/trusted.toml || echo refused";
+    let mut command = user.command(&["run", "--quiet", "/bin/sh", "-c", script]);
+    let run = command
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !user.path("proj/ready").exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the run has not started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(user.bailey(&["trust", "bailey.toml"]).status.success());
+    fs::write(user.path("proj/go"), "").unwrap();
+    assert_eq!(stdout(&run.wait_with_output().unwrap()), "refused\n");
+}
+
+#[test]
+fn a_named_config_cannot_be_changed_either() {
+    let Some(user) = Generous::new() else {
+        return;
+    };
+    let named = user.path("proj/named.toml");
+    fs::copy(user.path("proj/bailey.toml"), &named).unwrap();
+    let script = "echo x > other && echo written; echo '# x' >> named.toml && echo changed";
+    let (printed, said) = user.run(&["-c", "named.toml"], script);
+    assert_eq!(printed, "written\n", "{said}");
+    assert!(!said.contains("can replace"), "{said}");
+
+    let link = user.path("proj/link.toml");
+    std::os::unix::fs::symlink("named.toml", &link).unwrap();
+    let (_, said) = user.run(&["-c", "link.toml"], "true");
+    let expected = format!("can replace the link `{}`", link.display());
+    assert!(said.contains(&expected), "{said}");
+}
+
+/// The change is one the user is asked about, so nothing has to refuse it.
+#[test]
+fn a_config_in_an_overlay_can_be_changed() {
+    if !common::overlays() {
+        return;
+    }
+    let Some(user) = Generous::new() else {
+        return;
+    };
+    let script = "echo '# x' >> bailey.toml && cat bailey.toml";
+    let (printed, said) = user.run(&["--dry-run", "--quiet"], script);
+    assert!(printed.contains("# x"), "{said}");
+    let config = fs::read_to_string(user.path("proj/bailey.toml")).unwrap();
+    assert!(!config.contains("# x"));
+}
+
+#[test]
+fn a_config_directory_that_is_a_link_is_warned_of() {
+    let Some(user) = Generous::new() else {
+        return;
+    };
+    let link = user.path("home/.config/bailey");
+    std::os::unix::fs::symlink(user.path("elsewhere"), &link).unwrap();
+    let expected = format!(
+        "`{}` is a link in a directory the target can write",
+        link.display()
+    );
+    let (printed, said) = user.run(&[], "echo started");
+    assert_eq!(printed, "started\n");
+    assert!(said.contains(&expected), "{said}");
+
+    fs::remove_dir(user.path("elsewhere")).unwrap();
+    let (printed, said) = user.run(&[], "echo started");
+    assert_eq!(printed, "started\n", "a link that leads nowhere: {said}");
+    assert!(said.contains(&expected), "{said}");
+}
+
+#[test]
+fn a_dangling_directory_above_the_config_refuses_no_run() {
+    let Some(user) = Generous::new() else {
+        return;
+    };
+    fs::remove_dir(user.path("home/.config")).unwrap();
+    std::os::unix::fs::symlink("gone", user.path("home/.config")).unwrap();
+    let home = user.path("home").display().to_string();
+    let (printed, said) = user.run(&["--allow-write", &home], "echo started");
+    assert_eq!(printed, "started\n", "{said}");
+}
+
+/// Dotfiles are often kept elsewhere and linked one by one.
+#[test]
+fn a_profile_that_is_a_link_cannot_be_changed() {
+    let Some(user) = Generous::new() else {
+        return;
+    };
+    let profiles = user.path("home/.config/bailey/profiles");
+    fs::create_dir_all(&profiles).unwrap();
+    fs::write(user.path("proj/mine.toml"), "").unwrap();
+    std::os::unix::fs::symlink(user.path("proj/mine.toml"), profiles.join("mine.toml")).unwrap();
+    let script =
+        "echo '# x' >> mine.toml && echo changed; mv mine.toml other && echo moved; echo done";
+    let (printed, said) = user.run(&[], script);
+    assert_eq!(printed, "done\n", "{said}");
+    assert!(!said.contains("is a link in a directory"), "{said}");
+}
+
+#[test]
+fn a_private_home_that_is_the_real_one_keeps_them_too() {
+    let Some(user) = Generous::new() else {
+        return;
+    };
+    std::os::unix::fs::symlink("home", user.path("alias")).unwrap();
+    let script = "echo '# x' >> ~/.config/bailey/config.toml && echo changed; \
+                  cat ~/.local/state/bailey/trusted.toml; \
+                  for it in ~/.config ~/.local ~/.local/state; do mv $it ~/moved && echo moved $it; done; \
+                  echo '# x' >> ~/named.toml && echo changed; \
+                  echo x > ~/.config/other && echo done";
+    for (home, configured) in [("home", "home"), ("home", "alias"), ("alias", "home")] {
+        let named = user.path("home/named.toml");
+        fs::write(
+            &named,
+            format!("home = \"{}\"\n", user.path(configured).display()),
+        )
+        .unwrap();
+        let mut command = user.command(&["run", "-c", named.to_str().unwrap()]);
+        command.args(["/bin/sh", "-c", script]);
+        let output = command.env("HOME", user.path(home)).output().unwrap();
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stdout(&output), "done\n", "{home} {configured}: {said}");
+    }
+    let home = user.path("home").display().to_string();
+    let named = user.path("read.toml");
+    fs::write(
+        &named,
+        format!("home = \"{home}\"\n[filesystem]\nread = [\"{home}\"]\n"),
+    )
+    .unwrap();
+    let script = "cat .config/other; echo x > ~/new && echo written";
+    let mut command = user.command(&["run", "-c", named.to_str().unwrap()]);
+    command.args(["/bin/sh", "-c", script]).current_dir(&home);
+    assert_eq!(
+        stdout(&command.output().unwrap()),
+        "x\n",
+        "a grant takes its place"
+    );
 }

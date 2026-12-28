@@ -45,6 +45,18 @@ pub fn skip_variant(variant: &str, reason: &str) {
     record(Some(&named), reason);
 }
 
+/// Whether this kernel can hold a workspace overlay, recording a skip where
+/// it cannot.
+pub fn overlays() -> bool {
+    match bailey::backend::isolation::probe_overlay() {
+        Ok(()) => true,
+        Err(reason) => {
+            skip(&format!("no workspace overlay: {reason}"));
+            false
+        }
+    }
+}
+
 /// Whether this host can hold an environment, recording a skip where it
 /// cannot.
 pub fn environments() -> bool {

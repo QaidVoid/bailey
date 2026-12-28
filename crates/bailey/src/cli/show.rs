@@ -33,7 +33,7 @@ pub(crate) struct ShowArgs {
 pub(crate) fn cmd_show(args: ShowArgs) -> anyhow::Result<i32> {
     let target = split_command(args.command)?;
     let mut launch = Launch::of(target, &args.policy, None)?;
-    args.workspace.apply(&mut launch.policy.workspace)?;
+    launch.work_in(&args.workspace)?;
     print_sources(&launch);
     print_policy(&launch);
     Ok(0)

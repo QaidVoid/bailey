@@ -24,7 +24,8 @@ fn hook(store: &Path, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Output
         .arg("hook")
         .args(args)
         .current_dir(cwd)
-        .env("XDG_DATA_HOME", store);
+        .env("XDG_DATA_HOME", store)
+        .env("XDG_STATE_HOME", store.join("state"));
     for (name, value) in env {
         command.env(name, value);
     }
@@ -77,6 +78,7 @@ fn a_trusted_config_is_offered() {
         .arg("trust")
         .arg(&config)
         .env("XDG_DATA_HOME", store.path())
+        .env("XDG_STATE_HOME", store.path().join("state"))
         .output()
         .unwrap();
 
@@ -98,6 +100,7 @@ fn an_edited_config_says_it_changed() {
         .arg("trust")
         .arg(&config)
         .env("XDG_DATA_HOME", store.path())
+        .env("XDG_STATE_HOME", store.path().join("state"))
         .output()
         .unwrap();
     fs::write(&config, "[filesystem]\nread = [\"/\"]\n").unwrap();

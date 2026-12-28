@@ -10,6 +10,7 @@ use crate::backend::world::{self, World};
 use crate::backend::{BackendError, fuse, relay};
 use crate::engines;
 use crate::policy::{self, FsRule, Policy, behind_links};
+use crate::{profiles, workspace};
 
 /// Default size of the private `/tmp` when the policy does not set one.
 const DEFAULT_TMP_BYTES: u64 = 64 * 1024 * 1024;
@@ -62,6 +63,36 @@ pub(super) fn policy_with_generated(policy: &Policy, generated: &[(PathBuf, Path
         extended.read_only.push(at.clone());
     }
     extended
+}
+
+/// `policy` with the places read-only that a later run goes by without asking.
+/// One that is not there yet is made when `isolated`, so that the target cannot
+/// make it.
+pub(super) fn policy_keeping_config(mut policy: Policy, isolated: bool) -> Policy {
+    for place in own_config() {
+        if policy.keep(&place) && isolated && !place.exists() {
+            let _ = world::create_private_dir(&place);
+        }
+    }
+    policy
+}
+
+/// The directory of the global config and the user's profiles, the links in it,
+/// which may lead to files kept elsewhere, and the directory of what bailey
+/// records, such as the trusted configs.
+pub(super) fn own_config() -> Vec<PathBuf> {
+    let profiles = profiles::user_dir();
+    let config = profiles.as_deref().and_then(Path::parent);
+    let dirs = config.into_iter().chain(profiles.as_deref());
+    let entries = dirs.filter_map(|dir| dir.read_dir().ok()).flatten();
+    let links = entries.flatten().map(|entry| entry.path());
+    let links = links.filter(|path| path.is_symlink());
+    let config = config.map(Path::to_path_buf);
+    config
+        .into_iter()
+        .chain(links)
+        .chain(workspace::store::state_dir())
+        .collect()
 }
 
 /// Name the covered trust path in every variable a TLS client reads.

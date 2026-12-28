@@ -17,12 +17,13 @@ pub(crate) mod target;
 use std::path::{Path, PathBuf};
 
 use crate::backend::Target;
-use crate::cli::flags::PolicyArgs;
+use crate::cli::flags::{PolicyArgs, WorkspaceArgs};
 use crate::config::{self, Origin, Resolved, Source};
 use crate::hooks::Hooks;
 use crate::launch::target::{implicit_dir_layer, implicit_target_layer, select_profiles};
 use crate::policy::{Policy, behind_links};
 use crate::profiles;
+use crate::workspace::resolved;
 
 /// What a command starts, and what it is started under.
 #[derive(Debug)]
@@ -68,6 +69,24 @@ impl Launch {
             dir,
         };
         Self::resolve(target, &request)
+    }
+
+    /// Work on the project as `flags` say, and have the target change none of the
+    /// files its policy came from. In an overlay the user is asked about a change.
+    pub(crate) fn work_in(&mut self, flags: &WorkspaceArgs) -> anyhow::Result<()> {
+        flags.apply(&mut self.policy.workspace)?;
+        let project = self.policy.workspace.overlay.as_deref().map(resolved);
+        let mut policy = self.policy.clone();
+        policy.grant_real_home();
+        for source in self.sources.iter().filter(|source| source.applies()) {
+            let file = resolved(&source.path);
+            warn_if_replaceable(&policy, source);
+            if !project.as_ref().is_some_and(|dir| file.starts_with(dir)) {
+                policy.keep(&file);
+            }
+        }
+        self.policy.read_only = policy.read_only;
+        Ok(())
     }
 
     /// Resolve the policy for `target`.
@@ -158,6 +177,20 @@ pub(crate) fn bare(program: PathBuf) -> Target {
         program,
         args: Vec::new(),
         cwd: None,
+    }
+}
+
+/// Warn when a named config is reached through a link that a target under `policy`
+/// can replace. One that was found has to be trusted again once it leads elsewhere.
+fn warn_if_replaceable(policy: &Policy, source: &Source) {
+    let named = (source.origin == Origin::Explicit).then_some(&source.path);
+    if let Some(link) = named.and_then(|path| policy.replaceable_link(path)) {
+        eprintln!(
+            "bailey: warning: the target can replace the link `{}`, so a later run with \
+             `--config {}` may go by a file of its making",
+            link.display(),
+            source.path.display()
+        );
     }
 }
 

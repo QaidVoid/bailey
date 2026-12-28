@@ -53,6 +53,7 @@ fn shell(store: &Path, cwd: &Path, script: &str, env: &[(&str, &str)]) -> Output
         .args(["shell", "--shell", "/bin/sh"])
         .current_dir(cwd)
         .env("XDG_DATA_HOME", store)
+        .env("XDG_STATE_HOME", store.join("state"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -76,7 +77,8 @@ fn isolated_shell_command(root: &Path, cwd: &Path) -> Command {
         .current_dir(cwd)
         .env("HOME", root.join("home"))
         .env("XDG_CONFIG_HOME", root.join("config"))
-        .env("XDG_DATA_HOME", root.join("data"));
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env("XDG_STATE_HOME", root.join("state"));
     command
 }
 
@@ -212,6 +214,7 @@ fn a_config_layer_can_retract_the_implicit_grant() {
         .arg("trust")
         .arg(&config)
         .env("XDG_DATA_HOME", store.path())
+        .env("XDG_STATE_HOME", store.path().join("state"))
         .output()
         .unwrap();
 
@@ -258,6 +261,7 @@ fn a_read_only_grant_beneath_the_launch_directory_is_honoured() {
         .arg("trust")
         .arg(&config)
         .env("XDG_DATA_HOME", store.path())
+        .env("XDG_STATE_HOME", store.path().join("state"))
         .output()
         .unwrap();
 
@@ -830,6 +834,7 @@ fn a_script_has_its_terminal_back_after_a_shell() {
             .env("HOME", root.path().join("home"))
             .env("XDG_CONFIG_HOME", root.path().join("config"))
             .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_STATE_HOME", root.path().join("state"))
             .env("TERM", "dumb")
             .env("SHELL", shell);
         let mut terminal = terminal::Terminal::start(command);

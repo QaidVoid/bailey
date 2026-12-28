@@ -653,6 +653,7 @@ fn the_target_keeps_the_callers_uid() {
     let output = Command::new(bailey())
         .args(["run", "--isolate", "/usr/bin/id", "-u"])
         .env("XDG_DATA_HOME", dir.path())
+        .env("XDG_STATE_HOME", dir.path().join("state"))
         .output()
         .unwrap();
 
@@ -690,6 +691,7 @@ fn a_private_network_run_keeps_the_callers_uid_and_gid() {
         .arg(&config)
         .args(["/bin/sh", "-c", "id -u; id -g"])
         .env("XDG_DATA_HOME", dir.path())
+        .env("XDG_STATE_HOME", dir.path().join("state"))
         .output()
         .unwrap();
 
@@ -797,6 +799,7 @@ fn granting_dev_pts_gives_the_run_terminals_of_its_own() {
             "python3 -c 'import pty,os; m,s=pty.openpty(); print(os.ttyname(s))'              && ls /dev/pts",
         ])
         .env("XDG_DATA_HOME", dir.path())
+        .env("XDG_STATE_HOME", dir.path().join("state"))
         .output()
         .unwrap();
 

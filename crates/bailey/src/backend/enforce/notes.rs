@@ -314,6 +314,22 @@ pub(super) fn report_unenforceable_denials(policy: &Policy, nested: bool, report
     }
 }
 
+/// Warn of a link that leads to a read-only path or one of `own`, and that the
+/// target can replace. A mount holds what a link leads to and not the link.
+pub(super) fn note_replaceable_links(policy: &Policy, own: &[PathBuf], report: &mut RunReport) {
+    for path in policy.read_only.iter().chain(own) {
+        if let Some(link) = policy.replaceable_link(path) {
+            report.note(format!(
+                "warning: `{}` is to be read-only, but `{}` is a link in a directory the target \
+                 can write, so the target can put something else there. Grant a narrower \
+                 directory for writing.",
+                path.display(),
+                link.display()
+            ));
+        }
+    }
+}
+
 /// The note for a policy that grants the session runtime directory without
 /// listing any socket in it.
 ///

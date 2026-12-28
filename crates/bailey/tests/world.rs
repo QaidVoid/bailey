@@ -32,6 +32,7 @@ fn run_in(data_home: &Path, args: &[&str]) -> std::process::Output {
     Command::new(bailey())
         .args(args)
         .env("XDG_DATA_HOME", data_home)
+        .env("XDG_STATE_HOME", data_home.join("state"))
         .output()
         .unwrap()
 }
@@ -46,6 +47,7 @@ fn caller_credentials_do_not_reach_the_target() {
     let output = Command::new(bailey())
         .args(["run", "/usr/bin/env"])
         .env("XDG_DATA_HOME", dir.path())
+        .env("XDG_STATE_HOME", dir.path().join("state"))
         .env("AWS_SECRET_ACCESS_KEY", "hunter2")
         .env("SSH_AUTH_SOCK", "/run/user/1000/keyring/ssh")
         .env("GITHUB_TOKEN", "ghp_example")
@@ -84,6 +86,7 @@ fn named_variables_pass_through_and_denied_ones_do_not() {
         .arg(&config)
         .arg("/usr/bin/env")
         .env("XDG_DATA_HOME", dir.path())
+        .env("XDG_STATE_HOME", dir.path().join("state"))
         .env("BAILEY_IT_PASSED", "from-caller")
         .env("BAILEY_IT_SECRET_NOT", "should-still-pass")
         .env("TERM", "xterm")
@@ -202,6 +205,7 @@ fn run_in_project(home: &Path, project: &Path, args: &[&str]) -> std::process::O
         .current_dir(project)
         .env("HOME", home)
         .env("XDG_DATA_HOME", home.join("store"))
+        .env("XDG_STATE_HOME", home.join("state"))
         .env("XDG_CONFIG_HOME", home.join("config"))
         .output()
         .unwrap()
@@ -286,6 +290,7 @@ fn working_directory_is_kept_under_isolation_when_granted() {
         .args(["/bin/sh", "-c", "cat data.txt"])
         .current_dir(&work)
         .env("XDG_DATA_HOME", dir.path())
+        .env("XDG_STATE_HOME", dir.path().join("state"))
         .output()
         .unwrap();
 
@@ -367,7 +372,8 @@ fn no_staging_directory_is_left_behind() {
         let output = run
             .current_dir(&base)
             .env("TMPDIR", &tmp)
-            .env("XDG_DATA_HOME", data)
+            .env("XDG_DATA_HOME", &data)
+            .env("XDG_STATE_HOME", data.join("state"))
             .env("XDG_CONFIG_HOME", base.join("config"))
             .args(["run", "--isolate", "--json", "/bin/true"])
             .output()
@@ -400,6 +406,7 @@ fn a_run_from_the_root_begins_in_its_private_home() {
         .current_dir("/")
         .env("HOME", &home)
         .env("XDG_DATA_HOME", home.join("data"))
+        .env("XDG_STATE_HOME", home.join("state"))
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
@@ -418,6 +425,7 @@ fn a_target_is_found_through_a_step_up() {
         .args(["run", "../tool/works"])
         .current_dir(dir.path().join("project"))
         .env("XDG_DATA_HOME", dir.path().join("data"))
+        .env("XDG_STATE_HOME", dir.path().join("state"))
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
@@ -453,6 +461,7 @@ fn granting_the_real_home_still_opts_out() {
         .arg(&config)
         .arg("/bin/true")
         .env("XDG_DATA_HOME", dir.path())
+        .env("XDG_STATE_HOME", dir.path().join("state"))
         .output()
         .unwrap();
     let shown = String::from_utf8_lossy(&output.stdout);
@@ -506,6 +515,7 @@ fn a_dead_runs_staging_is_swept_and_a_live_one_is_not() {
     let output = Command::new(bailey())
         .args(["run", "/bin/true"])
         .env("XDG_DATA_HOME", dir.path())
+        .env("XDG_STATE_HOME", dir.path().join("state"))
         .env("TMPDIR", dir.path())
         .output()
         .unwrap();
@@ -587,6 +597,7 @@ fn a_connect_entry_beneath_the_runtime_dir_passes_its_variables() {
     let output = Command::new(bailey())
         .args(["run", "--config", config.to_str().unwrap(), "/usr/bin/env"])
         .env("XDG_DATA_HOME", dir.path())
+        .env("XDG_STATE_HOME", dir.path().join("state"))
         .env("XDG_RUNTIME_DIR", runtime.path())
         .env("WAYLAND_DISPLAY", "wayland-1")
         .output()
@@ -612,6 +623,7 @@ fn a_connect_entry_beneath_the_x11_dir_passes_display() {
     let output = Command::new(bailey())
         .args(["run", "--config", config.to_str().unwrap(), "/usr/bin/env"])
         .env("XDG_DATA_HOME", dir.path())
+        .env("XDG_STATE_HOME", dir.path().join("state"))
         .env("DISPLAY", ":99")
         .output()
         .unwrap();
@@ -641,6 +653,7 @@ fn an_unrelated_connect_entry_passes_no_session_variables() {
     let output = Command::new(bailey())
         .args(["run", "--config", config.to_str().unwrap(), "/usr/bin/env"])
         .env("XDG_DATA_HOME", dir.path())
+        .env("XDG_STATE_HOME", dir.path().join("state"))
         .env("XDG_RUNTIME_DIR", dir.path().join("runtime"))
         .env("WAYLAND_DISPLAY", "wayland-1")
         .env("DISPLAY", ":99")

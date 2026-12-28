@@ -21,6 +21,7 @@ fn bailey(dir: &Path) -> Command {
         .env("HOME", dir)
         .env("XDG_CONFIG_HOME", dir.join("config"))
         .env("XDG_DATA_HOME", dir.join("data"))
+        .env("XDG_STATE_HOME", dir.join("state"))
         .stdin(Stdio::null());
     command
 }
