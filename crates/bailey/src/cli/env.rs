@@ -86,12 +86,12 @@ pub(crate) fn cmd_env(args: EnvArgs) -> anyhow::Result<i32> {
     }
     match args.command {
         EnvCommand::Create { name, mut choices } => {
-            let profile = choices.profile.take();
-            environment::create(&name, profile.as_deref(), environment::Flags::of(choices)?)?;
+            let profiles = std::mem::take(&mut choices.profile);
+            environment::create(&name, profiles, environment::Flags::of(choices)?)?;
         }
         EnvCommand::Update { name, mut choices } => {
-            let profile = choices.profile.take();
-            environment::update(&name, profile, environment::Flags::of(choices)?)?;
+            let profiles = std::mem::take(&mut choices.profile);
+            environment::update(&name, profiles, environment::Flags::of(choices)?)?;
         }
         EnvCommand::Enter {
             name,

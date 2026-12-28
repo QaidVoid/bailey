@@ -136,7 +136,7 @@ fn attempt(
         }
         let mut record = environment.read()?;
         if record.baseline.project != project
-            || record.profile != stopped.profile
+            || record.profiles != stopped.profiles
             || record.flags != stopped.flags
         {
             anyhow::bail!(
@@ -187,7 +187,7 @@ pub(super) fn resolve(
     let flags = &record.flags;
     let config = flags.config.as_ref();
     let request = Request {
-        profile: &record.profile,
+        profiles: &record.profiles,
         config: config.map(|config| config.path.as_path()),
         recorded: config.map(|config| config.text.as_str()),
         flags: &flags.layers(),

@@ -39,6 +39,7 @@ use crate::config::read::{
 use crate::config::values::absolute;
 use crate::hooks::Hooks;
 use crate::policy::Policy;
+use crate::profiles;
 use crate::trust::Rejected;
 
 /// An error from discovering, parsing, or resolving configuration.
@@ -70,6 +71,9 @@ pub enum ConfigError {
         /// Human-readable reason.
         reason: String,
     },
+    /// A profile that was named cannot be used.
+    #[error("{0}")]
+    Profile(String),
     /// A single layer both granted and denied the same path.
     #[error("conflicting directives in `{path}` for `{target}`: {reason}")]
     Conflict {
@@ -89,6 +93,8 @@ pub struct Resolved {
     pub policy: Policy,
     /// The merged lifecycle hooks.
     pub hooks: Hooks,
+    /// The profiles above the floor, lowest precedence first.
+    pub profiles: Vec<String>,
 }
 
 /// Resolve the effective configuration for `target`.
@@ -119,36 +125,70 @@ pub fn resolve_with_bases(
     explicit: Option<&Path>,
     overrides: &[(&str, &str)],
 ) -> Result<Resolved, ConfigError> {
-    resolve_layers(bases, target, &discover(target, explicit), overrides)
+    let sources = discover(target, explicit);
+    resolve_layers(bases, &[], target, &sources, overrides)
 }
 
-/// Resolve `bases`, the files of `sources` and `overrides`, each above the one
-/// before it.
+/// Resolve `bases`, the profiles, the files of `sources` and `overrides`, each
+/// above the one before it.
+///
+/// `requested` are the profiles the caller named. Those that the files name come
+/// beneath them, and one named twice counts once.
 pub(crate) fn resolve_layers(
     bases: &[(&str, &str, Origin)],
+    requested: &[String],
     target: &Path,
     sources: &[Source],
     overrides: &[(&str, &str)],
 ) -> Result<Resolved, ConfigError> {
     let base_dir = target_dir(target);
-    let mut layers = Vec::new();
-    for (label, text, origin) in bases {
+    let parse_base = |label: &str, text: &str, origin| {
         let file = Path::new(label);
         let base = file.parent().filter(|_| file.is_absolute());
-        layers.push(parse_layer(
-            label,
-            text,
-            base.unwrap_or(&base_dir),
-            *origin,
-        )?);
+        let layer = parse_layer(label, text, base.unwrap_or(&base_dir), origin)?;
+        if !layer.raw.profiles.is_empty() {
+            return Err(ConfigError::Invalid {
+                path: layer.path,
+                reason: "a profile cannot name other profiles; name them in a config file or \
+                         with --profile"
+                    .into(),
+            });
+        }
+        Ok(layer)
+    };
+    let files = sources
+        .iter()
+        .filter(|source| source.applies())
+        .map(load_verified_layer)
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut layers = bases
+        .iter()
+        .map(|(label, text, origin)| parse_base(label, text, *origin))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut names: Vec<String> = Vec::new();
+    let listed = files
+        .iter()
+        .flat_map(|file| file.raw.profiles.iter().map(|name| (name, file.origin)))
+        .filter(|(name, _)| !requested.contains(name));
+    let named = listed.chain(requested.iter().map(|name| (name, Origin::Profile)));
+    for (name, origin) in named {
+        if name == profiles::DEFAULT || names.contains(name) {
+            continue;
+        }
+        let profile = profiles::layer(name).map_err(ConfigError::Profile)?;
+        layers.push(parse_base(&profile.label, &profile.toml, origin)?);
+        names.push(name.clone());
     }
-    for source in sources.iter().filter(|source| source.applies()) {
-        layers.push(load_verified_layer(source)?);
-    }
+    layers.extend(files);
     for (label, text) in overrides {
         layers.push(parse_layer(label, text, &base_dir, Origin::Explicit)?);
     }
-    merge(&layers)
+    let resolved = merge(&layers)?;
+    Ok(Resolved {
+        profiles: names,
+        ..resolved
+    })
 }
 
 /// Resolve the file at `path` alone, as it applies where discovery finds it.

@@ -14,10 +14,11 @@ pub(crate) struct PolicyArgs {
     /// Explicit config file, taking highest precedence.
     #[arg(short, long)]
     pub config: Option<PathBuf>,
-    /// Profile to use as the base. Defaults to a profile that claims the
-    /// target, or to the untrusted floor.
-    #[arg(short, long)]
-    pub profile: Option<String>,
+    /// Profile to use as the base. Repeatable, and each adds to the ones
+    /// before it. Defaults to a profile that claims the target, or to the
+    /// untrusted floor.
+    #[arg(short, long, value_name = "NAME")]
+    pub profile: Vec<String>,
     #[command(flatten)]
     pub quick_grants: QuickGrants,
     #[command(flatten)]
@@ -40,7 +41,7 @@ impl PolicyArgs {
         let config = self.config.iter().map(|path| path.display().to_string());
         let values = [
             ("-c", config.collect()),
-            ("-p", self.profile.iter().cloned().collect()),
+            ("-p", self.profile.clone()),
             ("--allow-read", grants.allow_read.clone()),
             ("--allow-write", grants.allow_write.clone()),
             ("--allow-exec", grants.allow_exec.clone()),
@@ -620,7 +621,7 @@ mod tests {
             config.as_str(),
             config::Origin::Explicit,
         )];
-        config::resolve_layers(&bases, Path::new("/bin/true"), &[], &layers)
+        config::resolve_layers(&bases, &[], Path::new("/bin/true"), &[], &layers)
             .map(|resolved| resolved.policy.network)
             .map_err(|error| error.to_string())
     }

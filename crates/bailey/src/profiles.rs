@@ -301,60 +301,73 @@ fn unknown(name: &str) -> String {
     message
 }
 
-/// Build the base layers for `profile`, lowest precedence first.
-///
-/// The untrusted floor is always included; any other profile is layered on top
-/// of it. Returns an error message if the named profile is unknown.
-pub fn base_layers(profile: &str) -> Result<Vec<Layer>, String> {
-    // The floor is bundled and always applied, so a file that shadows a bundled
-    // name is reported here rather than only when the name is layered.
-    warn_if_shadowing(profile);
-    let mut layers = vec![Layer {
+/// The layer that every run starts from, beneath any other profile.
+pub fn floor() -> Layer {
+    warn_if_shadowing(DEFAULT);
+    Layer {
         label: "profile:untrusted".into(),
         toml: UNTRUSTED.into(),
-    }];
-    if profile != DEFAULT {
-        let source = source(profile)?;
-        let label = match &source {
-            Source::Bundled(_) => format!("profile:{profile}"),
-            Source::User { path, .. } => path.display().to_string(),
-        };
-        layers.push(Layer {
-            label,
-            toml: source.toml().to_owned(),
-        });
     }
-    Ok(layers)
+}
+
+/// The layer of the profile called `name`, or a message that says why it cannot
+/// be used.
+pub fn layer(name: &str) -> Result<Layer, String> {
+    let source = source(name)?;
+    let label = match &source {
+        Source::Bundled(_) => format!("profile:{name}"),
+        Source::User { path, .. } => path.display().to_string(),
+    };
+    Ok(Layer {
+        label,
+        toml: source.toml().to_owned(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Resolve the profiles called `names` alone.
+    fn resolve(names: &[&str]) -> crate::config::Resolved {
+        let floor = floor();
+        let names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
+        crate::config::resolve_layers(
+            &[(&floor.label, &floor.toml, crate::config::Origin::Profile)],
+            &names,
+            Path::new("/bin/true"),
+            &[],
+            &[],
+        )
+        .unwrap_or_else(|err| panic!("{names:?} do not resolve: {err}"))
+    }
+
     #[test]
-    fn every_bundled_profile_parses_and_layers() {
-        // Resolution consults the ambient environment through discovery, so
-        // it must not run while another test holds the environment mid-set.
+    fn every_bundled_profile_resolves() {
         let _env = crate::test_support::env_lock();
         for profile in ALL {
-            let layers = base_layers(profile.name).expect("a known profile");
-            let borrowed: Vec<(&str, &str, crate::config::Origin)> = layers
-                .iter()
-                .map(|layer| {
-                    (
-                        layer.label.as_str(),
-                        layer.toml.as_str(),
-                        crate::config::Origin::Profile,
-                    )
-                })
-                .collect();
-            crate::config::resolve_with_bases(
-                &borrowed,
-                std::path::Path::new("/bin/true"),
-                None,
-                &[],
-            )
-            .unwrap_or_else(|err| panic!("profile `{}` does not resolve: {err}", profile.name));
+            resolve(&[profile.name]);
+        }
+    }
+
+    #[test]
+    fn profiles_add_up_and_one_given_twice_counts_once() {
+        let _env = crate::test_support::env_lock();
+        let both = resolve(&[
+            "network-client",
+            "untrusted",
+            "desktop-app",
+            "network-client",
+        ]);
+        assert_eq!(both.profiles, ["network-client", "desktop-app"]);
+        let fetches = resolve(&["network-client"]).policy;
+        assert_eq!(both.policy.network.egress, fetches.network.egress);
+        let shows = resolve(&["desktop-app"]).policy;
+        for rule in fetches.filesystem.iter().chain(&shows.filesystem) {
+            let held = |held: &crate::policy::FsRule| {
+                held.path == rule.path && held.access.contains(rule.access)
+            };
+            assert!(both.policy.filesystem.iter().any(held), "{rule:?}");
         }
     }
 
@@ -363,28 +376,8 @@ mod tests {
     /// from the profile meant for agents.
     #[test]
     fn the_agent_profile_can_reach_its_api() {
-        // Discovery reads the global config path from the ambient
-        // environment, which other tests set and clear; without the lock a
-        // tempdir config can be seen just before its owner removes it.
         let _env = crate::test_support::env_lock();
-        let layers = base_layers("ai-agent").unwrap();
-        let borrowed: Vec<(&str, &str, crate::config::Origin)> = layers
-            .iter()
-            .map(|layer| {
-                (
-                    layer.label.as_str(),
-                    layer.toml.as_str(),
-                    crate::config::Origin::Profile,
-                )
-            })
-            .collect();
-        let resolved = crate::config::resolve_with_bases(
-            &borrowed,
-            std::path::Path::new("/bin/true"),
-            None,
-            &[],
-        )
-        .unwrap();
+        let resolved = resolve(&["ai-agent"]);
 
         assert!(
             matches!(&resolved.policy.network.egress, crate::policy::Egress::Allow(rules)
@@ -405,7 +398,7 @@ mod tests {
 
     #[test]
     fn an_unknown_profile_names_the_alternatives() {
-        let err = base_layers("no-such-profile").unwrap_err();
+        let err = layer("no-such-profile").unwrap_err();
         assert!(err.contains("untrusted"), "{err}");
         assert!(err.contains("profiles"), "{err}");
     }
@@ -423,10 +416,9 @@ mod tests {
         .unwrap();
         unsafe { std::env::set_var("XDG_CONFIG_HOME", dir.path()) };
 
-        let layers = base_layers("mine").expect("a user profile");
-        assert_eq!(layers.len(), 2, "the floor plus the user profile");
-        assert!(layers[1].toml.contains("/opt/mine"));
-        assert!(layers[1].label.ends_with("mine.toml"));
+        let layer = layer("mine").expect("a user profile");
+        assert!(layer.toml.contains("/opt/mine"));
+        assert!(layer.label.ends_with("mine.toml"));
 
         assert!(user_profiles().iter().any(|(name, _)| name == "mine"));
         unsafe { std::env::remove_var("XDG_CONFIG_HOME") };

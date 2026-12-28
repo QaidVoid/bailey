@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{owner, usage};
 use crate::backend::pidfd::PidFd;
@@ -37,7 +37,10 @@ pub(super) struct Record {
     pub version: u32,
     /// The project, as it was when the layer was last empty.
     pub baseline: Baseline,
-    pub profile: String,
+    /// The profiles the command line named. A record from before there could be
+    /// several holds one name.
+    #[serde(alias = "profile", deserialize_with = "one_or_several")]
+    pub profiles: Vec<String>,
     /// What the command line adds to the profile and the config files.
     #[serde(default)]
     pub flags: Flags,
@@ -46,6 +49,19 @@ pub(super) struct Record {
     pub apply: State,
     pub usage: Option<Usage>,
     pub launch: Option<Launch>,
+}
+
+fn one_or_several<'de, D: Deserializer<'de>>(record: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Names {
+        One(String),
+        Several(Vec<String>),
+    }
+    Ok(match Names::deserialize(record)? {
+        Names::One(name) => vec![name],
+        Names::Several(names) => names,
+    })
 }
 
 /// What the command line asked of an environment, kept for each start.
@@ -202,7 +218,7 @@ impl Environment {
     pub(super) fn create(
         name: &str,
         baseline: Baseline,
-        profile: String,
+        profiles: Vec<String>,
         flags: Flags,
     ) -> anyhow::Result<Self> {
         check_name(name).map_err(|reason| anyhow::anyhow!("`{name}` cannot be used: {reason}"))?;
@@ -216,7 +232,7 @@ impl Environment {
             name: name.to_owned(),
             dir: root.join(format!(".incoming-{}", random_suffix())),
         };
-        let written = incoming.fill(baseline, profile, flags).and_then(|()| {
+        let written = incoming.fill(baseline, profiles, flags).and_then(|()| {
             if made.dir.symlink_metadata().is_ok() {
                 return Err(io::ErrorKind::DirectoryNotEmpty.into());
             }
@@ -232,7 +248,7 @@ impl Environment {
         anyhow::bail!("`{name}` could not be created: {error}")
     }
 
-    fn fill(&self, baseline: Baseline, profile: String, flags: Flags) -> io::Result<()> {
+    fn fill(&self, baseline: Baseline, profiles: Vec<String>, flags: Flags) -> io::Result<()> {
         make_private(&self.dir)?;
         crate::backend::isolation::keeps_user_attributes(File::open(&self.dir)?.as_fd()).map_err(
             |error| {
@@ -254,7 +270,7 @@ impl Environment {
         self.write(&Record {
             version: VERSION,
             baseline,
-            profile,
+            profiles,
             flags,
             run: Run::Stopped(Reason::Created),
             apply: State::Kept,
@@ -570,6 +586,22 @@ fn prepare() -> io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_record_with_one_profile_is_read() {
+        #[derive(Deserialize)]
+        struct Named {
+            #[serde(alias = "profile", deserialize_with = "one_or_several")]
+            profiles: Vec<String>,
+        }
+        for (text, held) in [
+            (r#"{"profile":"ai-agent"}"#, &["ai-agent"][..]),
+            (r#"{"profiles":["rust","node"]}"#, &["rust", "node"]),
+        ] {
+            let named: Named = serde_json::from_str(text).unwrap();
+            assert_eq!(named.profiles, held);
+        }
+    }
 
     #[test]
     fn a_policy_survives_being_recorded() {

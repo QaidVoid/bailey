@@ -26,22 +26,20 @@ pub(super) fn implicit_dir_layer(dir: &Path) -> String {
     format!("[filesystem]\nread = [{dir}]\nwrite = [{dir}]\nexecute = [{dir}]\n")
 }
 
-/// Decide which profile a run uses.
+/// Decide which profiles a run uses, beside those its config files name.
 ///
 /// An explicit `--profile` wins. Otherwise a user profile that claims this
 /// target is used, and the choice is reported, since a policy that was selected
 /// for you should not be invisible.
-pub(crate) fn select_profile(requested: Option<&str>, target: &Path) -> anyhow::Result<String> {
-    if let Some(name) = requested {
-        return Ok(name.to_owned());
+pub(crate) fn select_profiles(requested: &[String], target: &Path) -> anyhow::Result<Vec<String>> {
+    if !requested.is_empty() {
+        return Ok(requested.to_vec());
     }
-    match profiles::for_target(target).map_err(|err| anyhow::anyhow!(err))? {
-        Some(name) => {
-            eprintln!("bailey: using profile `{name}`, which claims this target");
-            Ok(name)
-        }
-        None => Ok(profiles::DEFAULT.to_owned()),
+    let claims = profiles::for_target(target).map_err(|err| anyhow::anyhow!(err))?;
+    if let Some(name) = &claims {
+        eprintln!("bailey: using profile `{name}`, which claims this target");
     }
+    Ok(claims.into_iter().collect())
 }
 
 /// Split a command line into the target and the arguments passed to it.

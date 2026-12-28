@@ -28,6 +28,9 @@ pub(super) struct Layer {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RawLayer {
+    /// The profiles a config file adds beneath itself.
+    #[serde(default)]
+    pub(super) profiles: Vec<String>,
     #[serde(default)]
     pub(super) filesystem: RawFs,
     pub(super) network: Option<RawNetwork>,

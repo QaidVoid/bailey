@@ -184,6 +184,7 @@ pub(super) fn finalize(mut acc: Accumulator) -> Result<Resolved, ConfigError> {
             workspace: acc.workspace,
         },
         hooks: acc.hooks,
+        profiles: Vec::new(),
     })
 }
 

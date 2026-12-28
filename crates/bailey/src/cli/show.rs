@@ -14,6 +14,7 @@ use crate::launch::network::{
 use crate::launch::target::resolve_target;
 use crate::launch::{Launch, bare};
 use crate::policy::{Access, Policy};
+use crate::profiles;
 use crate::workspace;
 
 #[derive(Debug, clap::Args)]
@@ -36,7 +37,11 @@ pub(crate) fn cmd_show(args: ShowArgs) -> anyhow::Result<i32> {
 }
 
 fn print_sources(launch: &Launch) {
-    println!("profile base: {}", launch.profile);
+    let profiles = match launch.profiles.as_slice() {
+        [] => profiles::DEFAULT.to_owned(),
+        named => named.join(", "),
+    };
+    println!("profile base: {profiles}");
     let sources = &launch.sources;
     if sources.is_empty() {
         println!("config layers: (none)");

@@ -60,9 +60,10 @@ pub(crate) struct Place {
 }
 
 /// Create an environment called `name` for the current directory.
-pub(crate) fn create(name: &str, profile: Option<&str>, flags: Flags) -> anyhow::Result<()> {
-    let profile = profile.unwrap_or(profiles::DEFAULT);
-    profiles::base_layers(profile).map_err(|error| anyhow::anyhow!(error))?;
+pub(crate) fn create(name: &str, profiles: Vec<String>, flags: Flags) -> anyhow::Result<()> {
+    for name in &profiles {
+        profiles::source(name).map_err(|error| anyhow::anyhow!(error))?;
+    }
     let project = std::env::current_dir()?.canonicalize()?;
     if project.to_str().is_none() {
         anyhow::bail!("the path of {} is not UTF-8 text", shown(&project));
@@ -82,7 +83,7 @@ pub(crate) fn create(name: &str, profile: Option<&str>, flags: Flags) -> anyhow:
         workspace::check(&policy, &project, &world, host, store.as_deref())
             .map_err(|reason| anyhow::anyhow!("{reason}"))?;
     }
-    let made = Environment::create(name, Baseline::of(&project)?, profile.to_owned(), flags)?;
+    let made = Environment::create(name, Baseline::of(&project)?, profiles, flags)?;
     if let Err(refused) = session::resolve(&made, &project, &made.read()?) {
         made.remove()?;
         return Err(refused);
@@ -95,16 +96,13 @@ pub(crate) fn create(name: &str, profile: Option<&str>, flags: Flags) -> anyhow:
     Ok(())
 }
 
-/// Have the environment called `name` start with `flags`, and with `profile`
-/// as its base when one is given.
-pub(crate) fn update(name: &str, profile: Option<String>, flags: Flags) -> anyhow::Result<()> {
-    if let Some(profile) = &profile {
-        profiles::base_layers(profile).map_err(|error| anyhow::anyhow!(error))?;
-    }
+/// Have the environment called `name` start with `flags`, and with `profiles`
+/// as its base when any are given.
+pub(crate) fn update(name: &str, profiles: Vec<String>, flags: Flags) -> anyhow::Result<()> {
     let (environment, _life, mut record) = hold(name)?;
     record.flags = flags;
-    if let Some(profile) = profile {
-        record.profile = profile;
+    if !profiles.is_empty() {
+        record.profiles = profiles;
     }
     session::resolve(&environment, &record.baseline.project, &record)?;
     environment.write(&record)?;
