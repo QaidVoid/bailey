@@ -153,6 +153,9 @@ pub(super) struct RawEnv {
     pub(super) deny: Vec<String>,
     #[serde(default)]
     pub(super) set: BTreeMap<String, String>,
+    /// Directories to look programs up in before the usual ones.
+    #[serde(default)]
+    pub(super) path: Vec<String>,
 }
 
 /// One entry in a grant list.

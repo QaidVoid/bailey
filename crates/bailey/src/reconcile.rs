@@ -175,6 +175,7 @@ fn generate_profile_under_home(findings: &[Finding], home: Option<&Path>) -> (St
                 .any(|known| Path::new(known) == *dir)
         })
         .map(|dir| dir.display().to_string())
+        .filter(|dir| !dir.contains(':'))
         .collect();
 
     let (read, read_coalesced) = coalesce(read, home);
@@ -211,14 +212,11 @@ fn generate_profile_under_home(findings: &[Finding], home: Option<&Path>) -> (St
     }
 
     if !interpreter_dirs.is_empty() {
-        let mut path: Vec<String> = interpreter_dirs.iter().cloned().collect();
-        path.push(world::SANDBOX_PATH.to_owned());
         out.push_str("\n# Where the programs this ran were found. Without this they are not\n");
         out.push_str("# on PATH inside the sandbox, and a `#!/usr/bin/env` line finds\n");
         out.push_str("# nothing. The rest of the environment is never generated.\n");
         out.push_str("[env]\n");
-        let path = crate::strings::quoted(&path.join(":"));
-        out.push_str(&format!("set = {{ PATH = {path} }}\n"));
+        out.push_str(&toml_string_array("path", &interpreter_dirs));
     }
 
     (out, withheld)
@@ -686,7 +684,7 @@ mod tests {
         }];
         let (profile, _) = generate_profile_under_home(&findings, None);
         let parsed: toml::Table = profile.parse().expect(&profile);
-        let path = parsed["env"]["set"]["PATH"].as_str().unwrap();
+        let path = parsed["env"]["path"][0].as_str().unwrap();
         assert!(path.contains("/srv/the \"local\" tools"), "{path}");
     }
 

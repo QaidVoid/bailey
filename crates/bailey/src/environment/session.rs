@@ -229,7 +229,8 @@ fn furnish(policy: &mut Policy, shell: &Path) {
     });
     if !policy.env.passes("PATH") {
         let home = World::derive(shell, policy, true).home_inside;
-        let path = format!("{}/.local/bin:{}", home.display(), world::SANDBOX_PATH);
+        let usual = format!("{}/.local/bin:{}", home.display(), world::SANDBOX_PATH);
+        let path = world::search_path(policy, &usual);
         policy.env.set.entry("PATH".into()).or_insert(path);
     }
 }

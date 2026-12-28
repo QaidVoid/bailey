@@ -547,6 +547,10 @@ pub struct EnvPolicy {
     /// Names to remove from the final environment, including the base set. A
     /// trailing `*` matches by prefix.
     pub deny: Vec<String>,
+    /// Directories that come before the usual ones in `PATH`, the first to be
+    /// searched first. Those the target cannot run programs from are left out.
+    #[serde(default)]
+    pub path: Vec<PathBuf>,
 }
 
 impl EnvPolicy {

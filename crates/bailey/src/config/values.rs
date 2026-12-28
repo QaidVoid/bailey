@@ -285,6 +285,50 @@ pub(super) fn resolve_path(raw: &str, base: &Path) -> Option<PathBuf> {
     Some(normalize_lexical(&joined))
 }
 
+/// The directories an entry of `env.path` names, resolved the way a grant is.
+///
+/// A component `*` stands for every directory there, the highest version first,
+/// because version managers put the version of a tool into its path.
+pub(super) fn search_dirs(raw: &str, base: &Path) -> Result<Vec<PathBuf>, String> {
+    let Some(path) = resolve_path(raw, base) else {
+        return Ok(Vec::new());
+    };
+    if path.to_string_lossy().contains(':') {
+        return Err(format!(
+            "`{raw}` holds a colon, which separates directories"
+        ));
+    }
+    let mut found = vec![PathBuf::new()];
+    for component in path.components() {
+        found = if component.as_os_str() == "*" {
+            found.iter().flat_map(|dir| versions(dir)).collect()
+        } else {
+            found.iter().map(|dir| dir.join(component)).collect()
+        };
+    }
+    Ok(found)
+}
+
+/// The directories in `dir`, the highest version first.
+fn versions(dir: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir() && !path.to_string_lossy().contains(':'))
+        .collect();
+    found.sort_by_cached_key(|path| {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let numbers: Vec<u64> = name
+            .split(|c: char| !c.is_ascii_digit())
+            .filter_map(|number| number.parse().ok())
+            .collect();
+        std::cmp::Reverse((numbers, name.into_owned()))
+    });
+    found
+}
+
 /// Resolve a path written in a quick-grant command-line flag the way a path
 /// written in config is: `${VAR}` and a leading `~` expand, then the result is
 /// made absolute against the working directory and lexically normalized.

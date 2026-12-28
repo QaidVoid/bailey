@@ -15,7 +15,7 @@ bind_ports = [8080]
 # on PATH inside the sandbox, and a `#!/usr/bin/env` line finds
 # nothing. The rest of the environment is never generated.
 [env]
-set = { PATH = "/opt/tool/bin:/usr/local/bin:/usr/bin:/bin" }
+path = ["/opt/tool/bin"]
 # Resource limits, suggested from this run: one run is one sample, and a
 # larger input routinely needs more. The rule is twice each measured
 # peak, floored at 64 MiB of memory and 32 tasks. Uncomment to apply.

@@ -7,7 +7,7 @@ use crate::config::read::{Layer, RawCredential, RawHttpRule, RawNetwork, RawSock
 use crate::config::validate::finalize;
 use crate::config::values::{
     expand_connect_entry, expand_value, is_token, parse_access, parse_broker, parse_destination,
-    parse_size, resolve_named_path, resolve_path, size_value,
+    parse_size, resolve_named_path, resolve_path, search_dirs, size_value,
 };
 use crate::config::{ConfigError, Resolved};
 use crate::hooks::Hooks;
@@ -423,6 +423,17 @@ fn apply_layer(acc: &mut Accumulator, layer: &Layer) -> Result<(), ConfigError> 
                 acc.env.deny.push(name.clone());
             }
         }
+        let mut path = Vec::new();
+        for entry in &env.path {
+            path.extend(search_dirs(entry, &layer.base).map_err(|reason| {
+                ConfigError::Invalid {
+                    path: layer.path.clone(),
+                    reason: format!("env.path: {reason}"),
+                }
+            })?);
+        }
+        acc.env.path.retain(|earlier| !path.contains(earlier));
+        acc.env.path.splice(..0, path);
     }
 
     if let Some(home) = &layer.raw.home

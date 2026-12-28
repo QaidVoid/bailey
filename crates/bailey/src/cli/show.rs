@@ -376,6 +376,15 @@ fn print_policy_to(out: &mut impl io::Write, policy: &Policy, hooks: &Hooks, tar
         };
         writeln!(out, "  {name}={value}  ({origin})").expect("writing the policy report");
     }
+    if policy.env.set.contains_key("PATH") || policy.env.passes("PATH") {
+        return;
+    }
+    for dir in &policy.env.path {
+        if let Err(reason) = world::search_dir(policy, dir) {
+            writeln!(out, "  {} is not on PATH: {reason}", dir.display())
+                .expect("writing the policy report");
+        }
+    }
 }
 
 /// Print the workspace overlay of a policy, with what set each part of it.

@@ -245,6 +245,44 @@ pub(crate) fn root_is_private() -> bool {
     std::env::var_os(SANDBOX_ROOT).is_some_and(|root| root == "private")
 }
 
+/// The value of `PATH`: the directories the policy adds, then `usual`.
+pub(crate) fn search_path(policy: &Policy, usual: &str) -> String {
+    policy
+        .env
+        .path
+        .iter()
+        .filter_map(|dir| search_dir(policy, dir).ok())
+        .map(|dir| dir.display().to_string())
+        .chain([usual.to_owned()])
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// Where the target finds `dir`, which the policy adds to `PATH`, or why it can
+/// run nothing from there.
+pub(crate) fn search_dir(policy: &Policy, dir: &Path) -> Result<PathBuf, &'static str> {
+    if !dir.is_dir() {
+        return Err("there is no such directory");
+    }
+    if policy.denied.iter().any(|denied| dir.starts_with(denied)) {
+        return Err("it is denied");
+    }
+    let mut granted = policy
+        .filesystem
+        .iter()
+        .filter(|rule| rule.access.contains(crate::policy::Access::EXECUTE));
+    let reached = granted.find_map(|rule| match &rule.at {
+        None => {
+            (dir.starts_with(&rule.path) || rule.path.starts_with(dir)).then(|| dir.to_path_buf())
+        }
+        Some(at) => {
+            let within = dir.strip_prefix(&rule.path).ok()?;
+            Some(at.join(within).components().collect())
+        }
+    });
+    reached.ok_or("it is not granted for execution")
+}
+
 /// Build the environment the target will receive.
 ///
 /// The result is the whole environment: it is applied to a cleared environment,
@@ -262,7 +300,7 @@ pub fn environment(
 ) -> Vec<(OsString, OsString)> {
     let mut env: BTreeMap<OsString, OsString> = BTreeMap::new();
 
-    env.insert("PATH".into(), SANDBOX_PATH.into());
+    env.insert("PATH".into(), search_path(policy, SANDBOX_PATH).into());
     env.insert("HOME".into(), world.home_inside.clone().into());
     // So that a bailey run from inside a sandbox knows one is already in force,
     // and can report what it inherited rather than what it could not build. A
