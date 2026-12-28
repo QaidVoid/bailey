@@ -37,7 +37,8 @@ your disk, and the real directory stays as it is until you apply the layer.
   loopback device.
 - **A private `/tmp`** on your disk, which is dropped when the environment stops. Set
   `[resources] tmp_size` for one in memory.
-- **Terminals of its own**, so that tmux and test suites which open one work.
+- **Terminals of its own**. Yours is [not passed on](/guide/environment#the-terminal), so
+  what a session leaves running cannot read what you type afterwards.
 
 Programs in `~/.local/bin` of its home are found by name.
 

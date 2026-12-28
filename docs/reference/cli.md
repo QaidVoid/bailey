@@ -51,6 +51,7 @@ exit status.
 | `--no-proxy-net` | Share the host's network namespace, with Landlock's TCP rules as the only restriction |
 | `--egress-proxy <ADDR:PORT\|builtin>` | Restrict egress to a broker: one on the host at ADDR:PORT, or `builtin` for bailey's own broker, with the `--http-*` flags as its rules |
 | `--no-isolate` | Run without namespace isolation, leaving Landlock and seccomp |
+| `--no-terminal` | Give the program your terminal itself, in place of [one of its own](/guide/environment#the-terminal) |
 | `--isolate` | Accepted and redundant: isolation is the default |
 | `--overlay <PATH>` | Work on this directory copy-on-write, in place of the one the policy names. See [a copy-on-write workspace](/guide/workspace) |
 | `--dry-run` | List what the target would change and drop it. Uses the overlay the policy names, or the working directory |
@@ -140,6 +141,7 @@ the same policy without being invoked through bailey.
 | `--no-proxy-net` | Share the host's network namespace, with Landlock's TCP rules as the only restriction |
 | `--egress-proxy <ADDR:PORT\|builtin>` | Restrict egress to a broker: one on the host at ADDR:PORT, or `builtin` for bailey's own broker, with the `--http-*` flags as its rules |
 | `--no-isolate` | Run without namespace isolation, leaving Landlock and seccomp |
+| `--no-terminal` | Give the program your terminal itself, in place of [one of its own](/guide/environment#the-terminal) |
 | `-v, --verbose` | Also print how each layer is set up |
 | `--overlay <PATH>` | Work on this directory copy-on-write, in place of the one the policy names. See [a copy-on-write workspace](/guide/workspace) |
 | `--dry-run` | List what the target would change and drop it. Uses the overlay the policy names, or the working directory |
@@ -368,7 +370,7 @@ Flags that no start could use are refused.
 the reason where the host has no such ids.
 
 `enter` says what holds in the environment and what does not. `--quiet` leaves that
-out. The session starts in the directory you are in when that is within the
+out. `--no-terminal` gives the command your terminal itself. The session starts in the directory you are in when that is within the
 project, and in the project otherwise.
 
 ## `bailey show`

@@ -355,6 +355,12 @@ fn says(terminal: &mut Terminal, line: &str, text: &str) {
     terminal.send(&format!("{line}\n")).expect(text);
 }
 
+/// Leave the sandboxed shell. `line` says `[]` outside of it.
+fn leaves(terminal: &mut Terminal, line: &str) {
+    terminal.seen.clear();
+    terminal.send("exit\n").insist(&format!("{line}\n"), "[]");
+}
+
 /// Prints whether a sandbox is around the shell that runs it, in a way that the
 /// echo of the typed line does not.
 const WHERE: &str = "echo \"[$BAILEY_SANDBOX]\"";
@@ -370,8 +376,7 @@ fn a_shell_enters_on_arrival_and_once() {
         assert!(terminal.seen.contains("has a policy"), "{}", terminal.seen);
         says(&mut terminal, WHERE, "[1]");
         says(&mut terminal, "true typed", "true typed");
-        terminal.send("exit\n");
-        says(&mut terminal, WHERE, "[]");
+        leaves(&mut terminal, WHERE);
         says(&mut terminal, "cd er", "");
         says(&mut terminal, WHERE, "[]");
         says(&mut terminal, "cd ../..", "");
@@ -381,8 +386,7 @@ fn a_shell_enters_on_arrival_and_once() {
         says(&mut terminal, WHERE, "[]");
         says(&mut terminal, "cd proj", "`exit` leads back");
         says(&mut terminal, WHERE, "[1]");
-        terminal.send("exit\n");
-        says(&mut terminal, WHERE, "[]");
+        leaves(&mut terminal, WHERE);
         terminal.send("exit\n");
         terminal.finish();
     }
@@ -499,8 +503,7 @@ fn an_environment_comes_before_a_config() {
             says(&mut terminal, "cd proj/deep", "`exit` leads back");
             says(&mut terminal, WHERE, "[1]");
             says(&mut terminal, "pwd", &format!("{project}/deep"));
-            terminal.send("exit\n");
-            says(&mut terminal, WHERE, "[]");
+            leaves(&mut terminal, WHERE);
             terminal.send("exit\n");
             terminal.finish();
         }
@@ -546,8 +549,7 @@ fn a_shell_stays_outside_after_a_project_within_the_one_it_left() {
         let mut terminal = Terminal::start(user.shell(shell, "--enter"));
         says(&mut terminal, "cd link", "`exit` leads back");
         says(&mut terminal, WHERE, "[1]");
-        terminal.send("exit\n");
-        says(&mut terminal, WHERE, "[]");
+        leaves(&mut terminal, WHERE);
         says(&mut terminal, "cd deep", "not accepted");
         says(&mut terminal, "cd ..", "");
         says(&mut terminal, WHERE, "[]");
@@ -556,14 +558,14 @@ fn a_shell_stays_outside_after_a_project_within_the_one_it_left() {
         }
         says(&mut terminal, "cd own", "`exit` leads back");
         says(&mut terminal, WHERE, "[1]");
-        terminal.send("exit\n");
-        says(&mut terminal, WHERE, "[]");
+        leaves(&mut terminal, WHERE);
         says(&mut terminal, "cd ..", "");
         says(&mut terminal, WHERE, "[]");
         says(&mut terminal, "cd ..", "");
         says(&mut terminal, "cd link", "`exit` leads back");
         says(&mut terminal, WHERE, "[1]");
-        terminal.send("exit\nexit\n");
+        leaves(&mut terminal, WHERE);
+        terminal.send("exit\n");
         terminal.finish();
     }
 }
@@ -599,8 +601,7 @@ fn the_hook_gets_along_with_the_options_of_a_shell() {
         }
         says(&mut terminal, "cd ../proj", "`exit` leads back");
         says(&mut terminal, inside, "[1]");
-        terminal.send("exit\n");
-        says(&mut terminal, inside, "[]");
+        leaves(&mut terminal, inside);
         terminal.send("exit\n");
         terminal.finish();
     }

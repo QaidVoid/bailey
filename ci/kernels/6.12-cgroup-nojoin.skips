@@ -81,3 +81,5 @@ run_handle::killing_a_run_in_a_cgroup_ends_every_process_in_it # no delegated cg
 skip_log::the_skip_log_receives_distinct_variant_keys[first] # the canary runs, so both keys are expected
 skip_log::the_skip_log_receives_distinct_variant_keys[second] # the canary runs, so both keys are expected
 workspace::refused_when_tmpfs_lacks_user_attributes # this kernel's tmpfs holds user attributes
+? terminal::a_multiplexer_has_a_shell_in_a_new_pane # tmux is not installed
+? terminal::an_editor_draws_and_gives_the_terminal_back # vim is not installed

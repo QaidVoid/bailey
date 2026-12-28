@@ -65,7 +65,9 @@ pub struct World {
     pub home_inside: PathBuf,
     /// Whether the target gets a private `/tmp`.
     pub private_tmp: bool,
-    /// Whether the target gets a devpts instance of its own.
+    /// Whether the target gets a devpts instance of its own. The terminal of
+    /// the caller has no name there, so a target that is given that has none
+    /// unless the policy asks for it.
     pub devpts: bool,
     /// Whether the target gets a private `/dev/shm`.
     pub private_shm: bool,
@@ -148,6 +150,8 @@ impl World {
             home_inside.clone()
         };
 
+        let terminal = controlling_terminal();
+
         // A private /tmp has to be granted read-write for the target to use it,
         // and Landlock rights only add, so that grant would widen any narrower
         // grant on a path that happens to live under /tmp. Where the policy says
@@ -156,16 +160,20 @@ impl World {
             home_host,
             home_inside,
             private_tmp: isolated && !policy_touches(policy, Path::new("/tmp")),
-            // The other way round from /tmp and /dev/shm: those replace a
-            // shared thing the target would otherwise have, and this one is a
-            // capability it would otherwise not, so it waits to be granted.
-            devpts: isolated && policy_touches(policy, Path::new("/dev/pts")),
+            devpts: isolated
+                && (terminal.is_none() || policy_touches(policy, Path::new("/dev/pts"))),
             private_shm: isolated && !policy_touches(policy, Path::new("/dev/shm")),
             cwd,
             kept_invocation_dir,
-            terminal: controlling_terminal(),
+            terminal,
             private_root: isolated || (inside_sandbox() && root_is_private()),
         }
+    }
+
+    /// Have the target get a terminal of its own in place of the caller's.
+    pub(crate) fn keep_terminal(&mut self) {
+        self.terminal = None;
+        self.devpts = true;
     }
 
     /// Create the private home on the host if it is not there yet, reporting the

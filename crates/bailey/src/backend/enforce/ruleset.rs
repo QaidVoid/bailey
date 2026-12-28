@@ -168,6 +168,11 @@ impl LandlockPlan {
         if let Some(terminal) = &world.terminal {
             self.filesystem.push((terminal.clone(), read_write));
         }
+        if world.devpts {
+            for path in ["/dev/pts", "/dev/ptmx"] {
+                self.filesystem.push((path.into(), read_write));
+            }
+        }
         if world.home_host.is_some() {
             self.filesystem
                 .push((world.home_inside.clone(), read_write));

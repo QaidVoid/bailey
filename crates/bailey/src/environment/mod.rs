@@ -121,9 +121,15 @@ pub(crate) fn update(name: &str, profiles: Vec<String>, flags: Flags) -> anyhow:
     Ok(())
 }
 
-/// Run `command` in the environment called `name`.
-pub(crate) fn enter(name: &str, command: &[OsString], quiet: bool) -> anyhow::Result<i32> {
-    session::enter(&Environment::find(name)?, command, quiet)
+/// Run `command` in the environment called `name`, on an `own_terminal` in place
+/// of the user's.
+pub(crate) fn enter(
+    name: &str,
+    command: &[OsString],
+    quiet: bool,
+    own_terminal: bool,
+) -> anyhow::Result<i32> {
+    session::enter(&Environment::find(name)?, command, quiet, own_terminal)
 }
 
 /// The ids the containers of an environment get, tried on this host.

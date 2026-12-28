@@ -28,6 +28,8 @@ pub(crate) struct Options {
     /// Writable paths granted on the caller's behalf.
     pub implicit_write: Vec<PathBuf>,
     pub claim: Option<Arc<Claim>>,
+    /// Give the target the user's terminal itself.
+    pub no_terminal: bool,
     /// Whether what the target accesses is recorded.
     pub is_observed: bool,
 }
@@ -107,6 +109,7 @@ fn within(
         timeout: options.timeout,
         implicit_write: options.implicit_write,
         claim: options.claim,
+        own_terminal: !options.no_terminal,
         ..ground.backend
     };
     if options.is_observed {

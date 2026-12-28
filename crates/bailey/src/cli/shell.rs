@@ -26,6 +26,10 @@ pub(crate) struct ShellArgs {
     /// Run without namespace isolation, leaving only Landlock and seccomp.
     #[arg(long)]
     no_isolate: bool,
+    /// Give the shell your terminal itself, in place of one of its own. It can
+    /// then read what you type once it has ended.
+    #[arg(long)]
+    no_terminal: bool,
     /// Also print how each layer is set up.
     #[arg(short, long)]
     verbose: bool,
@@ -71,6 +75,7 @@ pub(crate) fn cmd_shell(args: ShellArgs) -> anyhow::Result<i32> {
     let command = [program.as_os_str().to_owned()];
     let options = Options {
         no_isolate: args.no_isolate,
+        no_terminal: args.no_terminal,
         // Before the shell takes the terminal, rather than as the user leaves.
         summary: Summary::Established,
         verbose: args.verbose,

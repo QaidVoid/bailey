@@ -134,3 +134,5 @@ workspace::the_newest_layer_is_the_last_one_kept # no workspace overlay: tmpfs d
 workspace::what_the_target_moves_and_replaces_is_committed # no workspace overlay: tmpfs does not hold user extended attributes here, which needs Linux 6.6 or later, while `storage = "disk"` does not: Operation not supported (os error 95)
 workspace::what_was_typed_for_the_target_is_not_an_answer # no workspace overlay: tmpfs does not hold user extended attributes here, which needs Linux 6.6 or later, while `storage = "disk"` does not: Operation not supported (os error 95)
 workspace::writing_past_the_cap_fails # no workspace overlay: tmpfs does not hold user extended attributes here, which needs Linux 6.6 or later, while `storage = "disk"` does not: Operation not supported (os error 95)
+? terminal::a_multiplexer_has_a_shell_in_a_new_pane # tmux is not installed
+? terminal::an_editor_draws_and_gives_the_terminal_back # vim is not installed

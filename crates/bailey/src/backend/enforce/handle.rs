@@ -15,7 +15,7 @@ use crate::backend::enforce::prepare::Forwards;
 use crate::backend::enforce::staging::StagingGuard;
 use crate::backend::pidfd::PidFd;
 use crate::backend::report::RunReport;
-use crate::backend::{BackendError, fdpass, forward, fuse, isolation, relay};
+use crate::backend::{BackendError, fdpass, forward, fuse, isolation, relay, terminal};
 use crate::event::Usage;
 use crate::launch::signals;
 use crate::registry::{self, Claim, Process, Running};
@@ -124,6 +124,12 @@ pub(super) struct Started {
     layer: Option<OwnedFd>,
     /// Where PID 1 sends the target's status, under isolation.
     status: Option<UnixStream>,
+}
+
+impl Started {
+    pub(super) fn pid(&self) -> u32 {
+        self.pid
+    }
 }
 
 /// Write a started run's processes into its record. A run that has already
@@ -346,6 +352,8 @@ pub enum Reach {
 /// handle until [`Self::wait`] returns.
 pub struct RunHandle {
     pub(super) started: Started,
+    /// Carries between the caller's terminal and the one of the target.
+    pub(super) terminal: Option<terminal::Relay>,
     /// The `cgroup.kill` of the run's own cgroup, or why there is none.
     pub(super) cgroup_kill: Result<std::fs::File, String>,
     pub(super) setup: Option<Setup>,
@@ -379,6 +387,7 @@ impl RunHandle {
                 layer: None,
                 status: None,
             },
+            terminal: None,
             cgroup_kill: cgroup.kill_file(),
             setup: Some(Setup {
                 cgroup,
@@ -486,19 +495,20 @@ impl RunHandle {
             None if self.started.target.wait_exit(self.deadline)? => Waited::Ended,
             None => Waited::Late,
         };
-        if let (Waited::Full(used), Some(session)) = (waited, &self.workspace) {
-            tell!(
-                "bailey: ended the run: its layer holds {}, and may hold {}",
-                size(used),
-                size(session.cap)
-            );
-        }
         if waited != Waited::Ended {
             match self.kill() {
                 Ok(reached) => reach = (waited == Waited::Late).then_some(reached),
                 Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
                 Err(error) => return Err(BackendError::Io(error)),
             }
+        }
+        if let (Waited::Full(used), Some(session)) = (waited, &self.workspace) {
+            self.terminal = None;
+            tell!(
+                "bailey: ended the run: its layer holds {}, and may hold {}",
+                size(used),
+                size(session.cap)
+            );
         }
         if let Some(Reach::Target(reason)) = &reach {
             let reason = format!("it reached the target process only: {reason}");
@@ -514,6 +524,7 @@ impl RunHandle {
             return Ok(outcome.clone());
         }
         self.started.child.wait_exit(None)?;
+        self.terminal = None;
         let reaped = reap(self.started.child_pid)?;
         let status = self
             .started

@@ -152,6 +152,28 @@ rights only add, so that grant would silently widen a narrower grant on a path
 that happens to live under `/tmp`.
 :::
 
+## The terminal
+
+Where you run a program from a terminal, an isolated program gets a new one inside the sandbox.
+bailey carries what you type and what it prints between the two. Yours is never passed on, so
+nothing that the program starts can read from it later or change its modes.
+
+Keys work as they do without bailey. ^C interrupts the program, and ^Z suspends the run until
+you type `fg`. Editors, password prompts and changes of the window size work too. A program can
+open more terminals without a grant, so `tmux` and `script` work, and it sees none of the host's.
+
+Only the streams that are your terminal are replaced. One that is another terminal, as in
+`2>/dev/pts/7`, is passed as it is. In `bailey run ./tool > file` the output is the
+file itself. In a pipeline such as `bailey run ./tool | less`, your terminal is left alone until
+the program reads from it, so the keys you press are for `less`. The same holds for a run in
+the background, and for one whose input is not the terminal.
+
+`--no-terminal` gives the program your terminal itself, for one that needs it. The summary says
+so. `--no-isolate` does the same, because the new terminal is part of the rebuilt world.
+
+What you type [ahead](/security/limitations#what-you-type-ahead-goes-to-the-program) while a
+program runs is for that program.
+
 ## The working directory
 
 A target starts in the directory you invoked it from, so relative paths behave as

@@ -33,6 +33,10 @@ pub(crate) struct RunArgs {
     /// island, the private `/tmp`, and the private home at the real home's path.
     #[arg(long)]
     pub(crate) no_isolate: bool,
+    /// Give the program your terminal itself, in place of one of its own. It can
+    /// then read what you type once it has ended.
+    #[arg(long)]
+    no_terminal: bool,
     /// Do not print what the run enforced.
     #[arg(long, conflicts_with = "json")]
     quiet: bool,
@@ -94,6 +98,7 @@ fn run(args: &RunArgs) -> anyhow::Result<Ended> {
         verbose: args.verbose,
         timeout: args.timeout,
         claim,
+        no_terminal: args.no_terminal,
         is_observed: args.explain,
         ..Options::default()
     };
@@ -111,6 +116,9 @@ fn run(args: &RunArgs) -> anyhow::Result<Ended> {
     let mut flags = args.workspace.words();
     if args.no_isolate {
         flags.push("--no-isolate".to_owned());
+    }
+    if args.no_terminal {
+        flags.push("--no-terminal".to_owned());
     }
     let invocation = Invocation::new(&args.policy, flags, &args.command);
     if let Some(observed) = observed {

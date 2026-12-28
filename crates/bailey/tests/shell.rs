@@ -834,7 +834,7 @@ fn a_script_has_its_terminal_back_after_a_shell() {
             .env("SHELL", shell);
         let mut terminal = terminal::Terminal::start(command);
         terminal.send("echo \"[$BAILEY_SANDBOX]\"\n").expect("[1]");
-        terminal.send("exit\n").send("a line\n");
+        terminal.send("exit\n").insist("a line\n", "it read a line");
         let (code, seen) = terminal.finish();
         assert_eq!(code, Some(0), "{shell}: {seen}");
         assert!(seen.contains("it read a line"), "{shell}: {seen}");

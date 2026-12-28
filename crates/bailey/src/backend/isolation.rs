@@ -22,11 +22,13 @@ use nix::sched::{CloneFlags, unshare};
 use nix::sys::statvfs::statvfs;
 use nix::unistd::{chdir, pivot_root};
 
+use crate::backend::Target;
 use crate::backend::enforce::{reap, set_open_files_limit};
 use crate::backend::fdpass::send_fds;
 use crate::backend::idmap::Range;
 use crate::backend::meeting::Meeting;
 use crate::backend::pidfd::PidFd;
+use crate::backend::terminal::Opening;
 
 /// Hostname a target sees, in place of the machine's own.
 const SANDBOX_HOSTNAME: &str = "sandbox";
@@ -552,21 +554,20 @@ pub fn enter(plan: &IsolationPlan, guard: Option<u32>, handoff: RawFd) -> io::Re
 /// caller can report it through the usual spawn-error path. On success the
 /// process never returns: it exits from inside.
 pub(crate) fn run_as_init(
-    program: &Path,
-    args: &[OsString],
+    target: &Target,
     env: &[(OsString, OsString)],
-    cwd: Option<&Path>,
     open_files: Option<u64>,
+    terminal: Option<Opening>,
     meeting: Option<Meeting>,
     handoff: RawFd,
 ) -> io::Result<()> {
-    let mut command = Command::new(program);
-    command.args(args);
+    let mut command = Command::new(&target.program);
+    command.args(&target.args);
     command.env_clear();
     for (key, value) in env {
         command.env(key, value);
     }
-    if let Some(cwd) = cwd {
+    if let Some(cwd) = &target.cwd {
         command.current_dir(cwd);
     }
     if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
@@ -574,6 +575,9 @@ pub(crate) fn run_as_init(
     }
     if let Some(count) = open_files {
         unsafe { command.pre_exec(move || set_open_files_limit(count)) };
+    }
+    if let Some(terminal) = terminal {
+        unsafe { command.pre_exec(move || terminal.enter()) };
     }
     if let Some(meeting) = meeting {
         unsafe {
@@ -588,7 +592,7 @@ pub(crate) fn run_as_init(
     execute_only(&mut command)?;
     let pid = command.spawn()?.id();
     let supervisor = hand_over(unsafe { OwnedFd::from_raw_fd(handoff) }, pid)?;
-    let status = supervise(pid);
+    let status = supervise(pid, terminal);
     let _ = send_status(supervisor.as_raw_fd(), status);
     unsafe { libc::_exit(status_code(status)) }
 }
@@ -703,18 +707,25 @@ pub(crate) fn accept_handover(handoff: &UnixStream) -> io::Result<()> {
 
 /// Wait on every child, reaping the namespace's orphans, and report the
 /// target's own status.
-fn supervise(target: u32) -> libc::c_int {
+pub(crate) fn supervise(target: u32, terminal: Option<Opening>) -> libc::c_int {
     let mut status: libc::c_int = 0;
+    let flags = terminal.map_or(0, |_| libc::WUNTRACED);
     loop {
-        let pid = unsafe { libc::waitpid(-1, &mut status, 0) };
+        let pid = unsafe { libc::waitpid(-1, &mut status, flags) };
         if pid < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
             }
             return FAILED;
         }
-        if pid as u32 == target {
-            return status;
+        if pid as u32 != target {
+            continue;
+        }
+        match terminal {
+            Some(terminal) if libc::WIFSTOPPED(status) => {
+                terminal.stopped(pid, libc::WSTOPSIG(status));
+            }
+            _ => return status,
         }
     }
 }

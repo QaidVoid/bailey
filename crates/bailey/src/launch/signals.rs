@@ -20,16 +20,39 @@ static EARLY: AtomicI32 = AtomicI32::new(0);
 /// The last signal that arrived since they are held, or 0.
 static LAST: AtomicI32 = AtomicI32::new(0);
 
+/// The process group that has a terminal of its own, or 0.
+static JOB: AtomicI32 = AtomicI32::new(0);
+
+/// Have the signals of a key reach the job that `leader` leads, whose terminal
+/// is not the one the key was pressed in. There is none when it is 0.
+pub(crate) fn follow_job(leader: u32) {
+    JOB.store(leader as i32, Ordering::SeqCst);
+}
+
+/// Send `signal` to that job, if there is one.
+pub(crate) fn tell_job(signal: libc::c_int) {
+    let job = JOB.load(Ordering::SeqCst);
+    if job > 0 {
+        unsafe { libc::kill(-job, signal) };
+    }
+}
+
 /// Pass `signal` on, unless a terminal sent it to every process at once.
-extern "C" fn arrived(
+pub(crate) extern "C" fn arrived(
     signal: libc::c_int,
     info: *mut libc::siginfo_t,
     _context: *mut libc::c_void,
 ) {
     LAST.store(signal, Ordering::SeqCst);
-    let typed = matches!(signal, libc::SIGINT | libc::SIGQUIT)
+    let typed = matches!(signal, libc::SIGINT | libc::SIGQUIT | libc::SIGTSTP)
         && !info.is_null()
         && unsafe { (*info).si_code } > 0;
+    if typed && JOB.load(Ordering::SeqCst) > 0 {
+        let errno = nix::errno::Errno::last_raw();
+        tell_job(signal);
+        nix::errno::Errno::set_raw(errno);
+        return;
+    }
     if typed && FOLLOWED.load(Ordering::SeqCst) >= 0 {
         return;
     }

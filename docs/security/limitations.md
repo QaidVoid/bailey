@@ -321,6 +321,27 @@ File names are quoted where they hold control characters. The contents of the
 files are printed by `diff` as they are, so a file made for it can send escape
 sequences to your terminal. Pipe the output through `cat -v` when that matters.
 
+### A program can print anything to your terminal
+
+An isolated program has a terminal of its own, so it cannot read what you type once it has
+ended, or change the modes of yours. What it prints is carried to your screen as it is,
+escape sequences included. `--no-isolate`, `--no-terminal` and `bailey audit` give a program
+your terminal itself. One that stays alive can then read from it later.
+
+### What you type ahead goes to the program
+
+While a run is in the foreground of a terminal, what you type is for the program, as it is
+with `ssh`, whether or not the program reads it. What it leaves unread is gone when it ends.
+So when you paste several lines, those after a `bailey run` do not reach your shell. Put them
+in a script, or use `--no-terminal`.
+
+### In a pipeline, a program has to read to get the keys
+
+A run in a pipeline, or one whose input is a file, takes nothing until it reads from the
+terminal or changes its modes, as an editor or a password prompt does. A program that waits for
+input with `poll` or `epoll` first, such as one written for Node.js, waits for ever there. Use
+`--no-terminal` for it.
+
 ## Environments for coding agents
 
 ### Nested namespaces widen what a kernel flaw is worth

@@ -47,6 +47,10 @@ enum EnvCommand {
         /// Do not say what holds in the environment.
         #[arg(long)]
         quiet: bool,
+        /// Give the command your terminal itself, in place of one of its own.
+        /// What it leaves running can then read what you type.
+        #[arg(long)]
+        no_terminal: bool,
         /// The command and its arguments, after `--`. Defaults to your shell.
         #[arg(trailing_var_arg = true)]
         command: Vec<OsString>,
@@ -131,6 +135,7 @@ pub(crate) fn cmd_env(args: EnvArgs) -> anyhow::Result<i32> {
         EnvCommand::Enter {
             name,
             quiet,
+            no_terminal,
             command,
         } => {
             let (name, command) = split_session(name, command, std::env::args_os());
@@ -138,7 +143,7 @@ pub(crate) fn cmd_env(args: EnvArgs) -> anyhow::Result<i32> {
                 Some(name) => name.to_string_lossy().into_owned(),
                 None => environment::here()?,
             };
-            return environment::enter(&name, &command, quiet);
+            return environment::enter(&name, &command, quiet, !no_terminal);
         }
         EnvCommand::List => environment::list()?,
         EnvCommand::Diff { name } => environment::diff(&named(name)?, &resolve_helper("diff")?)?,

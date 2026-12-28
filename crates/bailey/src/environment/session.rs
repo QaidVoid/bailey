@@ -5,9 +5,10 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::{AsFd, AsRawFd};
-use std::os::unix::process::CommandExt;
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
@@ -16,13 +17,15 @@ use super::store::{Environment, Holder, Launch, Lock, Record, Run, try_flock};
 use super::{RECHECK, accept, engine, join, keep_only, owner, usage};
 use crate::backend::BackendError;
 use crate::backend::enforce::{
-    Exit, address_space_fallback, drop_capabilities, environment_seccomp_program, reap,
-    send_setup_error, set_address_space_limit, set_file_size_limit, set_no_core_dumps,
-    set_no_new_privs, set_open_files_limit, set_process_limit, setup_failure,
+    Exit, address_space_fallback, drop_capabilities, environment_seccomp_program, send_setup_error,
+    set_address_space_limit, set_file_size_limit, set_no_core_dumps, set_no_new_privs,
+    set_open_files_limit, set_process_limit, setup_failure,
 };
 use crate::backend::idmap::{OWNER, Range, lend};
+use crate::backend::isolation::supervise;
 use crate::backend::network::NetworkMode;
 use crate::backend::pidfd::PidFd;
+use crate::backend::terminal::{Opening, Relay, Users};
 use crate::backend::world::{self, World};
 use crate::launch::signals::{Signals, follow};
 use crate::launch::{Request, bare};
@@ -46,6 +49,7 @@ pub(super) fn enter(
     environment: &Environment,
     command: &[OsString],
     quiet: bool,
+    own_terminal: bool,
 ) -> anyhow::Result<i32> {
     let caller = std::env::current_dir()?;
     let project = environment.read()?.baseline.project;
@@ -72,7 +76,22 @@ pub(super) fn enter(
         .hooks
         .run_pre_launch()
         .map_err(anyhow::Error::from)
-        .and_then(|()| run(&project, &caller, command, launch, &holder, &init, entry));
+        .and_then(|()| {
+            let terminal = match own_terminal {
+                true => Users::find()?
+                    .map(|users| Ok::<_, io::Error>((users, UnixStream::pair()?)))
+                    .transpose()?,
+                false => None,
+            };
+            let session = Session {
+                project: &project,
+                caller: &caller,
+                command,
+                launch,
+                terminal,
+            };
+            run(session, &holder, &init, entry)
+        });
     let _ = leave(environment, &init);
     let code = ended?;
     if let Err(error) = launch.hooks.run_post_exit(code) {
@@ -326,17 +345,30 @@ struct Joining {
     filter: seccompiler::BpfProgram,
     directories: [PathBuf; 2],
     before: Signals,
+    terminal: Option<Opening>,
 }
 
-fn run(
-    project: &Path,
-    caller: &Path,
-    command: &[OsString],
-    launch: &Launch,
-    holder: &Holder,
-    init: &PidFd,
-    entry: File,
-) -> anyhow::Result<i32> {
+/// The user's terminal, and the two ends of what hands the session's over.
+type Terminal = (Users, (UnixStream, UnixStream));
+
+/// A command that was asked for in an environment.
+struct Session<'a> {
+    project: &'a Path,
+    /// Where the user is.
+    caller: &'a Path,
+    command: &'a [OsString],
+    launch: &'a Launch,
+    terminal: Option<Terminal>,
+}
+
+fn run(session: Session, holder: &Holder, init: &PidFd, entry: File) -> anyhow::Result<i32> {
+    let Session {
+        project,
+        caller,
+        command,
+        launch,
+        terminal,
+    } = session;
     let policy = &launch.policy;
     let shell = launch.shell.as_os_str();
     let (program, arguments) = match command.split_first() {
@@ -362,6 +394,9 @@ fn run(
         filter: environment_seccomp_program()?,
         directories: [started_in.unwrap_or_else(|| visible.clone()), visible],
         before: before.clone(),
+        terminal: terminal
+            .as_ref()
+            .map(|(users, (_, sessions))| users.opening(sessions.as_raw_fd())),
     };
     let errors = tell.as_raw_fd();
     let mut session = Command::new(program);
@@ -399,8 +434,17 @@ fn run(
     };
     let process = PidFd::open(joiner.id());
     let following = process.as_ref().ok().map(follow);
+    let relay = terminal
+        .map(|(users, (ours, sessions))| {
+            drop(sessions);
+            Relay::start(users, ours, None)
+        })
+        .transpose();
+    if relay.is_err() {
+        let _ = joiner.kill();
+    }
     let ended = joiner.wait();
-    drop(following);
+    drop((relay?, following));
     before.restore();
     Ok(Exit::of(ended?).code)
 }
@@ -420,19 +464,32 @@ fn join_and_confine(joining: &Joining) -> io::Result<()> {
         })
         .transpose()?;
     join::join(&joining.init).map_err(step("joining the environment"))?;
+    if let Some(terminal) = &joining.terminal {
+        terminal
+            .open()
+            .map_err(step("opening a terminal for the session"))?;
+    }
     match unsafe { libc::fork() } {
         -1 => return Err(io::Error::last_os_error()),
         0 => {}
         session => {
             let process = PidFd::open(session as u32)?;
             let _following = follow(&process);
-            let _ = keep_only(&[process.as_fd().as_raw_fd()]);
+            let mut kept = vec![process.as_fd().as_raw_fd()];
+            if let Some(terminal) = &joining.terminal {
+                terminal.led_by(session as u32)?;
+                kept.extend(terminal.kept());
+            }
+            let _ = keep_only(&kept);
             let _ = drop_capabilities(false);
-            let code = reap(session as u32).map_or(1, |status| Exit::of(status).code);
-            unsafe { libc::_exit(code) }
+            let status = supervise(session as u32, joining.terminal);
+            unsafe { libc::_exit(Exit::of(ExitStatus::from_raw(status)).code) }
         }
     }
     joining.before.restore();
+    if let Some(terminal) = &joining.terminal {
+        terminal.enter()?;
+    }
     if let (Some(mut cgroup), Some(procs)) = (cgroup, &joining.procs) {
         cgroup
             .write_all(b"0")

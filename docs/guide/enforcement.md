@@ -89,9 +89,10 @@ passing the ioctl rules below.
 
 `pidfd_getfd`, `io_uring_setup`, `io_uring_enter`, `io_uring_register`
 
-**Terminal injection.** The terminal is shared with the caller's shell, and
-these two requests put bytes into its input queue as though the user had typed
-them.
+**Terminal injection.** These two requests put bytes into the input queue of a
+terminal as though the user had typed them. An isolated program has a
+[terminal of its own](/guide/environment#the-terminal), so this matters for one
+that was given yours.
 
 `TIOCSTI`, `TIOCLINUX`
 

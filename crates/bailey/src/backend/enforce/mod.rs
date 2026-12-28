@@ -72,6 +72,7 @@ use crate::backend::idmap::Range;
 use crate::backend::meeting::Meeting;
 use crate::backend::network::{self, NetworkMode};
 use crate::backend::probe;
+use crate::backend::terminal::{Opening, Relay, Users};
 use crate::backend::world::{self, World};
 use crate::backend::{Backend, BackendError, Target, fuse};
 use crate::policy::{self, Policy};
@@ -135,6 +136,14 @@ pub struct EnforceBackend {
     /// End the run once this long has passed since its target was executed.
     /// [`RunHandle::wait`] is what enforces it.
     pub timeout: Option<Duration>,
+    /// Give an isolated target a terminal of its own where the caller's standard
+    /// streams are one, and carry what is typed and printed between the two.
+    ///
+    /// The caller's terminal is raw while the target runs, and
+    /// [`RunHandle::wait`] gives it back as it was. The target is given the
+    /// caller's terminal itself without this. One run of a process can have this at
+    /// a time, and another is refused meanwhile.
+    pub own_terminal: bool,
     /// Close-on-exec descriptors that PID 1 of an isolated run keeps for the
     /// run's life. Every other one is closed there, as an exec would have
     /// done, and the target inherits none of them.
@@ -240,6 +249,22 @@ impl EnforceBackend {
         let (policy, project) = prepare::overlay(policy)?;
         let mut world = World::derive(&target.program, &policy, isolated);
         world.private_tmp |= environment.is_some();
+        let terminal = match self.own_terminal && isolated && environment.is_none() {
+            true => Users::find()
+                .and_then(|users| {
+                    users
+                        .map(|users| Ok((users, UnixStream::pair()?)))
+                        .transpose()
+                })
+                .map_err(BackendError::Io)?,
+            false => None,
+        };
+        if terminal.is_some() {
+            world.keep_terminal();
+            report.applied("private terminal");
+        } else if isolated && environment.is_none() && world.terminal.is_some() {
+            report.skipped("private terminal", "the target has yours");
+        }
         if let Some(exposure) = workspace::exposure(&policy, isolated, nested) {
             report.note(exposure);
         }
@@ -408,6 +433,9 @@ impl EnforceBackend {
             .then(UnixStream::pair)
             .transpose()
             .map_err(BackendError::Io)?;
+        let opening = terminal
+            .as_ref()
+            .map(|(users, (_, childs))| users.opening(childs.as_raw_fd()));
         let handoff_fd = handoff.as_ref().map(|(_, childs)| childs.as_raw_fd());
         let held = environment.map(|place| (place.lock, place.entry));
         let announce = forwards
@@ -431,6 +459,7 @@ impl EnforceBackend {
             landlock: (!keep_mount).then_some(landlock),
             keep_mount,
             seccomp,
+            terminal: opening,
             meeting: self.meeting,
             target: target.clone(),
             env: command
@@ -447,6 +476,7 @@ impl EnforceBackend {
                 .chain([child_errors.as_raw_fd()])
                 .chain(handoff_fd)
                 .chain(self.meeting.map(Meeting::descriptor))
+                .chain(opening.iter().flat_map(Opening::kept))
                 .chain(session.as_ref().and_then(workspace::Session::lock))
                 .chain(announce.as_ref().map(|(fd, _)| *fd))
                 .collect(),
@@ -468,6 +498,13 @@ impl EnforceBackend {
         };
         drop(child_errors);
         let started = started.map_err(|error| setup_failure(errors, error))?;
+        let terminal = terminal
+            .map(|(users, (ours, childs))| {
+                drop(childs);
+                Relay::start(users, ours, Some(started.pid()))
+            })
+            .transpose()
+            .map_err(BackendError::Io)?;
         let deadline = self
             .timeout
             .and_then(|timeout| Instant::now().checked_add(timeout));
@@ -489,6 +526,7 @@ impl EnforceBackend {
         }
         Ok(RunHandle {
             started,
+            terminal,
             cgroup_kill,
             setup: Some(Setup {
                 cgroup: bounds.cgroup,

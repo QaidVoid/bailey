@@ -65,7 +65,7 @@ your script reads.
 
 ## Signals
 
-Ctrl-C in a terminal reaches the program directly, as it would without bailey. A SIGTERM,
+Ctrl-C in a terminal reaches the program and its children, as it would without bailey. A SIGTERM,
 SIGINT, SIGQUIT or SIGHUP sent to the bailey process is passed on to the program. In both
 cases bailey stays until the program has ended. It then removes the mounts, settles the
 workspace, runs the `post_exit` hooks, and exits with the program's status.

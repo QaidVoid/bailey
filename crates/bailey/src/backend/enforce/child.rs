@@ -12,6 +12,7 @@ use crate::backend::enforce::ruleset::LandlockPlan;
 use crate::backend::isolation::{self, IsolationPlan};
 use crate::backend::meeting::Meeting;
 use crate::backend::privileges::{Capability, hold_only, trim_bounding_set};
+use crate::backend::terminal::Opening;
 use crate::backend::{Target, forward, network};
 use crate::environment::holder;
 use crate::policy::PortForward;
@@ -48,6 +49,9 @@ pub(super) struct Child {
     pub(super) landlock: Option<LandlockPlan>,
     pub(super) keep_mount: bool,
     pub(super) seccomp: seccompiler::BpfProgram,
+    /// What to open the terminal of the target with, when it is to have one of
+    /// its own in place of the caller's.
+    pub(super) terminal: Option<Opening>,
     /// Where the process that executes the target meets the observer.
     pub(super) meeting: Option<Meeting>,
     pub(super) target: Target,
@@ -70,11 +74,10 @@ impl Child {
         }
         if let (Ok(()), Some(handoff)) = (&result, self.handoff) {
             return isolation::run_as_init(
-                &self.target.program,
-                &self.target.args,
+                &self.target,
                 &self.env,
-                self.target.cwd.as_deref(),
                 self.open_files,
+                self.terminal,
                 self.meeting,
                 handoff,
             )
@@ -101,6 +104,11 @@ impl Child {
         }
         if let Some(isolation) = &self.isolation {
             isolation::switch_root(&isolation.staging, &isolation.cwd).map_err(entering)?;
+        }
+        if let Some(terminal) = &self.terminal {
+            terminal.open().map_err(|error| {
+                io::Error::other(format!("opening a terminal for the target: {error}"))
+            })?;
         }
         self.restrict()?;
         if let Some(meeting) = self.meeting {

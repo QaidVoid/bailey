@@ -23,6 +23,7 @@ pub mod privileges;
 pub mod probe;
 pub mod relay;
 pub mod report;
+pub(crate) mod terminal;
 pub mod world;
 
 use std::ffi::OsString;

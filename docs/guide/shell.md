@@ -30,7 +30,7 @@ and so are you until you exit the shell.
 The directory you launched from, read, write, and execute, as the lowest layer:
 
 ```
-bailey: enforced: landlock, seccomp, network namespace, namespace isolation
+bailey: enforced: landlock, seccomp, network namespace, private terminal, namespace isolation
 ```
 
 ```
@@ -215,6 +215,7 @@ authority. This is a tool for scoping work, not a jail.
 | `--no-proxy-net` | Share the host's network namespace, with Landlock's TCP rules as the only restriction |
 | `--egress-proxy <ADDR:PORT>` | Restrict egress to a host broker |
 | `--no-isolate` | Landlock and seccomp only, without the rebuilt world |
+| `--no-terminal` | Give the shell your terminal itself, in place of one of its own |
 | `--overlay <PATH>` | Work on this directory copy-on-write |
 | `--dry-run` | List what changed when the shell exits, and drop it |
 
