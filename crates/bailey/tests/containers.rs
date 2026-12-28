@@ -191,6 +191,8 @@ fn containers_find_each_other_and_publish_to_every_session() {
     }
 }
 
+/// A connection that is refused at once can look made for a moment, so only one
+/// with a peer counts.
 #[test]
 fn a_container_reaches_no_more_than_its_environment() {
     if !podman() {
@@ -204,7 +206,7 @@ fn a_container_reaches_no_more_than_its_environment() {
     let said = engine.session(
         "run --rm -v \"$PWD:/work\" base sh -c 'cat /work/secret' 2> /dev/null || echo closed\n\
          run --rm base python3 -c 'import socket\n\
-         try: socket.create_connection((\"192.0.2.1\", 80), 2); print(\"reached\")\n\
+         try: socket.create_connection((\"192.0.2.1\", 80), 2).getpeername(); print(\"reached\")\n\
          except OSError: print(\"denied\")'",
     );
     assert!(!said.contains("secret"), "{said}");
