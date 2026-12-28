@@ -219,7 +219,7 @@ fn a_confined_broker_cannot_reach_the_callers_files_or_unix_sockets() {
     std::fs::write(&home_file, "secret").unwrap();
     let path_socket = dir.path().join("service.sock");
     let pathname_listener = bind_path_socket(&path_socket).unwrap();
-    let abstract_name = "bailey-broker-test-abstract";
+    let abstract_name = &format!("bailey-broker-test-{}", std::process::id());
     let abstract_listener = bind_abstract_socket(abstract_name).unwrap();
     // A host TCP service whose port no rule grants.
     let tcp_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
