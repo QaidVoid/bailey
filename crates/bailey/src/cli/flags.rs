@@ -5,8 +5,80 @@ use std::time::{Duration, Instant};
 
 use nix::sys::signal::Signal;
 
-use crate::policy::{OnExit, Policy, Workspace};
+use crate::policy::{OnExit, Workspace};
 use crate::{config, registry};
+
+/// What the policy of a command is resolved from.
+#[derive(Debug, Default, Clone, PartialEq, Eq, clap::Args)]
+pub(crate) struct PolicyArgs {
+    /// Explicit config file, taking highest precedence.
+    #[arg(short, long)]
+    pub config: Option<PathBuf>,
+    /// Profile to use as the base. Defaults to a profile that claims the
+    /// target, or to the untrusted floor.
+    #[arg(short, long)]
+    pub profile: Option<String>,
+    #[command(flatten)]
+    pub quick_grants: QuickGrants,
+    #[command(flatten)]
+    pub network: NetworkArgs,
+}
+
+impl PolicyArgs {
+    /// The layers these flags describe, as `(label, toml)` pairs that stand
+    /// above every config file.
+    pub(crate) fn layers(&self) -> anyhow::Result<Vec<(&'static str, String)>> {
+        let grants = self.quick_grants.layer()?.map(|text| (GRANTS, text));
+        Ok(grants.into_iter().chain(self.network.layers()).collect())
+    }
+
+    /// These flags as words of a command line that repeats them.
+    pub(crate) fn words(&self) -> Vec<String> {
+        let grants = &self.quick_grants;
+        let network = &self.network;
+        let ports = |ports: &[u16]| ports.iter().map(u16::to_string).collect::<Vec<_>>();
+        let config = self.config.iter().map(|path| path.display().to_string());
+        let values = [
+            ("-c", config.collect()),
+            ("-p", self.profile.iter().cloned().collect()),
+            ("--allow-read", grants.allow_read.clone()),
+            ("--allow-write", grants.allow_write.clone()),
+            ("--allow-exec", grants.allow_exec.clone()),
+            ("--read-only", grants.read_only.clone()),
+            ("--deny", grants.deny.clone()),
+            ("--allow-connect", grants.allow_connect.clone()),
+            ("--allow-net", ports(&grants.allow_net)),
+            ("--http-allow", grants.http_allow.clone()),
+            ("--http-deny", grants.http_deny.clone()),
+            ("--http-intercept", grants.http_intercept.clone()),
+            ("--http-credential", grants.http_credential.clone()),
+            ("--http-log", grants.http_log.iter().cloned().collect()),
+            (
+                "--egress-proxy",
+                network.egress_proxy.iter().cloned().collect(),
+            ),
+            ("--publish-port", ports(&network.publish_port)),
+        ];
+        let switches = [
+            ("--proxy-net", network.proxy_net),
+            ("--no-proxy-net", network.no_proxy_net),
+        ];
+        values
+            .into_iter()
+            .flat_map(|(flag, values): (&str, Vec<String>)| {
+                values
+                    .into_iter()
+                    .flat_map(move |value| [flag.to_owned(), value])
+            })
+            .chain(
+                switches
+                    .into_iter()
+                    .filter(|(_, given)| *given)
+                    .map(|(flag, _)| flag.to_owned()),
+            )
+            .collect()
+    }
+}
 
 /// One-off grants given on the command line.
 ///
@@ -16,7 +88,7 @@ use crate::{config, registry};
 /// with one difference: relative paths resolve against the working directory,
 /// because `--allow-write .` means "from where I am", not "from where the
 /// target lives".
-#[derive(Debug, Default, clap::Args)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, clap::Args)]
 pub struct QuickGrants {
     /// Grant read access to a path.
     #[arg(long, value_name = "PATH")]
@@ -422,83 +494,42 @@ pub(crate) struct NetworkArgs {
     pub(crate) publish_port: Vec<u16>,
 }
 
-/// Reads an `ADDR:PORT` egress-proxy value into an IPv4 address and a port.
-pub(crate) fn parse_egress_proxy(value: &str) -> anyhow::Result<(std::net::Ipv4Addr, u16)> {
-    let (addr, port) = value
-        .rsplit_once(':')
-        .ok_or_else(|| anyhow::anyhow!("--egress-proxy must be ADDR:PORT, got {value:?}"))?;
-    let addr = addr
-        .parse::<std::net::Ipv4Addr>()
-        .map_err(|_| anyhow::anyhow!("--egress-proxy address is not IPv4: {addr:?}"))?;
-    let port = port
-        .parse::<u16>()
-        .map_err(|_| anyhow::anyhow!("--egress-proxy port is not a port: {port:?}"))?;
-    // A Landlock rule on port 0 reads as any port, so a broker named that way
-    // would widen egress rather than bound it.
-    if port == 0 {
-        anyhow::bail!("--egress-proxy port 0 is not a port a broker listens on");
-    }
-    Ok((addr, port))
-}
-
-/// Apply the network flags to the resolved policy as its highest layer.
-///
-/// `--proxy-net` requests the private namespace, `--no-proxy-net` the host's,
-/// and `--egress-proxy` names a broker, which selects the private namespace
-/// with it. `--publish-port` ports join the policy's own publications, so the
-/// policy a `show` reports is the one this invocation resolves. Whatever a
-/// config layer set, a flag passed to this run replaces or extends it, and
-/// the source names the flag so the summary says what chose the mode.
-pub(crate) fn apply_network_flags(policy: &mut Policy, args: &NetworkArgs) -> anyhow::Result<()> {
-    for port in &args.publish_port {
-        if !policy.network.publish_ports.contains(port) {
-            policy.network.publish_ports.push(*port);
+impl NetworkArgs {
+    /// The layers these flags describe, as `(label, toml)` pairs. Each is named
+    /// after its flag, so a report of what chose a setting names it too.
+    pub(crate) fn layers(&self) -> Vec<(&'static str, String)> {
+        let mut layers = Vec::new();
+        if !self.publish_port.is_empty() {
+            let ports = format!("publish_ports = {:?}", self.publish_port);
+            layers.push(("flag --publish-port", ports));
         }
+        if self.no_proxy_net {
+            layers.push(("flag --no-proxy-net", "mode = \"host\"".to_owned()));
+        }
+        if self.proxy_net {
+            layers.push(("flag --proxy-net", "mode = \"private\"".to_owned()));
+        }
+        if let Some(broker) = &self.egress_proxy {
+            let broker = crate::strings::quoted(broker);
+            let keys = format!("mode = \"private\"\nbroker = {broker}");
+            layers.push(("flag --egress-proxy", keys));
+        }
+        for (_, keys) in &mut layers {
+            *keys = format!("[network]\n{keys}\n");
+        }
+        layers
     }
-    if args.no_proxy_net {
-        policy.network.mode = crate::policy::NetworkMode::Host;
-        policy.network.mode_source = "flag --no-proxy-net".to_owned();
-    } else if args.proxy_net {
-        policy.network.mode = crate::policy::NetworkMode::Private;
-        policy.network.mode_source = "flag --proxy-net".to_owned();
-    }
-    if let Some(proxy) = &args.egress_proxy {
-        // The broker needs the private namespace, so naming one selects the
-        // mode as well: it outranks a configured host mode the same way
-        // --proxy-net does, while a contradiction written entirely in config
-        // stays refused.
-        policy.network.mode = crate::policy::NetworkMode::Private;
-        policy.network.mode_source = "flag --egress-proxy".to_owned();
-        let broker = if proxy == "builtin" {
-            crate::policy::Broker::Builtin
-        } else {
-            let (addr, port) = parse_egress_proxy(proxy)?;
-            crate::policy::Broker::External(addr, port)
-        };
-        policy.network.broker = Some(broker);
-        policy.network.broker_source = Some("flag --egress-proxy".to_owned());
-    }
-    Ok(())
 }
 
 /// What the layer of command-line grants is called.
 pub(crate) const GRANTS: &str = "command-line grants";
-
-/// The command-line grants as `(label, toml)` pairs, empty when none were
-/// given.
-pub(crate) fn override_layers(grants: &QuickGrants) -> anyhow::Result<Vec<(&'static str, String)>> {
-    match grants.layer()? {
-        Some(text) => Ok(vec![(GRANTS, text)]),
-        None => Ok(Vec::new()),
-    }
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cli::flags::test_args::publish_args;
     use crate::cli::{Cli, Command};
-    use crate::policy::Egress;
+    use crate::policy::{Broker, NetworkMode, NetworkPolicy};
     use clap::Parser;
     use std::path::Path;
 
@@ -563,8 +594,8 @@ mod tests {
                 ),
             ] {
                 let network = match parse(&options).unwrap().command {
-                    Command::Run(args) => args.network,
-                    Command::Shell(args) => args.network,
+                    Command::Run(args) => args.policy.network,
+                    Command::Shell(args) => args.policy.network,
                     _ => unreachable!(),
                 };
                 assert_eq!(network.proxy_net, proxy);
@@ -576,52 +607,79 @@ mod tests {
         }
     }
 
+    /// The network of the policy that `config` and these flags resolve to.
+    fn network(config: &str, options: &[&str]) -> Result<NetworkPolicy, String> {
+        let layers = publish_args(options).layers();
+        let layers: Vec<_> = layers
+            .iter()
+            .map(|(label, toml)| (*label, toml.as_str()))
+            .collect();
+        let config = format!("[network]\negress = \"allow\"\n{config}");
+        let bases = [(
+            "/project/bailey.toml",
+            config.as_str(),
+            config::Origin::Explicit,
+        )];
+        config::resolve_layers(&bases, Path::new("/bin/true"), &[], &layers)
+            .map(|resolved| resolved.policy.network)
+            .map_err(|error| error.to_string())
+    }
+
     /// The publication flag lands in the policy itself, so `show` reports the
     /// publications this invocation resolves.
     #[test]
     fn a_publish_port_flag_joins_the_policy() {
-        let mut policy = Policy::default();
-        policy.network.publish_ports = vec![4000];
-        apply_network_flags(
-            &mut policy,
-            &publish_args(&["--publish-port", "3800", "--publish-port", "4000"]),
-        )
-        .unwrap();
-        assert_eq!(policy.network.publish_ports, vec![4000, 3800]);
+        let options = ["--publish-port", "3800", "--publish-port", "4000"];
+        let network = network("publish_ports = [4000]", &options).unwrap();
+        assert_eq!(network.publish_ports, vec![4000, 3800]);
     }
 
     /// `--egress-proxy builtin` selects the built-in broker, and an external
-    /// ADDR:PORT keeps parsing as before.
+    /// ADDR:PORT names another. Anything else is refused, naming the flag.
     #[test]
     fn egress_proxy_accepts_builtin_and_the_external_form() {
-        let builtin = publish_args(&["--egress-proxy", "builtin"]);
-        let mut policy = Policy::default();
-        apply_network_flags(&mut policy, &builtin).unwrap();
-        assert_eq!(policy.network.broker, Some(crate::policy::Broker::Builtin));
-        assert_eq!(policy.network.mode, crate::policy::NetworkMode::Private);
+        let builtin = network("", &["--egress-proxy", "builtin"]).unwrap();
+        assert_eq!(builtin.broker, Some(Broker::Builtin));
+        assert_eq!(builtin.mode, NetworkMode::Private);
 
-        let mut policy = Policy::default();
-        apply_network_flags(
-            &mut policy,
-            &publish_args(&["--egress-proxy", "169.254.169.1:8443"]),
-        )
-        .unwrap();
-        assert_eq!(
-            policy.network.broker,
-            Some(crate::policy::Broker::External(
-                "169.254.169.1".parse().unwrap(),
-                8443
-            ))
-        );
+        let external = network("", &["--egress-proxy", "169.254.169.1:8443"]).unwrap();
+        let address = "169.254.169.1".parse().unwrap();
+        assert_eq!(external.broker, Some(Broker::External(address, 8443)));
 
-        assert!(apply_network_flags(&mut policy, &publish_args(&["--egress-proxy", "x"])).is_err());
-        assert!(
-            apply_network_flags(
-                &mut policy,
-                &publish_args(&["--egress-proxy", "10.0.0.1:0"])
-            )
-            .is_err()
-        );
+        for value in ["x", "10.0.0.1:0"] {
+            let error = network("", &["--egress-proxy", value]).unwrap_err();
+            assert!(error.contains("flag --egress-proxy"), "{error}");
+        }
+    }
+
+    /// Every flag that shapes the policy is one a suggested command repeats.
+    #[test]
+    fn the_words_of_the_flags_describe_the_same_flags() {
+        #[derive(Debug, clap::Parser)]
+        struct Only {
+            #[command(flatten)]
+            policy: PolicyArgs,
+        }
+        let command = <Only as clap::CommandFactory>::command();
+        let given = |skipped: &str| {
+            let mut words = vec!["bailey".to_owned()];
+            for flag in command.get_arguments() {
+                let name = flag.get_long().unwrap();
+                if name == "help" || skipped.split(' ').any(|skipped| skipped == name) {
+                    continue;
+                }
+                words.push(format!("--{name}"));
+                if flag.get_action().takes_values() {
+                    words.push("7".to_owned());
+                }
+            }
+            words
+        };
+        for skipped in ["no-proxy-net", "proxy-net egress-proxy"] {
+            let parsed = Only::try_parse_from(given(skipped)).unwrap().policy;
+            let words = std::iter::once("bailey".to_owned()).chain(parsed.words());
+            assert_eq!(Only::try_parse_from(words).unwrap().policy, parsed);
+        }
     }
 
     /// The HTTP flags describe the same layer their TOML spelling does:
@@ -722,77 +780,39 @@ mod tests {
     /// Each flag overrides each config value, as the highest layer.
     #[test]
     fn network_flags_override_every_config_value() {
-        let config_layer = |mode: &str, broker: bool| {
-            let mut policy = Policy::default();
-            policy.network.egress = Egress::AllowAll;
-            policy.network.mode = crate::policy::NetworkMode::parse(mode).unwrap();
-            policy.network.mode_source = "/project/bailey.toml".to_owned();
-            if broker {
-                policy.network.broker = Some(crate::policy::Broker::External(
-                    "169.254.169.9".parse().unwrap(),
-                    9000,
-                ));
-                policy.network.broker_source = Some("/project/bailey.toml".to_owned());
-            }
-            policy
-        };
+        let raised = network("mode = \"host\"", &["--proxy-net"]).unwrap();
+        assert_eq!(raised.mode, NetworkMode::Private);
+        assert_eq!(raised.mode_source, "flag --proxy-net");
 
-        // --proxy-net over a config's host mode.
-        let mut policy = config_layer("host", false);
-        apply_network_flags(&mut policy, &publish_args(&["--proxy-net"])).unwrap();
-        assert_eq!(policy.network.mode, crate::policy::NetworkMode::Private);
-        assert_eq!(policy.network.mode_source, "flag --proxy-net");
+        let lowered = network("mode = \"private\"", &["--no-proxy-net"]).unwrap();
+        assert_eq!(lowered.mode, NetworkMode::Host);
+        assert_eq!(lowered.mode_source, "flag --no-proxy-net");
 
-        // --no-proxy-net over a config's private mode.
-        let mut policy = config_layer("private", false);
-        apply_network_flags(&mut policy, &publish_args(&["--no-proxy-net"])).unwrap();
-        assert_eq!(policy.network.mode, crate::policy::NetworkMode::Host);
-        assert_eq!(policy.network.mode_source, "flag --no-proxy-net");
-
-        // --egress-proxy over a config's broker.
-        let mut policy = config_layer("auto", true);
-        apply_network_flags(
-            &mut policy,
-            &publish_args(&["--egress-proxy", "169.254.169.1:8443"]),
-        )
-        .unwrap();
-        assert_eq!(
-            policy.network.broker,
-            Some(crate::policy::Broker::External(
-                "169.254.169.1".parse().unwrap(),
-                8443
-            ))
-        );
-        assert_eq!(
-            policy.network.broker_source.as_deref(),
-            Some("flag --egress-proxy")
-        );
-
-        // --egress-proxy over a config's host mode selects the mode as well:
-        // the broker needs the private namespace, so naming one implies
-        // --proxy-net.
-        let mut policy = config_layer("host", false);
-        apply_network_flags(
-            &mut policy,
-            &publish_args(&["--egress-proxy", "169.254.169.1:8443"]),
-        )
-        .unwrap();
-        assert_eq!(policy.network.mode, crate::policy::NetworkMode::Private);
-        assert_eq!(policy.network.mode_source, "flag --egress-proxy");
+        for config in ["broker = \"169.254.169.9:9000\"", "mode = \"host\""] {
+            let brokered = network(config, &["--egress-proxy", "169.254.169.1:8443"]).unwrap();
+            let address = "169.254.169.1".parse().unwrap();
+            assert_eq!(brokered.broker, Some(Broker::External(address, 8443)));
+            assert_eq!(
+                brokered.broker_source.as_deref(),
+                Some("flag --egress-proxy")
+            );
+            assert_eq!(brokered.mode, NetworkMode::Private);
+            assert_eq!(brokered.mode_source, "flag --egress-proxy");
+        }
     }
 
+    /// A flag counts before the policy is checked for what contradicts, in
+    /// both directions.
     #[test]
-    fn an_egress_proxy_value_parses_into_an_address_and_port() {
-        assert_eq!(
-            parse_egress_proxy("169.254.169.1:8443").unwrap(),
-            ("169.254.169.1".parse().unwrap(), 8443),
-        );
-        assert!(parse_egress_proxy("169.254.169.1").is_err()); // no port
-        assert!(parse_egress_proxy("not-an-addr:443").is_err()); // not IPv4
-        // A Landlock rule on port 0 reads as any port, so a broker named that
-        // way would widen egress instead of bounding it.
-        assert!(parse_egress_proxy("169.254.169.1:0").is_err());
-        assert!(parse_egress_proxy("169.254.169.1:70000").is_err()); // out of range
+    fn a_flag_resolves_or_makes_a_contradiction() {
+        let config = "mode = \"host\"\ndns = \"deny\"";
+        assert!(network(config, &[]).unwrap_err().contains("DNS"));
+        let resolved = network(config, &["--proxy-net"]).unwrap();
+        assert_eq!(resolved.mode, NetworkMode::Private);
+        assert!(!resolved.dns_allowed());
+
+        let error = network("dns = \"deny\"", &["--no-proxy-net"]).unwrap_err();
+        assert!(error.contains("flag --no-proxy-net"), "{error}");
     }
 
     #[test]
@@ -832,6 +852,6 @@ pub(crate) mod test_args {
     }
 
     pub(crate) fn publish_args(options: &[&str]) -> NetworkArgs {
-        proxy_args(options).network
+        proxy_args(options).policy.network
     }
 }

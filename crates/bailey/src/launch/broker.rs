@@ -682,6 +682,7 @@ pub(crate) fn ca_bundle_for(policy: &Policy) -> anyhow::Result<Option<CaBundleDi
 
 /// The directory of a run's combined CA bundle, removed when dropped, so a run
 /// that is refused before it reaches the backend leaves none behind.
+#[derive(Debug)]
 pub(crate) struct CaBundleDir(pub(crate) PathBuf);
 
 impl Drop for CaBundleDir {

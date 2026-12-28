@@ -22,8 +22,6 @@ pub(crate) enum Wrapped {
     /// The child: this process created the network namespace, so it is the one
     /// that may install a rule in it.
     Creator,
-    /// No private namespace was made, so this process is where it started.
-    Unwrapped,
 }
 
 /// What pasta is asked for: a private network for egress, and nothing else.

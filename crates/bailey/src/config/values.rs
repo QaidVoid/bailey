@@ -7,19 +7,30 @@ use crate::policy::{Access, Destination};
 
 /// Build the egress intent for a layer.
 ///
-/// Returns the `egress = "allow" | "deny"` choice, when the layer set one,
-/// and the layer's parsed allowances. An `egress_allow` entry without a port
-/// is rejected rather than dropped: silently ignoring the rule would resolve
-/// "allow this destination" into a full deny.
 /// Parse the value `[network] broker` and `--egress-proxy` accept: the
 /// built-in broker, or one address.
 pub(super) fn parse_broker(value: &str) -> Result<crate::policy::Broker, String> {
     if value == "builtin" {
         return Ok(crate::policy::Broker::Builtin);
     }
-    crate::cli::flags::parse_egress_proxy(value)
-        .map(|(addr, port)| crate::policy::Broker::External(addr, port))
-        .map_err(|err| err.to_string())
+    parse_address(value).map(|(addr, port)| crate::policy::Broker::External(addr, port))
+}
+
+/// Read an `ADDR:PORT` value into an IPv4 address and a port.
+pub(super) fn parse_address(value: &str) -> Result<(std::net::Ipv4Addr, u16), String> {
+    let (addr, port) = value
+        .rsplit_once(':')
+        .ok_or_else(|| format!("expected `builtin` or ADDR:PORT, got {value:?}"))?;
+    let addr = addr
+        .parse()
+        .map_err(|_| format!("the address is not IPv4: {addr:?}"))?;
+    let port = port.parse().map_err(|_| format!("not a port: {port:?}"))?;
+    // A Landlock rule on port 0 reads as any port, so a broker named that way
+    // would widen egress rather than bound it.
+    if port == 0 {
+        return Err("no broker listens on port 0".to_owned());
+    }
+    Ok((addr, port))
 }
 
 /// Whether a string is an RFC 9110 token, which is what a method and a

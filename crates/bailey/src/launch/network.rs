@@ -1,14 +1,13 @@
 //! The network of a run: what the policy asks for, and its setup.
 
+use crate::backend::enforce::EnforceBackend;
 use crate::backend::{forward, isolation, network, world};
-use crate::cli::flags::{NetworkArgs, apply_network_flags};
 use crate::hooks::Lifecycle;
 use crate::launch::broker::{
-    BuiltinSpawn, resolve_credential_values, set_proxy_variables, wrap_builtin_broker,
+    BuiltinSpawn, CaBundleDir, ca_bundle_for, resolve_credential_values, set_proxy_variables,
+    wrap_builtin_broker,
 };
-use crate::launch::firewall::{
-    Pin, egress_ruleset, lock_egress_to_broker, pin_destinations, run_nft,
-};
+use crate::launch::firewall::{egress_ruleset, lock_egress_to_broker, pin_destinations, run_nft};
 use crate::launch::helpers::resolve_helper;
 use crate::launch::namespace::{Wrapped, wrap_in_private_namespace};
 use crate::policy::{Egress, Policy, PortForward};
@@ -105,26 +104,9 @@ pub(crate) fn collect_forwards(
     forward::validate(&policy.forwards, &policy.network.bind_ports).map_err(anyhow::Error::msg)
 }
 
-/// Merge the sandbox ports to publish on host loopback, from the flag and the
-/// policy.
-pub(crate) fn collect_publish_ports(
-    policy: &Policy,
-    args: &NetworkArgs,
-    no_isolate: bool,
-) -> anyhow::Result<Vec<u16>> {
-    let mut publishes: Vec<u16> = Vec::new();
-    for port in args
-        .publish_port
-        .iter()
-        .chain(policy.network.publish_ports.iter())
-    {
-        if *port == 0 {
-            anyhow::bail!("a published port must be a real port, not 0");
-        }
-        if !publishes.contains(port) {
-            publishes.push(*port);
-        }
-    }
+/// The sandbox ports to publish on host loopback.
+pub(crate) fn collect_publish_ports(policy: &Policy, no_isolate: bool) -> anyhow::Result<Vec<u16>> {
+    let publishes = policy.network.publish_ports.clone();
     if publishes.is_empty() {
         return Ok(publishes);
     }
@@ -216,24 +198,36 @@ fn ipv6_global_present(if_inet6: &str) -> bool {
     })
 }
 
+/// Which process goes on once the network of a run is prepared.
+#[derive(Debug)]
+pub(crate) enum Prepared {
+    /// Another one did, and the run it made ended with this status.
+    Elsewhere(i32),
+    /// This one, which is where the run is to be started.
+    Here(Box<Ground>),
+}
+
+/// What a run is started on once its network is prepared.
+#[derive(Debug)]
+pub(crate) struct Ground {
+    /// A backend that knows the network, for the caller to complete.
+    pub backend: EnforceBackend,
+    /// Removed when dropped, so it has to outlive the run.
+    _ca_bundle: Option<CaBundleDir>,
+}
+
 /// Establish shared network confinement before hooks or target execution.
 ///
-/// Flags are mapped onto the resolved policy as its highest layer, the
-/// contradictions are refused, and one decision covers the wrap, the lockdown,
-/// and what the backend reports. The hooks begin once the network is ready, in
-/// the process that stays outside it. Returns what the caller should do,
-/// whether the caller now runs beneath the guard user namespace of a private
-/// namespace this process created, and the decision for the backend to report.
+/// The contradictions are refused, and one decision covers the wrap, the
+/// lockdown, and what the backend reports. The hooks begin once the network is
+/// ready, in the process that stays outside it.
 pub(crate) fn prepare_network(
     policy: &mut Policy,
-    args: &NetworkArgs,
     guard_limit: u32,
     announce: bool,
-    bundle: Option<&std::path::Path>,
     hooks: &Lifecycle,
-) -> anyhow::Result<(Wrapped, bool, Option<network::NetworkDecision>, Vec<Pin>)> {
+) -> anyhow::Result<Prepared> {
     let no_isolate = guard_limit == 0;
-    apply_network_flags(policy, args)?;
     // --no-isolate promises a run of Landlock and seccomp alone, so automatic
     // mode does not hand back a namespace with it. A policy or flag that asks
     // for the private network outright is still honoured: the request is the
@@ -245,7 +239,7 @@ pub(crate) fn prepare_network(
     // Validate publications first: a run that asks for both should be told
     // about the publication it got wrong, not about a forward it configured
     // correctly.
-    let publishes = collect_publish_ports(policy, args, no_isolate)?;
+    let publishes = collect_publish_ports(policy, no_isolate)?;
     let forwards = collect_forwards(policy, no_isolate)?;
     // `/etc/hosts` can only be replaced where bailey builds the root, so a
     // hostname rule without the isolation layer would resolve into a rule
@@ -315,6 +309,10 @@ pub(crate) fn prepare_network(
     // a namespace is built.
     let pins = pin_destinations(policy)?;
     let decision = network_decision(policy, &forwards, &publishes)?;
+    // Made before the fork, so both the process that writes the bundle and the
+    // one that mounts it know the path.
+    let ca_bundle = ca_bundle_for(policy)?;
+    let bundle = ca_bundle.as_ref().map(|dir| dir.0.join("ca-bundle.pem"));
 
     let dns_forward = policy.network.dns_allowed();
     let made_the_namespace = match decision.mode {
@@ -323,7 +321,7 @@ pub(crate) fn prepare_network(
             // pasta, no nft, so it works where neither exists. Its path
             // replaces both.
             let wrapped = if let Some(spawn) = builtin_spawn {
-                wrap_builtin_broker(spawn, announce, guard_limit, bundle, hooks)?
+                wrap_builtin_broker(spawn, announce, guard_limit, bundle.as_deref(), hooks)?
             } else {
                 wrap_in_private_namespace(
                     policy.network.broker,
@@ -336,7 +334,7 @@ pub(crate) fn prepare_network(
             };
             match wrapped {
                 (Wrapped::Parent(code), _) => {
-                    return Ok((Wrapped::Parent(code), false, Some(decision), pins));
+                    return Ok(Prepared::Elsewhere(code));
                 }
                 (Wrapped::Creator, builtin_port) => {
                     // The broker was released only after it answered ready,
@@ -346,7 +344,6 @@ pub(crate) fn prepare_network(
                     }
                     true
                 }
-                (Wrapped::Unwrapped, _) => false,
             }
         }
         network::NetworkMode::Isolated | network::NetworkMode::LandlockOnly => {
@@ -418,22 +415,22 @@ pub(crate) fn prepare_network(
         None => {}
     }
 
-    Ok((
-        if made_the_namespace {
-            Wrapped::Creator
-        } else {
-            Wrapped::Unwrapped
+    Ok(Prepared::Here(Box::new(Ground {
+        backend: EnforceBackend {
+            network: Some(decision),
+            guard_in_place: made_the_namespace,
+            pins,
+            ca_bundle: ca_bundle.as_ref().map(|dir| dir.0.clone()),
+            ..EnforceBackend::default()
         },
-        made_the_namespace,
-        Some(decision),
-        pins,
-    ))
+        _ca_bundle: ca_bundle,
+    })))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::flags::test_args::{proxy_args, publish_args};
+    use crate::cli::flags::test_args::proxy_args;
     use crate::hooks::Hooks;
 
     fn parsed_proxy_forwards(
@@ -479,39 +476,17 @@ mod tests {
     }
 
     #[test]
-    fn published_ports_collect_from_the_flag_and_the_policy() {
-        let args = publish_args(&["--publish-port", "3800"]);
-        let policy = |egress: Egress, publish: &[u16]| {
+    fn published_ports_need_egress_and_isolation() {
+        let policy = |egress: Egress| {
             let mut policy = Policy::default();
             policy.network.egress = egress;
-            policy.network.publish_ports = publish.to_vec();
+            policy.network.publish_ports = vec![3800];
             policy
         };
-        assert_eq!(
-            collect_publish_ports(&policy(Egress::AllowAll, &[]), &args, false).unwrap(),
-            vec![3800]
-        );
-        // The policy's own publications merge with the flag's, without
-        // repeating one.
-        assert_eq!(
-            collect_publish_ports(
-                &policy(Egress::AllowAll, &[3800, 4000]),
-                &publish_args(&["--publish-port", "3800"]),
-                false
-            )
-            .unwrap(),
-            vec![3800, 4000]
-        );
-        assert!(collect_publish_ports(&policy(Egress::DenyAll, &[]), &args, false).is_err());
-        assert!(collect_publish_ports(&policy(Egress::AllowAll, &[]), &args, true).is_err());
-        assert!(
-            collect_publish_ports(
-                &policy(Egress::AllowAll, &[]),
-                &publish_args(&["--publish-port", "0"]),
-                false
-            )
-            .is_err()
-        );
+        let allowed = policy(Egress::AllowAll);
+        assert_eq!(collect_publish_ports(&allowed, false).unwrap(), [3800]);
+        assert!(collect_publish_ports(&allowed, true).is_err());
+        assert!(collect_publish_ports(&policy(Egress::DenyAll), false).is_err());
     }
 
     #[test]
@@ -522,13 +497,13 @@ mod tests {
             port: 8081,
             host_port: 8080,
         });
-        let publish = |port: &str| {
-            let args = publish_args(&["--publish-port", port]);
-            collect_publish_ports(&policy, &args, false)
+        let mut publish = |port: u16| {
+            policy.network.publish_ports = vec![port];
+            collect_publish_ports(&policy, false)
         };
-        assert!(publish("8081").is_err(), "the forward's sandbox port");
-        assert!(publish("8080").is_err(), "the forward's host port");
-        assert_eq!(publish("3800").unwrap(), vec![3800]);
+        assert!(publish(8081).is_err(), "the forward's sandbox port");
+        assert!(publish(8080).is_err(), "the forward's host port");
+        assert_eq!(publish(3800).unwrap(), vec![3800]);
     }
 
     /// Each contradictory combination the policy-config delta names, refused
@@ -648,10 +623,8 @@ mod tests {
         }]);
         let err = prepare_network(
             &mut policy,
-            &NetworkArgs::default(),
             proxy_guard_limit(true),
             false,
-            None,
             &Lifecycle::of(&Hooks::default()).unwrap(),
         )
         .unwrap_err()
@@ -672,10 +645,8 @@ mod tests {
         policy.network.egress = Egress::AllowAll;
         let err = prepare_network(
             &mut policy,
-            &NetworkArgs::default(),
             proxy_guard_limit(true),
             false,
-            None,
             &Lifecycle::of(&Hooks::default()).unwrap(),
         )
         .unwrap_err()
@@ -691,10 +662,8 @@ mod tests {
         // for that reason, which is not the refusal above.
         if let Err(err) = prepare_network(
             &mut policy,
-            &NetworkArgs::default(),
             proxy_guard_limit(true),
             false,
-            None,
             &Lifecycle::of(&Hooks::default()).unwrap(),
         ) {
             assert!(!err.to_string().contains("--no-isolate"), "{err}");

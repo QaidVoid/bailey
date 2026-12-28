@@ -1,58 +1,42 @@
 //! `bailey show`, which prints a resolved policy.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::backend::network;
 use crate::backend::world::{self, World};
-use crate::cli::flags::{NetworkArgs, QuickGrants, apply_network_flags};
-use crate::config::{self, Resolved};
+use crate::cli::flags::{PolicyArgs, WorkspaceArgs};
 use crate::hooks::{self, Hooks};
 use crate::launch::network::{
     check_network_contradictions, collect_forwards, collect_publish_ports, network_decision,
 };
-use crate::launch::target::{resolve, resolve_target, select_profile};
+use crate::launch::target::resolve_target;
+use crate::launch::{Launch, bare};
 use crate::policy::{Access, Policy};
 use crate::workspace;
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct ShowArgs {
-    /// Explicit config file, taking highest precedence.
-    #[arg(short, long)]
-    config: Option<PathBuf>,
-    /// One-off grants, taking precedence over every config file.
     #[command(flatten)]
-    quick_grants: QuickGrants,
-    /// Profile to use as the base. Defaults to a profile that claims this
-    /// target, or to the untrusted floor.
-    #[arg(short, long)]
-    profile: Option<String>,
-    /// The network flags, so the decision shown is the one a run with the same
-    /// invocation would make.
+    policy: PolicyArgs,
     #[command(flatten)]
-    network: NetworkArgs,
+    workspace: WorkspaceArgs,
     /// The target executable, by path or by name on `PATH`.
     target: String,
 }
 
 pub(crate) fn cmd_show(args: ShowArgs) -> anyhow::Result<i32> {
-    let target = resolve_target(&args.target)?;
-    let profile = select_profile(args.profile.as_deref(), &target)?;
-    let mut resolved = resolve(
-        &profile,
-        &target,
-        args.config.as_deref(),
-        &args.quick_grants,
-    )?;
-    apply_network_flags(&mut resolved.policy, &args.network)?;
-    print_sources(&profile, &target, args.config.as_deref());
-    print_policy(&resolved, &target, &args.network);
+    let target = bare(resolve_target(&args.target)?);
+    let mut launch = Launch::of(target, &args.policy, None)?;
+    args.workspace.apply(&mut launch.policy.workspace)?;
+    print_sources(&launch);
+    print_policy(&launch);
     Ok(0)
 }
 
-fn print_sources(profile: &str, target: &Path, explicit: Option<&Path>) {
-    println!("profile base: {profile}");
-    let sources = config::sources(target, explicit);
+fn print_sources(launch: &Launch) {
+    println!("profile base: {}", launch.profile);
+    let sources = &launch.sources;
     if sources.is_empty() {
         println!("config layers: (none)");
         println!();
@@ -60,7 +44,7 @@ fn print_sources(profile: &str, target: &Path, explicit: Option<&Path>) {
     }
 
     println!("config layers (low to high precedence):");
-    for source in &sources {
+    for source in sources {
         match &source.rejected {
             None => println!("  {} ({})", source.path.display(), source.origin.label()),
             Some(rejected) => println!(
@@ -112,36 +96,32 @@ fn print_hooks(out: &mut impl io::Write, hooks: &Hooks) {
     }
 }
 
-/// Print the resolved policy for `target`.
+/// Print the policy of `launch`.
 ///
 /// The body is in [`print_policy_to`] so a test can drive the real report into a
 /// buffer. A test that printed only the hooks section would stay green when the
 /// section's call site here was deleted, which is the wiring this guards.
-fn print_policy(resolved: &Resolved, target: &Path, network: &NetworkArgs) {
-    print_policy_to(&mut io::stdout(), resolved, target, network);
+fn print_policy(launch: &Launch) {
+    print_policy_to(
+        &mut io::stdout(),
+        &launch.policy,
+        &launch.hooks,
+        &launch.target.program,
+    );
 }
 
-/// The decision a run would make for the policy as this invocation resolves
-/// it, including the flags it was passed.
+/// The decision a run would make for `policy`.
 pub(crate) fn network_decision_for_show(
     policy: &Policy,
-    args: &NetworkArgs,
 ) -> anyhow::Result<network::NetworkDecision> {
     let forwards = collect_forwards(policy, false)?;
-    let publishes = collect_publish_ports(policy, args, false)?;
+    let publishes = collect_publish_ports(policy, false)?;
     check_network_contradictions(policy, &forwards, &publishes)?;
     network_decision(policy, &forwards, &publishes)
 }
 
 /// The report [`print_policy`] prints, written to `out`.
-fn print_policy_to(
-    out: &mut impl io::Write,
-    resolved: &Resolved,
-    target: &Path,
-    network: &NetworkArgs,
-) {
-    let policy = &resolved.policy;
-
+fn print_policy_to(out: &mut impl io::Write, policy: &Policy, hooks: &Hooks, target: &Path) {
     writeln!(out, "filesystem:").expect("writing the policy report");
     if policy.filesystem.is_empty() {
         writeln!(out, "  (none)").expect("writing the policy report");
@@ -259,7 +239,7 @@ fn print_policy_to(
     // The same decision a run with this invocation would make, refusal
     // included: a policy the host cannot honour shows as refused here rather
     // than as a mode that would never come into force.
-    let decision = network_decision_for_show(policy, network);
+    let decision = network_decision_for_show(policy);
     match &decision {
         Ok(decision) => writeln!(
             out,
@@ -361,7 +341,7 @@ fn print_policy_to(
     print_resources(out, policy);
     print_workspace(out, policy);
 
-    print_hooks(out, &resolved.hooks);
+    print_hooks(out, hooks);
     if !policy.fuse.is_empty() {
         writeln!(out, "mounts:").expect("writing the policy report");
     }
@@ -528,13 +508,9 @@ mod tests {
             port: Some(80),
         }];
         policy.network.dns = DnsSetting::Allow;
-        let resolved = Resolved {
-            policy,
-            ..Default::default()
-        };
 
         let mut out = Vec::new();
-        print_policy_to(&mut out, &resolved, &target, &NetworkArgs::default());
+        print_policy_to(&mut out, &policy, &Hooks::default(), &target);
         let report = String::from_utf8(out).unwrap();
 
         assert!(report.contains("  egress: allowed to:"), "{report}");
@@ -558,16 +534,13 @@ mod tests {
     fn show_lists_the_hooks_a_config_runs() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("prog");
-        let resolved = Resolved {
-            hooks: Hooks {
-                pre_launch: vec!["echo INSTALLING DEPENDENCIES".into()],
-                post_exit: vec!["echo CLEANING UP".into()],
-            },
-            ..Default::default()
+        let hooks = Hooks {
+            pre_launch: vec!["echo INSTALLING DEPENDENCIES".into()],
+            post_exit: vec!["echo CLEANING UP".into()],
         };
 
         let mut out = Vec::new();
-        print_policy_to(&mut out, &resolved, &target, &NetworkArgs::default());
+        print_policy_to(&mut out, &Policy::default(), &hooks, &target);
         let report = String::from_utf8(out).unwrap();
 
         assert!(report.contains("hooks:"), "{report}");
@@ -629,13 +602,9 @@ mod tests {
             log: Some(dir.path().join("http-log.jsonl")),
             source: Some("~/.config/bailey/config.toml".into()),
         };
-        let resolved = Resolved {
-            policy,
-            ..Default::default()
-        };
 
         let mut out = Vec::new();
-        print_policy_to(&mut out, &resolved, &target, &NetworkArgs::default());
+        print_policy_to(&mut out, &policy, &Hooks::default(), &target);
         let report = String::from_utf8(out).unwrap();
 
         assert!(
@@ -693,15 +662,10 @@ mod tests {
         std::fs::write(&config, "[filesystem]\nread = [\"/granted\"]").unwrap();
 
         let mut trusted = Vec::new();
-        report_commands(&mut trusted, &config::check(&config).unwrap()).unwrap();
+        report_commands(&mut trusted, &crate::config::check(&config).unwrap()).unwrap();
 
         let mut shown = Vec::new();
-        print_policy_to(
-            &mut shown,
-            &Resolved::default(),
-            &target,
-            &NetworkArgs::default(),
-        );
+        print_policy_to(&mut shown, &Policy::default(), &Hooks::default(), &target);
         let report = String::from_utf8(shown).unwrap();
 
         assert!(

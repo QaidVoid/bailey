@@ -2,8 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::cli::flags::{GRANTS, QuickGrants, override_layers};
-use crate::config::{self, Resolved};
+use crate::backend::Target;
 use crate::profiles;
 
 /// The shell to confine: the one the user asked for, the one they chose for
@@ -18,49 +17,9 @@ pub(crate) fn resolve_shell(requested: Option<&str>) -> anyhow::Result<PathBuf> 
     }
 }
 
-/// Resolve the policy for a confined shell.
-///
-/// Two implicit layers sit beneath the profile: the shell itself, without which
-/// nothing can start, and the directory the shell was launched from, without
-/// which the shell cannot read the thing it was opened to work on. Both are at
-/// the bottom of the stack, so any profile or config layer can retract them.
-pub(crate) fn resolve_for_shell(
-    profile: &str,
-    shell: &Path,
-    dir: &Path,
-    explicit: Option<&Path>,
-    grants: Option<&str>,
-) -> anyhow::Result<Resolved> {
-    let implicit_shell = implicit_target_layer(shell);
-    let implicit_dir = implicit_dir_layer(dir);
-    let layers = profiles::base_layers(profile).map_err(|err| anyhow::anyhow!(err))?;
-    let mut bases: Vec<(&str, &str, config::Origin)> = vec![
-        (
-            "implicit:shell",
-            implicit_shell.as_str(),
-            config::Origin::Explicit,
-        ),
-        (
-            "implicit:cwd",
-            implicit_dir.as_str(),
-            config::Origin::Explicit,
-        ),
-    ];
-    bases.extend(layers.iter().map(|layer| {
-        (
-            layer.label.as_str(),
-            layer.toml.as_str(),
-            config::Origin::Profile,
-        )
-    }));
-    let overrides: Vec<(&str, &str)> = grants.map(|text| (GRANTS, text)).into_iter().collect();
-    Ok(config::resolve_with_bases(
-        &bases, shell, explicit, &overrides,
-    )?)
-}
-
-/// The layer granting the directory the shell was launched from.
-fn implicit_dir_layer(dir: &Path) -> String {
+/// The layer granting the directory a command was launched from, without which
+/// a shell cannot read the thing it was opened to work on.
+pub(super) fn implicit_dir_layer(dir: &Path) -> String {
     let dir = toml_string(dir);
     format!("[filesystem]\nread = [{dir}]\nwrite = [{dir}]\nexecute = [{dir}]\n")
 }
@@ -83,49 +42,17 @@ pub(crate) fn select_profile(requested: Option<&str>, target: &Path) -> anyhow::
     }
 }
 
-pub(crate) fn resolve(
-    profile: &str,
-    target: &Path,
-    explicit: Option<&Path>,
-    grants: &QuickGrants,
-) -> anyhow::Result<Resolved> {
-    let implicit = implicit_target_layer(target);
-    let layers = profiles::base_layers(profile).map_err(|err| anyhow::anyhow!(err))?;
-    // The implicit layers are synthesized from what the caller named on the
-    // command line and carry no caller-secret keys; the profiles do carry
-    // them.
-    let mut bases: Vec<(&str, &str, config::Origin)> = vec![(
-        "implicit:target",
-        implicit.as_str(),
-        config::Origin::Explicit,
-    )];
-    bases.extend(layers.iter().map(|layer| {
-        (
-            layer.label.as_str(),
-            layer.toml.as_str(),
-            config::Origin::Profile,
-        )
-    }));
-    let overrides = override_layers(grants)?;
-    let override_refs: Vec<(&str, &str)> = overrides
-        .iter()
-        .map(|(label, text)| (*label, text.as_str()))
-        .collect();
-    Ok(config::resolve_with_bases(
-        &bases,
-        target,
-        explicit,
-        &override_refs,
-    )?)
-}
-
 /// Split a command line into the target and the arguments passed to it.
 ///
 /// Everything after the target is opaque to bailey, so a target's own flags are
 /// never mistaken for bailey's.
-pub(crate) fn split_command(mut command: Vec<String>) -> anyhow::Result<(PathBuf, Vec<String>)> {
+pub(crate) fn split_command(mut command: Vec<String>) -> anyhow::Result<Target> {
     let program = resolve_target(&command.remove(0))?;
-    Ok((program, command))
+    Ok(Target {
+        program,
+        args: command,
+        cwd: None,
+    })
 }
 
 pub(crate) fn resolve_target(name: &str) -> anyhow::Result<PathBuf> {
@@ -156,7 +83,7 @@ fn is_executable(path: &Path) -> bool {
 /// Executing the target is filesystem access like any other, so without this a
 /// program outside the system paths cannot start under its own policy. It sits
 /// beneath the bundled profile so any user layer can retract it.
-fn implicit_target_layer(target: &Path) -> String {
+pub(super) fn implicit_target_layer(target: &Path) -> String {
     let program = toml_string(&absolute(target));
     format!("[filesystem]\nread = [{program}]\nexecute = [{program}]\n")
 }
@@ -168,18 +95,6 @@ fn toml_string(path: &Path) -> String {
 
 pub(crate) fn absolute(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
-/// Warn when the resolved policy denies the target itself, which would
-/// otherwise surface only as an opaque permission error at exec time.
-pub(crate) fn warn_if_target_denied(policy: &crate::policy::Policy, target: &Path) {
-    let program = absolute(target);
-    if policy.denied.iter().any(|path| program.starts_with(path)) {
-        eprintln!(
-            "bailey: warning: the policy denies the target `{}`; it will not start",
-            program.display()
-        );
-    }
 }
 
 /// The directory the target actually lives in.

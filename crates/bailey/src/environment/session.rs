@@ -23,6 +23,7 @@ use crate::backend::enforce::{
 use crate::backend::network::NetworkMode;
 use crate::backend::pidfd::PidFd;
 use crate::backend::world::{self, World};
+use crate::launch::{Request, bare};
 use crate::policy::{Access, FsRule, Policy, ResourceLimits};
 use crate::workspace;
 use crate::workspace::layer::size;
@@ -182,11 +183,18 @@ pub(super) fn resolve(
     record: &Record,
 ) -> anyhow::Result<Launch> {
     let shell = crate::launch::target::resolve_shell(None)?;
-    let grants = record.flags.grants.as_deref();
-    let mut resolved =
-        crate::launch::target::resolve_for_shell(&record.profile, &shell, project, None, grants)?;
-    crate::cli::trust::report_untrusted(&shell, None);
-    let policy = &mut resolved.policy;
+    let flags = &record.flags;
+    let config = flags.config.as_ref();
+    let request = Request {
+        profile: &record.profile,
+        config: config.map(|config| config.path.as_path()),
+        recorded: config.map(|config| config.text.as_str()),
+        flags: &flags.layers(),
+        dir: Some(project),
+    };
+    let mut launch = crate::launch::Launch::resolve(bare(shell.clone()), &request)?;
+    launch.report_rejected();
+    let policy = &mut launch.policy;
     policy.home = Some(environment.home());
     policy.workspace.overlay = Some(project.to_path_buf());
     policy
@@ -196,8 +204,7 @@ pub(super) fn resolve(
     let refused = |reason| anyhow::anyhow!("`{}` cannot be entered: {reason}", environment.name);
     accept::check(policy, project, &shell).map_err(refused)?;
     furnish(policy, &shell);
-    crate::cli::flags::apply_network_flags(policy, &record.flags.network)?;
-    let network = crate::cli::show::network_decision_for_show(policy, &record.flags.network)?;
+    let network = crate::cli::show::network_decision_for_show(policy)?;
     if network.mode == NetworkMode::LandlockOnly {
         return Err(refused(format!(
             "its network would be the host's ({}: {}), and an environment needs one of its own",
@@ -205,8 +212,8 @@ pub(super) fn resolve(
         )));
     }
     Ok(Launch {
-        policy: resolved.policy,
-        hooks: resolved.hooks,
+        policy: launch.policy,
+        hooks: launch.hooks,
         shell,
     })
 }

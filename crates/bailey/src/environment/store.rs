@@ -8,12 +8,13 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
 use super::{owner, usage};
 use crate::backend::pidfd::PidFd;
 use crate::backend::random_suffix;
-use crate::cli::flags::NetworkArgs;
+use crate::cli::flags::{GRANTS, NetworkArgs, PolicyArgs};
 use crate::hooks::Hooks;
 use crate::policy::Policy;
 use crate::registry::{self, Process, check_name, flock, names_inode};
@@ -50,9 +51,44 @@ pub(super) struct Record {
 /// What the command line asked of an environment, kept for each start.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Flags {
+    /// The config file that was named.
+    #[serde(default)]
+    pub config: Option<NamedConfig>,
     /// The grants, as a config layer above every file.
     pub grants: Option<String>,
     pub network: NetworkArgs,
+}
+
+/// A config file as it was when the user named it.
+///
+/// It applies without being trusted, so a later start does not read the file
+/// again: what ran in the environment may have changed it since.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct NamedConfig {
+    pub path: PathBuf,
+    pub text: String,
+}
+
+impl Flags {
+    pub(crate) fn of(args: PolicyArgs) -> anyhow::Result<Self> {
+        let config = args.config.map(|path| {
+            let text = fs::read_to_string(&path)
+                .with_context(|| format!("`{}` cannot be read", path.display()))?;
+            let path = std::path::absolute(path)?;
+            anyhow::Ok(NamedConfig { path, text })
+        });
+        Ok(Self {
+            config: config.transpose()?,
+            grants: args.quick_grants.layer()?,
+            network: args.network,
+        })
+    }
+
+    /// The layers these flags describe, as `(label, toml)` pairs.
+    pub(super) fn layers(&self) -> Vec<(&'static str, String)> {
+        let grants = self.grants.clone().map(|text| (GRANTS, text));
+        grants.into_iter().chain(self.network.layers()).collect()
+    }
 }
 
 /// Whether an environment runs, as far as its record knows.

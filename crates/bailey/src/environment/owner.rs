@@ -12,11 +12,11 @@ use std::time::{Duration, Instant};
 
 use super::store::{Environment, Holder, Lock, Reason, Record, Run};
 use super::{NAMESPACES, Place, keep_only, silence, usage};
-use crate::backend::Target;
 use crate::backend::enforce::{EnforceBackend, Summary, reap};
 use crate::backend::network::Inherited;
 use crate::hooks::{Hooks, Lifecycle};
-use crate::launch::namespace::Wrapped;
+use crate::launch::bare;
+use crate::launch::network::{Prepared, prepare_network};
 use crate::registry::Process;
 
 /// How often the storage is measured, at most.
@@ -167,44 +167,28 @@ fn keep(
     let Some(launch) = &mut record.launch else {
         anyhow::bail!("the record says nothing to start");
     };
-    let flags = &record.flags.network;
     let policy = &mut launch.policy;
     let project = record.baseline.project.clone();
     std::env::set_current_dir(&project)?;
-    crate::cli::flags::apply_network_flags(policy, flags)?;
-    let ca_bundle = crate::launch::broker::ca_bundle_for(policy)?;
-    let ca_bundle_file = ca_bundle.as_ref().map(|dir| dir.0.join("ca-bundle.pem"));
-    let (wrapped, guard_in_place, network, pins) = crate::launch::network::prepare_network(
-        policy,
-        flags,
-        NAMESPACES,
-        false,
-        ca_bundle_file.as_deref(),
-        &Lifecycle::of(&Hooks::default())?,
-    )?;
-    if let Wrapped::Parent(code) = wrapped {
-        return Ok(code);
-    }
+    let none = Hooks::default();
+    let ground = match prepare_network(policy, NAMESPACES, false, &Lifecycle::of(&none)?)? {
+        Prepared::Elsewhere(code) => return Ok(code),
+        Prepared::Here(ground) => ground,
+    };
 
     let entry = environment.open(Lock::Entry)?;
-    let published = network
+    let published = ground
+        .backend
+        .network
         .as_ref()
         .map_or("isolated", |network| Inherited::publish(network.mode));
     let backend = EnforceBackend {
         isolate: true,
         summary: Summary::Quiet,
         implicit_write: vec![project],
-        network,
-        guard_in_place,
-        pins,
-        ca_bundle: ca_bundle.as_ref().map(|dir| dir.0.clone()),
-        ..EnforceBackend::default()
+        ..ground.backend
     };
-    let target = Target {
-        program: launch.shell.clone(),
-        args: Vec::new(),
-        cwd: None,
-    };
+    let target = bare(launch.shell.clone());
     let place = Place {
         upper: environment.upper(),
         work: environment.work(),

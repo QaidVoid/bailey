@@ -6,16 +6,18 @@ use std::time::Duration;
 
 use crate::backend::audit::{AuditBackend, ObserverChoice};
 use crate::backend::enforce::{Exit, describe_duration};
-use crate::backend::{Target, probe, world};
-use crate::cli::flags::{QuickGrants, parse_name, parse_timeout};
+use crate::backend::{probe, world};
+use crate::cli::flags::{PolicyArgs, WorkspaceArgs, parse_name, parse_timeout};
 use crate::cli::live::{register, unregistered};
 use crate::cli::profile::policy_with_own_storage;
-use crate::cli::trust::report_untrusted;
 use crate::event::Observer;
 use crate::hooks::Lifecycle;
+use crate::launch::Launch;
 use crate::launch::firewall::pin_destinations;
+use crate::launch::network::collect_publish_ports;
 use crate::launch::root::refuse_root;
-use crate::launch::target::{resolve, select_profile, split_command, target_dir};
+use crate::launch::target::{split_command, target_dir};
+use crate::policy::Egress;
 use crate::reconcile::{self, Finding, Risk};
 
 #[derive(Debug, clap::Args)]
@@ -24,15 +26,10 @@ pub(crate) struct AuditArgs {
     /// run holds the name. Defaults to one derived from the target.
     #[arg(long, value_parser = parse_name, conflicts_with = "unconfined")]
     name: Option<String>,
-    /// Explicit config file, taking highest precedence.
-    #[arg(short, long)]
-    config: Option<PathBuf>,
-    /// Profile to use as the base. Defaults to a profile that claims this
-    /// target, or to the untrusted floor.
-    #[arg(short, long)]
-    profile: Option<String>,
     #[command(flatten)]
-    quick_grants: QuickGrants,
+    policy: PolicyArgs,
+    #[command(flatten)]
+    workspace: WorkspaceArgs,
     /// Write the recorded access trace to this file as JSON.
     #[arg(long)]
     save_trace: Option<PathBuf>,
@@ -68,33 +65,33 @@ pub(crate) fn cmd_audit(args: AuditArgs) -> anyhow::Result<i32> {
              enforce with `bailey run`."
         );
     }
-    let (program, program_args) = split_command(args.command.clone())?;
-    let profile = select_profile(args.profile.as_deref(), &program)?;
-    let resolved = resolve(
-        &profile,
-        &program,
-        args.config.as_deref(),
-        &args.quick_grants,
-    )?;
-    if let Some(project) = &resolved.policy.workspace.overlay {
+    let target = split_command(args.command.clone())?;
+    let mut launch = Launch::of(target, &args.policy, None)?;
+    args.workspace.apply(&mut launch.policy.workspace)?;
+    if let Some(project) = &launch.policy.workspace.overlay {
         anyhow::bail!(
             "the policy names a workspace overlay on `{}`, which needs isolation; an audit \
-             runs without it, so the target would write the real directory. Audit with a \
-             config that names no overlay, or enforce with `bailey run`.",
+             runs without it, so the target would write the real directory. Audit without \
+             the overlay, or enforce with `bailey run`.",
             project.display()
         );
     }
-    report_untrusted(&program, args.config.as_deref());
-    let target_dir = target_dir(&program);
-    let target = Target {
-        program,
-        args: program_args,
-        cwd: None,
-    };
+    launch.report_rejected();
+    let target_dir = target_dir(&launch.target.program);
+
+    // The target listens on the host itself here, so what a run would publish
+    // is a port it means to bind.
+    let published = collect_publish_ports(&launch.policy, false)?;
+    let network = &mut launch.policy.network;
+    network.publish_ports.clear();
+    if !network.bind_ports.is_empty() || network.egress != Egress::AllowAll {
+        network.bind_ports.extend(&published);
+    }
+    let Launch { target, policy, .. } = &launch;
 
     // Resolved on the host before the target starts, so an unresolvable name
     // refuses the run rather than auditing against a rule that cannot match.
-    let pins = pin_destinations(&resolved.policy)?;
+    let pins = pin_destinations(policy)?;
 
     let claim = if args.unconfined {
         unregistered("an unconfined audit has no sandbox to end");
@@ -106,8 +103,7 @@ pub(crate) fn cmd_audit(args: AuditArgs) -> anyhow::Result<i32> {
     // for more than Landlock's TCP rules reports the gap rather than quietly
     // skipping it. The findings stay about what was recorded.
     if !args.unconfined {
-        if let Some((addr, port)) = resolved
-            .policy
+        if let Some((addr, port)) = policy
             .network
             .broker
             .and_then(crate::policy::Broker::external)
@@ -116,19 +112,14 @@ pub(crate) fn cmd_audit(args: AuditArgs) -> anyhow::Result<i32> {
                 "bailey: note: audit runs in the host namespace, so the broker \
                  at {addr}:{port} ({}) is not applied; the trace records what \
                  Landlock's TCP rules allow alone",
-                resolved
-                    .policy
-                    .network
-                    .broker_source
-                    .as_deref()
-                    .unwrap_or("unknown")
+                policy.network.broker_source.as_deref().unwrap_or("unknown")
             );
-        } else if resolved.policy.network.mode == crate::policy::NetworkMode::Private {
+        } else if policy.network.mode == crate::policy::NetworkMode::Private {
             eprintln!(
                 "bailey: note: audit runs in the host namespace, so the private \
                  network set by {} is not applied; the trace records what \
                  Landlock's TCP rules allow alone",
-                resolved.policy.network.mode_source
+                policy.network.mode_source
             );
         }
     }
@@ -171,9 +162,9 @@ pub(crate) fn cmd_audit(args: AuditArgs) -> anyhow::Result<i32> {
         };
         writable.map_err(|error: io::Error| unwritable(path, &error))?;
     }
-    let hooks = Lifecycle::of(&resolved.hooks)?;
+    let hooks = Lifecycle::of(&launch.hooks)?;
     hooks.begin()?;
-    let (exit, trace) = backend.run_and_record(&resolved.policy, &target)?;
+    let (exit, trace) = backend.run_and_record(policy, target)?;
     hooks.exited(exit.code);
     drop(hooks);
 
@@ -200,13 +191,12 @@ pub(crate) fn cmd_audit(args: AuditArgs) -> anyhow::Result<i32> {
         // against a different policy reconciles the same trace against different
         // grants, and reports a wildly different set of findings without saying
         // that is what happened.
-        let mut flags = String::new();
-        if let Some(config) = &args.config {
-            flags.push_str(&format!(" -c {}", config.display()));
-        }
-        if let Some(profile) = &args.profile {
-            flags.push_str(&format!(" -p {profile}"));
-        }
+        let flags: String = args
+            .policy
+            .words()
+            .iter()
+            .map(|word| format!(" {}", crate::strings::shell_quoted(word)))
+            .collect();
         eprintln!("bailey: turn it into a policy with the same policy this run used:");
         eprintln!(
             "bailey:   bailey profile generate{flags} --trace {} --target {}",
@@ -215,7 +205,8 @@ pub(crate) fn cmd_audit(args: AuditArgs) -> anyhow::Result<i32> {
         );
     }
 
-    let effective = policy_with_own_storage(&resolved.policy, &target.program);
+    let mut effective = policy_with_own_storage(policy, &target.program);
+    effective.network.bind_ports.extend(&published);
     let findings = reconcile::reconcile(&trace.events, &effective, &pins, &target_dir);
     print_findings(&findings, exit);
     if trace.observer == Observer::Seccomp {

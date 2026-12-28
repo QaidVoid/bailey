@@ -1,18 +1,15 @@
 //! `bailey shell`.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use crate::backend::enforce::{EnforceBackend, Summary};
-use crate::backend::{Target, world};
-use crate::cli::flags::{NetworkArgs, QuickGrants, WorkspaceArgs, apply_network_flags, parse_name};
+use crate::backend::enforce::Summary;
+use crate::backend::world;
+use crate::cli::flags::{PolicyArgs, WorkspaceArgs, parse_name};
 use crate::cli::live::register;
-use crate::cli::trust::report_untrusted;
-use crate::hooks::Lifecycle;
-use crate::launch::broker::ca_bundle_for;
-use crate::launch::namespace::Wrapped;
-use crate::launch::network::{prepare_network, proxy_guard_limit};
 use crate::launch::root::refuse_root;
-use crate::launch::target::{resolve_for_shell, resolve_shell, select_profile};
+use crate::launch::start::{Options, start};
+use crate::launch::target::resolve_shell;
+use crate::launch::{Launch, bare};
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct ShellArgs {
@@ -20,16 +17,8 @@ pub(crate) struct ShellArgs {
     /// run holds the name. Defaults to one derived from the target.
     #[arg(long, value_parser = parse_name)]
     name: Option<String>,
-    /// Explicit config file, taking highest precedence.
-    #[arg(short, long)]
-    config: Option<PathBuf>,
-    /// One-off grants, taking precedence over every config file.
     #[command(flatten)]
-    quick_grants: QuickGrants,
-    /// Profile to use as the base. Defaults to a profile that claims the shell,
-    /// or to the untrusted floor.
-    #[arg(short, long)]
-    profile: Option<String>,
+    pub(crate) policy: PolicyArgs,
     /// The shell to run. Defaults to `$SHELL`, then `/bin/sh`.
     #[arg(long)]
     shell: Option<String>,
@@ -39,8 +28,6 @@ pub(crate) struct ShellArgs {
     /// Also print how each layer is set up.
     #[arg(short, long)]
     verbose: bool,
-    #[command(flatten)]
-    pub(crate) network: NetworkArgs,
     #[command(flatten)]
     workspace: WorkspaceArgs,
 }
@@ -57,80 +44,42 @@ pub(crate) fn cmd_shell(args: ShellArgs) -> anyhow::Result<i32> {
     let shell = resolve_shell(args.shell.as_deref())?;
     let dir = std::env::current_dir()?;
 
-    let profile = select_profile(args.profile.as_deref(), &shell)?;
-    let mut resolved = resolve_for_shell(
-        &profile,
-        &shell,
-        &dir,
-        args.config.as_deref(),
-        args.quick_grants.layer()?.as_deref(),
-    )?;
-    args.workspace.apply(&mut resolved.policy.workspace)?;
-    report_untrusted(&shell, args.config.as_deref());
+    let mut launch = Launch::of(bare(shell), &args.policy, Some(&dir))?;
+    args.workspace.apply(&mut launch.policy.workspace)?;
+    launch.report_rejected();
+    launch.warn_if_denied();
     report_nesting();
     warn_if_home_granted(&dir);
 
     // Named here rather than derived from the shell, which is called `bash` in
     // every project and would give them all one home to share.
-    if resolved.policy.home.is_none() {
-        resolved.policy.home = Some(world::directory_home(&dir));
+    if launch.policy.home.is_none() {
+        launch.policy.home = Some(world::directory_home(&dir));
     }
     // `BAILEY_SANDBOX` comes with any confined run. This names the directory the
     // policy was resolved for, which is the part a prompt wants to show, and it
     // is a marker rather than a modified prompt because every shell spells its
     // own and the prompt belongs to the user.
-    resolved
+    launch
         .policy
         .env
         .set
         .insert("BAILEY_SANDBOX_DIR".into(), dir.display().to_string());
 
-    let command = [shell.display().to_string()];
-    let claim = register(args.name.as_deref(), &shell, &command)?;
-    apply_network_flags(&mut resolved.policy, &args.network)?;
-    let ca_bundle = ca_bundle_for(&resolved.policy)?;
-    let ca_bundle_file = ca_bundle.as_ref().map(|dir| dir.0.join("ca-bundle.pem"));
-    let hooks = Lifecycle::of(&resolved.hooks)?;
-    let (wrapped, guard_in_place, decision, pins) = prepare_network(
-        &mut resolved.policy,
-        &args.network,
-        proxy_guard_limit(args.no_isolate),
-        true,
-        ca_bundle_file.as_deref(),
-        &hooks,
-    )?;
-    if let Wrapped::Parent(code) = wrapped {
-        return Ok(code);
-    }
-
-    let target = Target {
-        program: shell,
-        args: Vec::new(),
-        cwd: None,
-    };
-
-    let backend = EnforceBackend {
-        isolate: !args.no_isolate,
-        stop_before_exec: false,
+    let program = &launch.target.program;
+    let command = [program.display().to_string()];
+    let options = Options {
+        no_isolate: args.no_isolate,
         // Before the shell takes the terminal, rather than as the user leaves.
         summary: Summary::Established,
         verbose: args.verbose,
-        always_cgroup: false,
+        claim: register(args.name.as_deref(), program, &command)?,
         // The launch directory is granted for writing on the user's behalf, so
         // a narrower grant their config makes beneath it is kept narrow.
-        implicit_write: vec![dir.clone()],
-        network: decision,
-        guard_in_place,
-        audit_listener: None,
-        pins,
-        ca_bundle: ca_bundle.as_ref().map(|dir| dir.0.clone()),
-        timeout: None,
-        keep_in_init: Vec::new(),
-        claim,
+        implicit_write: vec![dir],
+        ..Options::default()
     };
-    let outcome = backend.spawn(&resolved.policy, &target)?.wait()?;
-    hooks.exited(outcome.exit.code);
-    Ok(outcome.code())
+    Ok(start(&mut launch, options)?.code())
 }
 
 /// Report that the implicit grant covers the whole home directory.

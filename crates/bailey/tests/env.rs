@@ -336,6 +336,32 @@ fn grants_and_network_flags_are_kept_until_updated() {
     user.enter(&format!("! {read}")).succeeded().prints("");
 }
 
+/// A named config applies as it was when it was named. What runs in the
+/// environment may change the file, and it holds hooks that run on the host.
+#[test]
+fn a_named_config_is_kept_as_it_was() {
+    if !environments() {
+        return;
+    }
+    let user = User::without_environment();
+    let config = |which: &str| {
+        let text = format!("[env]\nset = {{ WHICH = \"{which}\" }}\n");
+        fs::write(user.project("agent.toml"), text).unwrap();
+    };
+    let entered = || user.enter("echo $WHICH").succeeded().stdout;
+    config("first");
+    user.env(&["create", "work", "--config", "agent.toml"])
+        .succeeded();
+    assert_eq!(entered(), "first\n");
+    config("second");
+    assert_eq!(entered(), "first\n");
+    user.env(&["update", "work", "--config", "agent.toml"])
+        .succeeded();
+    assert_eq!(entered(), "second\n");
+    user.env(&["update", "work"]).succeeded();
+    assert_eq!(entered(), "\n");
+}
+
 #[test]
 fn familiar_names_of_commands_work() {
     if !environments() {

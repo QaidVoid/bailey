@@ -7,7 +7,7 @@ use crate::config::read::{
     CONFIG_NAME, Layer, RawGrant, RawLayer, discover, global_config_path, load_verified_layer,
     parse_layer, parse_layer_bytes,
 };
-use crate::config::values::{expand_flag_path, normalize_lexical, parse_size};
+use crate::config::values::{expand_flag_path, normalize_lexical, parse_address, parse_size};
 use crate::policy::{
     Access, DenyRule, Destination, DnsSetting, Egress, EgressRule, NetworkMode, OnExit, Policy,
     PortForward, Protocol,
@@ -1979,4 +1979,20 @@ fn self_fuse_with_egress_denied_is_unchanged() {
     let resolved = merge(&layers).unwrap();
     assert!(resolved.policy.self_fuse);
     assert_eq!(resolved.policy.network.egress, Egress::DenyAll);
+}
+
+#[test]
+fn a_broker_address_is_an_ipv4_address_and_a_port() {
+    assert_eq!(
+        parse_address("169.254.169.1:8443").unwrap(),
+        ("169.254.169.1".parse().unwrap(), 8443),
+    );
+    for value in [
+        "169.254.169.1",
+        "not-an-addr:443",
+        "169.254.169.1:0",
+        "169.254.169.1:70000",
+    ] {
+        assert!(parse_address(value).is_err(), "`{value}` was accepted");
+    }
 }

@@ -5,10 +5,11 @@ use std::path::{Path, PathBuf};
 use clap::Subcommand;
 
 use crate::backend::world::World;
-use crate::cli::flags::QuickGrants;
+use crate::cli::flags::PolicyArgs;
 use crate::event::{Observer, Trace};
 use crate::launch::firewall::pin_destinations;
-use crate::launch::target::{absolute, resolve, resolve_target, select_profile, target_dir};
+use crate::launch::target::{absolute, resolve_target, target_dir};
+use crate::launch::{Launch, bare};
 use crate::policy::Access;
 use crate::profiles;
 use crate::reconcile::{self, Finding};
@@ -26,7 +27,7 @@ enum ProfileCommand {
     /// Print a bundled profile, so it can be copied and edited.
     Show { name: String },
     /// Generate a deny-by-default profile from a saved audit trace.
-    Generate(GenerateArgs),
+    Generate(Box<GenerateArgs>),
 }
 
 #[derive(Debug, clap::Args)]
@@ -37,12 +38,8 @@ struct GenerateArgs {
     /// The target the trace was recorded for, used to resolve the base policy.
     #[arg(long)]
     target: PathBuf,
-    /// Explicit config file used when resolving the base policy.
-    #[arg(short, long)]
-    config: Option<PathBuf>,
-    /// Profile used as the base when resolving. Defaults as `run` does.
-    #[arg(short, long)]
-    profile: Option<String>,
+    #[command(flatten)]
+    policy: PolicyArgs,
     /// Include high-risk access (egress, credentials) in the generated profile.
     #[arg(long)]
     include_high_risk: bool,
@@ -78,7 +75,7 @@ pub(crate) fn cmd_profile(args: ProfileArgs) -> anyhow::Result<i32> {
             print!("{}", source.toml());
             Ok(0)
         }
-        ProfileCommand::Generate(args) => cmd_profile_generate(args),
+        ProfileCommand::Generate(args) => cmd_profile_generate(*args),
     }
 }
 
@@ -130,16 +127,12 @@ fn cmd_profile_generate(args: GenerateArgs) -> anyhow::Result<i32> {
 
     let named = args.target.to_string_lossy();
     let target = resolve_target(&named).unwrap_or_else(|_| absolute(&args.target));
-    let profile = select_profile(args.profile.as_deref(), &target)?;
-    let resolved = resolve(
-        &profile,
-        &target,
-        args.config.as_deref(),
-        &QuickGrants::default(),
-    )?;
     let target_dir = target_dir(&target);
+    let Launch { target, policy, .. } = Launch::of(bare(target), &args.policy, None)?;
 
-    let effective = policy_with_own_storage(&resolved.policy, &target);
+    let mut effective = policy_with_own_storage(&policy, &target.program);
+    let published = &policy.network.publish_ports;
+    effective.network.bind_ports.extend(published);
     let pins = pin_destinations(&effective)?;
     let findings = reconcile::reconcile(&trace.events, &effective, &pins, &target_dir);
 
@@ -201,15 +194,17 @@ fn cmd_profile_generate(args: GenerateArgs) -> anyhow::Result<i32> {
     }
     // What this grants is the difference between the trace and the policy it was
     // reconciled against, so on its own it is not a policy that runs anything.
-    if args.config.is_some() || args.profile.is_some() {
-        let base = match (&args.config, &args.profile) {
-            (Some(config), _) => format!("-c {}", config.display()),
-            (_, Some(profile)) => format!("-p {profile}"),
-            _ => unreachable!("one of the two is set"),
-        };
+    let base: Vec<_> = args
+        .policy
+        .words()
+        .iter()
+        .map(|word| crate::strings::shell_quoted(word))
+        .collect();
+    if !base.is_empty() {
+        let base = base.join(" ");
         println!("# Grants what `{base}` did not. Use it alongside that, not instead of it.");
     }
-    if !resolved.policy.env.set.is_empty() {
+    if !policy.env.set.is_empty() {
         println!(
             "# The environment is not generated: `[env]` settings such as PATH are not \
              accesses, so nothing in a trace can imply them. Carry them over yourself."
@@ -227,7 +222,7 @@ fn cmd_profile_generate(args: GenerateArgs) -> anyhow::Result<i32> {
     print!("{profile}");
     match trace.usage.as_ref() {
         None => println!("# Resource peaks: recorded before peaks were measured."),
-        Some(usage) => match reconcile::suggest_resources(usage, &resolved.policy.resources) {
+        Some(usage) => match reconcile::suggest_resources(usage, &policy.resources) {
             Some(block) => print!("{block}"),
             // Nothing to suggest: the recorded reasons say what was lost.
             None => {

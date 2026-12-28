@@ -783,6 +783,10 @@ fn refused_secret_key(layer: &Layer, key: &str, what: &str) -> ConfigError {
     }
 }
 
+/// The `egress = "allow" | "deny"` choice, when the layer set one, and the
+/// layer's parsed allowances. An `egress_allow` entry without a port is
+/// rejected rather than dropped: silently ignoring the rule would resolve
+/// "allow this destination" into a full deny.
 fn build_egress(
     network: &RawNetwork,
     path: &Path,

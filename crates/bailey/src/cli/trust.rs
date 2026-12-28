@@ -85,27 +85,6 @@ pub(crate) fn cmd_untrust(path: &Path) -> anyhow::Result<i32> {
     Ok(0)
 }
 
-/// Report every discovered config that was found but did not apply.
-///
-/// A run proceeds with the narrower policy rather than failing, so this report
-/// is the only thing that connects "the program cannot read its own directory"
-/// to the file that would have granted it.
-pub(crate) fn report_untrusted(target: &Path, explicit: Option<&Path>) {
-    for source in config::sources(target, explicit) {
-        let Some(rejected) = &source.rejected else {
-            continue;
-        };
-        eprintln!(
-            "bailey: not applying `{}`: {}",
-            source.path.display(),
-            rejected.reason()
-        );
-        if let Some(remedy) = rejected.remedy(&source.path) {
-            eprintln!("bailey:   {remedy}");
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

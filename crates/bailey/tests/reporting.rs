@@ -283,6 +283,29 @@ fn a_flag_override_is_reported_as_the_flag() {
     );
 }
 
+/// A flag counts before the policy is checked for contradictions, so it can
+/// replace the setting of a file that would be refused.
+#[test]
+fn a_flag_resolves_a_contradiction_of_a_file() {
+    let config = "[network]\negress = \"allow\"\nmode = \"host\"\ndns = \"deny\"\n";
+    let (output, _) = run_with_config(config, &[], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("a DNS denial needs"), "{stderr}");
+
+    if !bailey::backend::isolation::available()
+        || ["pasta", "nft"]
+            .iter()
+            .any(|helper| bailey::cli::resolve_helper(helper).is_err())
+    {
+        return;
+    }
+    let (output, _) = run_with_config(config, &["--proxy-net"], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("network namespace (private)"), "{stderr}");
+}
+
 /// The destination rules a private run enforces are in the summary and in the
 /// JSON: each allow rule with the addresses its hostname resolved to, each
 /// deny rule, and whether DNS is answered.

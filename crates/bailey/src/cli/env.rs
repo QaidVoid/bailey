@@ -3,7 +3,7 @@
 use clap::Subcommand;
 
 use crate::cli::end_with_the_reader;
-use crate::cli::flags::{NetworkArgs, QuickGrants};
+use crate::cli::flags::PolicyArgs;
 use crate::environment;
 use crate::launch::helpers::resolve_helper;
 
@@ -15,20 +15,22 @@ pub(crate) struct EnvArgs {
 
 #[derive(Debug, Subcommand)]
 enum EnvCommand {
-    /// Create an environment for the current directory.
+    /// Create an environment for the current directory. Its base is the
+    /// untrusted floor, unless a profile is named.
     Create {
         /// What to call it.
         name: String,
         #[command(flatten)]
-        choices: EnvChoices,
+        choices: PolicyArgs,
     },
-    /// Change what an environment is started with. The grants and network
-    /// flags given here replace all it had; the profile stays unless named.
+    /// Change what an environment is started with. The config file, grants and
+    /// network flags given here replace all it had. The profile stays unless
+    /// named.
     Update {
         /// The environment to change, which must be stopped.
         name: String,
         #[command(flatten)]
-        choices: EnvChoices,
+        choices: PolicyArgs,
     },
     /// Run a command in an environment, or a shell, starting it if needed.
     #[command(visible_alias = "exec")]
@@ -76,27 +78,6 @@ enum EnvCommand {
     },
 }
 
-/// What an environment is started with, beside the config files.
-#[derive(Debug, clap::Args)]
-struct EnvChoices {
-    /// Profile to use as the base. Defaults to the untrusted floor.
-    #[arg(short, long)]
-    profile: Option<String>,
-    #[command(flatten)]
-    quick_grants: QuickGrants,
-    #[command(flatten)]
-    network: NetworkArgs,
-}
-
-impl EnvChoices {
-    fn flags(self) -> anyhow::Result<environment::Flags> {
-        Ok(environment::Flags {
-            grants: self.quick_grants.layer()?,
-            network: self.network,
-        })
-    }
-}
-
 pub(crate) fn cmd_env(args: EnvArgs) -> anyhow::Result<i32> {
     environment::refuse_caller()?;
     if matches!(args.command, EnvCommand::List | EnvCommand::Diff { .. }) {
@@ -105,11 +86,11 @@ pub(crate) fn cmd_env(args: EnvArgs) -> anyhow::Result<i32> {
     match args.command {
         EnvCommand::Create { name, mut choices } => {
             let profile = choices.profile.take();
-            environment::create(&name, profile.as_deref(), choices.flags()?)?;
+            environment::create(&name, profile.as_deref(), environment::Flags::of(choices)?)?;
         }
         EnvCommand::Update { name, mut choices } => {
             let profile = choices.profile.take();
-            environment::update(&name, profile, choices.flags()?)?;
+            environment::update(&name, profile, environment::Flags::of(choices)?)?;
         }
         EnvCommand::Enter {
             name,

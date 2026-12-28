@@ -119,6 +119,17 @@ pub fn resolve_with_bases(
     explicit: Option<&Path>,
     overrides: &[(&str, &str)],
 ) -> Result<Resolved, ConfigError> {
+    resolve_layers(bases, target, &discover(target, explicit), overrides)
+}
+
+/// Resolve `bases`, the files of `sources` and `overrides`, each above the one
+/// before it.
+pub(crate) fn resolve_layers(
+    bases: &[(&str, &str, Origin)],
+    target: &Path,
+    sources: &[Source],
+    overrides: &[(&str, &str)],
+) -> Result<Resolved, ConfigError> {
     let base_dir = target_dir(target);
     let mut layers = Vec::new();
     for (label, text, origin) in bases {
@@ -131,11 +142,8 @@ pub fn resolve_with_bases(
             *origin,
         )?);
     }
-    for source in discover(target, explicit) {
-        if !source.applies() {
-            continue;
-        }
-        layers.push(load_verified_layer(&source)?);
+    for source in sources.iter().filter(|source| source.applies()) {
+        layers.push(load_verified_layer(source)?);
     }
     for (label, text) in overrides {
         layers.push(parse_layer(label, text, &base_dir, Origin::Explicit)?);
@@ -215,5 +223,10 @@ impl Source {
     /// Whether this layer contributes to the resolved policy.
     pub fn applies(&self) -> bool {
         self.rejected.is_none()
+    }
+
+    /// Have the layer be `text`, whatever its file holds now.
+    pub(crate) fn recorded(&mut self, text: &str) {
+        self.verified = Some(text.as_bytes().to_vec());
     }
 }

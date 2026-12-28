@@ -1,0 +1,69 @@
+//! The start of a run, and the wait for its end.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::backend::enforce::{EnforceBackend, Outcome, Summary};
+use crate::hooks::Lifecycle;
+use crate::launch::Launch;
+use crate::launch::network::{Prepared, prepare_network, proxy_guard_limit};
+use crate::registry::Claim;
+
+/// How a run is started, beside what its policy says.
+#[derive(Debug, Default)]
+pub(crate) struct Options {
+    pub no_isolate: bool,
+    pub summary: Summary,
+    pub verbose: bool,
+    pub timeout: Option<Duration>,
+    /// Writable paths granted on the caller's behalf.
+    pub implicit_write: Vec<PathBuf>,
+    pub claim: Option<Arc<Claim>>,
+}
+
+/// How a run ended.
+pub(crate) enum Ended {
+    /// The process that made the network of the run saw it end, and reports it.
+    /// This one only passes the status on.
+    Elsewhere(i32),
+    Here(Outcome),
+}
+
+impl Ended {
+    /// The status bailey exits with.
+    pub(crate) fn code(&self) -> i32 {
+        match self {
+            Self::Elsewhere(code) => *code,
+            Self::Here(outcome) => outcome.code(),
+        }
+    }
+}
+
+/// Start `launch` as `options` say, and wait for it to end.
+pub(crate) fn start(launch: &mut Launch, options: Options) -> anyhow::Result<Ended> {
+    let announce = matches!(options.summary, Summary::Text | Summary::Established);
+    let hooks = Lifecycle::of(&launch.hooks)?;
+    let prepared = prepare_network(
+        &mut launch.policy,
+        proxy_guard_limit(options.no_isolate),
+        announce,
+        &hooks,
+    )?;
+    let ground = match prepared {
+        Prepared::Elsewhere(code) => return Ok(Ended::Elsewhere(code)),
+        Prepared::Here(ground) => ground,
+    };
+    let backend = EnforceBackend {
+        isolate: !options.no_isolate,
+        summary: options.summary,
+        verbose: options.verbose,
+        timeout: options.timeout,
+        implicit_write: options.implicit_write,
+        claim: options.claim,
+        ..ground.backend
+    };
+    let outcome = backend.spawn(&launch.policy, &launch.target)?.wait()?;
+    hooks.exited(outcome.exit.code);
+    Ok(Ended::Here(outcome))
+}

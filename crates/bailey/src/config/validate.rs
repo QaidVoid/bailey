@@ -116,7 +116,7 @@ pub(super) fn finalize(mut acc: Accumulator) -> Result<Resolved, ConfigError> {
 
     let network = {
         let mode = acc.mode.as_ref().map(|(mode, _)| *mode).unwrap_or_default();
-        refuse_unenforceable_network_rules(&acc, mode)?;
+        refuse_unenforceable_network_rules(&acc)?;
         NetworkPolicy {
             egress: if !acc.egress_rules.is_empty() {
                 Egress::Allow(
@@ -194,13 +194,11 @@ pub(super) fn finalize(mut acc: Accumulator) -> Result<Resolved, ConfigError> {
 /// that means something else. Where the resolved mode is `host`, such a rule
 /// is refused, naming the layer that set it. Under `auto` or `private` the
 /// namespace decision makes the private namespace required instead.
-fn refuse_unenforceable_network_rules(
-    acc: &Accumulator,
-    mode: crate::policy::NetworkMode,
-) -> Result<(), ConfigError> {
-    if mode != crate::policy::NetworkMode::Host {
+fn refuse_unenforceable_network_rules(acc: &Accumulator) -> Result<(), ConfigError> {
+    let Some((crate::policy::NetworkMode::Host, chosen)) = &acc.mode else {
         return Ok(());
-    }
+    };
+    let chosen = chosen.display();
     for (rule, layer) in &acc.egress_rules {
         if !rule.host.is_any() || rule.protocol == crate::policy::Protocol::Udp {
             let what = if rule.host.is_any() {
@@ -211,8 +209,8 @@ fn refuse_unenforceable_network_rules(
             return Err(ConfigError::Invalid {
                 path: layer.clone(),
                 reason: format!(
-                    "{what} needs the private network namespace, which \
-                     `mode = \"host\"` does not provide; drop `mode = \"host\"` \
+                    "{what} needs the private network namespace, which the host \
+                     mode set by {chosen} does not provide; drop the host mode, \
                      or set the rule's host to `*` with protocol `tcp`"
                 ),
             });
@@ -223,7 +221,8 @@ fn refuse_unenforceable_network_rules(
             path: layer.clone(),
             reason: format!(
                 "an egress_deny entry for host `{}` needs the private \
-                 network namespace, which `mode = \"host\"` does not provide",
+                 network namespace, which the host mode set by {chosen} does \
+                 not provide",
                 rule.host
             ),
         });
@@ -231,9 +230,10 @@ fn refuse_unenforceable_network_rules(
     if let Some((crate::policy::DnsSetting::Deny, layer)) = &acc.dns {
         return Err(ConfigError::Invalid {
             path: layer.clone(),
-            reason: "a DNS denial needs the private network namespace, which \
-                     `mode = \"host\"` does not provide"
-                .to_owned(),
+            reason: format!(
+                "a DNS denial needs the private network namespace, which the \
+                 host mode set by {chosen} does not provide"
+            ),
         });
     }
     Ok(())

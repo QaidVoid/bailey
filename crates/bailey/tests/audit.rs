@@ -1251,3 +1251,53 @@ fn a_trace_that_cannot_be_written_is_refused_before_the_run() {
         assert!(stderr.contains(trace.to_str().unwrap()), "{stderr}");
     }
 }
+
+fn flags_of_a_run_taken(observer: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let output = audit_in(
+        Some(dir.path()),
+        &[
+            "audit",
+            "--observer",
+            observer,
+            "--proxy-net",
+            "--publish-port",
+            "3800",
+            "--allow-net",
+            "443",
+            "/bin/true",
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("flag --proxy-net is not applied"),
+        "{stderr}"
+    );
+}
+
+/// `audit` in place of `run` takes the same flags, and names the ones it cannot
+/// honour.
+#[test]
+fn an_audit_takes_the_flags_of_a_run() {
+    for observer in observers() {
+        flags_of_a_run_taken(observer);
+    }
+}
+
+/// An audit has no copy of the project to work on, so it refuses to be asked
+/// for one instead of writing the real directory.
+#[test]
+fn an_audit_refuses_an_overlay() {
+    let dir = tempfile::tempdir().unwrap();
+    let made = dir.path().join("made");
+    let made = made.to_str().unwrap();
+    let output = audit_in(
+        Some(dir.path()),
+        &["audit", "--dry-run", "/usr/bin/env", "touch", made],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("needs isolation"), "{stderr}");
+    assert!(!Path::new(made).exists());
+}
