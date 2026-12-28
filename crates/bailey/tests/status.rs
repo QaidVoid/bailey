@@ -13,9 +13,11 @@ use std::process::{Command, Output, Stdio};
 use serde_json::Value;
 
 fn bailey(dir: &Path) -> Command {
+    let path = std::env::var("PATH").unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_bailey"));
     command
         .current_dir(dir)
+        .env("PATH", format!("{path}:{}", dir.join("bin").display()))
         .env("HOME", dir)
         .env("XDG_CONFIG_HOME", dir.join("config"))
         .env("XDG_DATA_HOME", dir.join("data"))
@@ -55,6 +57,8 @@ fn the_failures_of_bailey_have_statuses_of_their_own() {
     fs::write(dir.path().join("broken.toml"), "[filesystem\n").unwrap();
     fs::write(dir.path().join("text"), "words\n").unwrap();
     fs::write(dir.path().join("orphan"), "#!/no/such/interpreter\n").unwrap();
+    fs::create_dir(dir.path().join("bin")).unwrap();
+    fs::write(dir.path().join("bin/plain"), "words\n").unwrap();
     let executable = fs::Permissions::from_mode(0o755);
     fs::set_permissions(dir.path().join("orphan"), executable).unwrap();
     for start in starts() {
@@ -65,6 +69,9 @@ fn the_failures_of_bailey_have_statuses_of_their_own() {
             (&["no-such-program"], 127),
             (&["./no-such-program"], 127),
             (&["./text"], 126),
+            (&["plain"], 126),
+            (&["/dev/null"], 126),
+            (&["./text/below"], 127),
             (&["./orphan"], 126),
             (&["/usr"], 126),
             (&["/bin/sh", "-c", "exit 1"], 1),

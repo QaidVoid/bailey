@@ -1,6 +1,7 @@
 //! The program to start, and the policy it is started under.
 
 use std::ffi::{OsStr, OsString};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::backend::Target;
@@ -69,18 +70,24 @@ pub(crate) fn resolve_target(name: &OsStr) -> anyhow::Result<PathBuf> {
     let shown = name.display();
     let unusable = |status, reason| Unusable { reason, status };
     let found = if name.as_encoded_bytes().contains(&b'/') {
-        let path = Path::new(name);
-        if path.is_dir() {
-            let reason = format!("`{shown}` is a directory");
-            return Err(unusable(NOT_EXECUTED, reason).into());
-        }
-        path.is_file()
-            .then(|| absolute(path))
-            .ok_or_else(|| unusable(NOT_FOUND, format!("`{shown}` does not exist")))?
+        absolute(Path::new(name))
     } else {
         on_path(name)
             .ok_or_else(|| unusable(NOT_FOUND, format!("`{shown}` was not found on PATH")))?
     };
+    let kind = match std::fs::metadata(&found) {
+        Ok(meta) if meta.is_file() => None,
+        Ok(meta) if meta.is_dir() => Some("is a directory".to_owned()),
+        Ok(_) => Some("is not a file".to_owned()),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            let reason = format!("`{shown}` does not exist");
+            return Err(unusable(NOT_FOUND, reason).into());
+        }
+        Err(error) => Some(format!("cannot be read: {error}")),
+    };
+    if let Some(kind) = kind {
+        return Err(unusable(NOT_EXECUTED, format!("`{shown}` {kind}")).into());
+    }
     if found.to_str().is_none() {
         let reason = format!("the path `{}` is not valid UTF-8", found.display());
         return Err(unusable(NOT_EXECUTED, reason).into());
@@ -88,11 +95,14 @@ pub(crate) fn resolve_target(name: &OsStr) -> anyhow::Result<PathBuf> {
     Ok(found)
 }
 
+/// The first program called `name` on `PATH`, or else the first file, which is
+/// then refused for what it is.
 fn on_path(name: &OsStr) -> Option<PathBuf> {
     let paths = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&paths)
-        .map(|dir| dir.join(name))
+    let places = || std::env::split_paths(&paths).map(|dir| dir.join(name));
+    places()
         .find(|candidate| is_executable(candidate))
+        .or_else(|| places().find(|candidate| candidate.is_file()))
 }
 
 fn is_executable(path: &Path) -> bool {
