@@ -595,8 +595,8 @@ on this host. Set it well above the largest reservation the target's runtime
 makes.
 
 `disk` has no effect on a run without a [workspace overlay](#workspace). The
-overlay of a run keeps changes in memory, and a `memory` limit counts them, so a large
-`disk` needs a `memory` to match. Zero is refused.
+overlay of a run keeps changes in memory by default, and a `memory` limit counts them, so
+a large `disk` needs a `memory` to match. With `storage = "disk"` it does not. Zero is refused.
 
 ## `[workspace]`
 
@@ -604,6 +604,7 @@ overlay of a run keeps changes in memory, and a `memory` limit counts them, so a
 | --- | --- | --- |
 | `overlay` | path | Work on this directory copy-on-write |
 | `on_exit` | string | What becomes of the changes: `ask` (default), `commit`, `discard` or `keep` |
+| `storage` | string | Where the changes are until then: `memory` (default) or [`disk`](/guide/workspace#a-layer-on-the-disk) |
 
 ```toml
 [workspace]

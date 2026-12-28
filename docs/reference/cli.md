@@ -285,8 +285,8 @@ as `bailey env stop` would. It cannot be sent a signal.
 bailey changes list
 bailey changes show [ID]
 bailey changes diff [ID]
-bailey changes commit [ID]
-bailey changes discard [ID]
+bailey changes commit [--except <PATH>] [--theirs <PATH>] [ID] [-- <PATH>...]
+bailey changes discard [--except <PATH>] [ID] [-- <PATH>...]
 ```
 
 Works on the layers that runs with a
@@ -300,12 +300,21 @@ Works on the layers that runs with a
 | `commit` | Write it to the project and drop it. Refused, with nothing written, where a path it touches changed in the project too |
 | `discard` | Delete it |
 
+Paths after `--` select what is at or beneath them, and the rest stays in the layer.
+
+| Option | Description |
+| --- | --- |
+| `--except <PATH>` | Leave out what is at or beneath this path. Repeatable |
+| `--theirs <PATH>` | Take the layer's version of this path although the project changed there too. What the project had is kept, and the command says where. Repeatable |
+
 `ID` is a name from `list`. Without it, the newest layer made from the current
 directory is used. When there is none, the layers are listed and the command
 fails.
 
 A layer listed as `partial` is one whose commit began and did not complete. It
-can be shown, compared and discarded, and it cannot be committed.
+can be shown, compared and discarded, and it cannot be committed. One listed as
+`interrupted` was [on the disk](/guide/workspace#a-layer-on-the-disk) when its bailey was
+killed, and is settled like any other.
 
 ## `bailey env`
 
@@ -315,8 +324,8 @@ bailey env update [OPTIONS] [NAME]
 bailey env enter [--quiet] [NAME] [-- <COMMAND>...]
 bailey env list
 bailey env diff [NAME]
-bailey env apply [NAME]
-bailey env reset [NAME]
+bailey env apply [--except <PATH>] [--theirs <PATH>] [NAME] [-- <PATH>...]
+bailey env reset [--except <PATH>] [NAME] [-- <PATH>...]
 bailey env stop [NAME]
 bailey env remove [--force] <NAME>
 ```
@@ -339,6 +348,9 @@ which programs may build sandboxes of their own.
 Without a name, `create` uses the name of the directory. The other commands use the
 environment of the current directory or of the nearest one above it, and fail with a
 list if there are several. `remove` always needs a name.
+
+`apply` and `reset` take the paths and options of [`bailey changes`](#bailey-changes), and
+what is not selected stays pending.
 
 `update`, `apply`, `reset` and `remove` need the environment stopped. A name holds
 letters, digits, dots, dashes and underscores.

@@ -43,7 +43,8 @@ disk = "4GiB"
 
 The project is at its usual path, readable and writable. Files the target does
 not touch are read from the real directory. What it writes, deletes or changes
-the mode of goes to a layer above, in memory.
+the mode of goes to a layer above, in memory unless you choose
+[the disk](#a-layer-on-the-disk).
 
 The overlay brings a read and write grant on its directory, so the policy needs
 none. If the policy grants the directory, or one above it, for reading only,
@@ -75,9 +76,28 @@ A few things differ from a plain directory:
 fails with "No space left on device". Changing one byte of a file copies the
 whole file into the layer.
 
-The layer is memory. Where `memory` can be enforced, it counts what the layer
+The layer is memory by default. Where `memory` can be enforced, it counts what the layer
 holds, so set both when you raise the cap. Without that limit, the cap is what
 bounds the memory.
+
+### A layer on the disk
+
+For a build that is larger than your memory, or a run you would hate to lose, keep the
+layer on the disk:
+
+```toml
+[workspace]
+overlay = "."
+storage = "disk"
+```
+
+The cap is then 20 GiB by default, and it is soft. An unprivileged program cannot be
+given a quota, so bailey measures the layer about once a second and ends a run that is
+over. Its changes are kept.
+
+Such a layer outlives a bailey that was killed. Once everything in the run has ended,
+`bailey changes list` shows it as `interrupted`, and you review and commit it like any
+other.
 
 ## When the run ends
 
@@ -140,7 +160,8 @@ If the changes cannot be committed as asked, they are kept and bailey exits with
 
 ::: warning The layer lives as long as bailey does
 Changes are in memory until the run ends. If bailey itself is killed with
-`SIGKILL`, they are gone and the project is untouched. Ctrl-C, `SIGTERM` and a
+`SIGKILL`, they are gone and the project is untouched, unless the layer is
+[on the disk](#a-layer-on-the-disk). Ctrl-C, `SIGTERM` and a
 `--timeout` end the target, and its changes are kept.
 :::
 
@@ -157,6 +178,19 @@ bailey changes discard
 Each takes the name of a layer, as `list` prints it. Without one, it uses the
 newest layer made from the directory you are in.
 
+`commit` and `discard` also take a part of a layer. Name the paths after `--`, or leave
+some out with `--except`. A path means what it does to other commands, from the
+directory you are in. What you did not select stays in the layer:
+
+```sh
+bailey changes commit -- src docs/api.md
+bailey changes commit --except Cargo.lock
+bailey changes discard -- Cargo.lock
+```
+
+A new directory above a selected file is made with it. Where the target replaced or
+deleted a whole directory, that is one change, and it is selected by its own name.
+
 Kept layers are in `$XDG_STATE_HOME/bailey/changes`, or
 `~/.local/state/bailey/changes`, readable by you alone. An isolated run cannot
 reach them, whatever it is granted, unless its policy sets `self_fuse`.
@@ -170,14 +204,30 @@ the run started, naming each. Files the target did not touch do not matter.
 ```
 bailey: the changes to /home/you/projects/thing were not committed, because it changed too:
   src/main.rs: changed in the project too
+add `--theirs src/main.rs` to take the layer's version of it, or `--except src/main.rs` to leave it for later
 ```
+
+So take everything else first, and then look at the one that is left:
+
+```sh
+bailey changes commit --except src/main.rs
+bailey changes diff
+```
+
+Where the layer's version is the better one, take it. The version it replaces is kept,
+and the command says where, until the next time something is replaced in this project:
+
+```sh
+bailey changes commit --theirs src/main.rs
+```
+
+Where yours is, `bailey changes discard` drops the rest. When you want some of both, the
+layer's files are in `files/` of the directory that `bailey changes show` names, for your
+merge tool.
 
 A file the target moved to another name reads as one that was there before, so a
 commit is also refused when that name is free and you changed its directory
 during the run.
-
-The layer stays, so you can compare it with `bailey changes diff` and take what
-you want by hand.
 
 A commit replaces each file in one step, but not all of them together. If it
 stops part way, on a full disk for example, it says what was and was not written,
@@ -186,7 +236,8 @@ can still be compared and discarded.
 
 ## What it needs
 
-Linux 6.6 or later, and [namespace isolation](/guide/isolation). `bailey doctor`
+Linux 6.6 or later, or 5.15 with a layer [on the disk](#a-layer-on-the-disk), and
+[namespace isolation](/guide/isolation). `bailey doctor`
 says whether this host can do it. Where it cannot, a run that names an overlay is
 refused rather than let loose on your files. So is a run whose policy could reach
 the project by another way: a second grant that shows it at another path, a

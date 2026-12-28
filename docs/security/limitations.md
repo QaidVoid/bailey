@@ -245,11 +245,15 @@ The overlay covers a path. A writable bind mount of the project elsewhere on the
 host, granted by that other path, reaches the real files, and so does a hard link
 to one of them. A second path through the policy itself is refused.
 
-### The layer is memory, and ends with bailey
+### A layer in memory ends with bailey
 
 Without an enforced `memory` limit, `disk` is all that bounds what the layer
 takes. If bailey is killed with SIGKILL before the run ends, the changes are
 lost. The project is untouched by that.
+
+With `storage = "disk"` the changes survive, and the cap is soft: bailey measures and ends
+a run that is over, so the layer may hold more for a moment. A filesystem that is slow to
+account for what was written makes that moment longer.
 
 The overlay is mounted on the project's directory. If you move or remove that
 directory during the run, the overlay goes with it, and with a writable grant on

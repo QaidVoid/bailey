@@ -100,18 +100,31 @@ to start instead, and names the rule:
 
 `bailey env diff` works at any time. `bailey env apply` needs the environment
 stopped. It checks everything first and writes nothing if you changed a path that
-the agent changed too. Afterwards the layer is empty, and the home is untouched. While
-the layer is empty, each start takes the project as it is, so your own commits in
-between are no conflict.
+the agent changed too. Afterwards the layer is empty, and the home is untouched.
+
+Only an edit that the agent did not see is a conflict. bailey notes for each path in which
+period, from a start of the environment to its stop, the agent first changed it. What you
+changed before that period is what the agent worked on, so your own commits between two
+sessions are no conflict.
+
+Name paths after `--` to take a part, or leave some out. The rest stays pending:
+
+```sh
+bailey env apply -- src docs/api.md
+bailey env apply --except Cargo.lock
+bailey env reset -- Cargo.lock
+```
+
+[A conflict](/guide/workspace#what-a-commit-checks) is settled with the same options as one
+of a kept layer. `--theirs` takes the agent's version and keeps yours beside, and `reset`
+drops the agent's.
 
 Read the diff with the care a patch from a stranger deserves. A changed `mise.toml`,
 `.envrc` or hook of git runs with your authority once it is in the project, without you
 starting it. `diff` and `apply` name
 [such files](/guide/workspace#files-that-run-by-themselves) first.
 
-`bailey env reset` drops the project changes and keeps the home. When both sides
-changed a file, enter the environment and copy the agent's version to its home,
-where a reset leaves it alone, then reset. An apply that stopped part way may have
+`bailey env reset` drops the project changes and keeps the home. An apply that stopped part way may have
 written some of the changes to the project already, and a reset does not undo
 those.
 
