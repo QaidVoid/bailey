@@ -155,14 +155,15 @@ impl<'a> Lifecycle<'a> {
 
     pub(crate) fn begin(&self) -> anyhow::Result<()> {
         self.leave_signals()?;
-        self.hooks.run_pre_launch()?;
+        let ran = self.hooks.run_pre_launch();
         signals::none_arrived()?;
+        ran?;
         self.owner.set(Some(std::process::id()));
         if !self.mounts.is_empty() {
             fuse::sweep_stale();
-            let mounted = FuseGuard::mount(&self.mounts, self.run_dir.clone())?;
-            self.mounted.replace(mounted);
+            let mounted = FuseGuard::mount(&self.mounts, self.run_dir.clone());
             signals::none_arrived()?;
+            self.mounted.replace(mounted?);
         }
         Ok(())
     }

@@ -34,7 +34,9 @@ target, waits for it to end, and then runs the hooks. See
 [signals](/guide/scripts#signals).
 
 A signal that arrives while a `post_exit` hook runs is passed on to that hook, so one
-that hangs can be ended.
+that hangs can be ended. It goes to the shell that runs the hook, and most shells do not
+pass it on. Write `exec` before a command that may take long, as in
+`exec ./upload-results`, so that the signal reaches the command itself.
 
 A failing `post_exit` hook does not change the run's exit status; the failure is
 reported and the target's status is still propagated.

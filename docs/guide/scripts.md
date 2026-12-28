@@ -71,7 +71,8 @@ cases bailey stays until the program has ended. It then removes the mounts, sett
 workspace, runs the `post_exit` hooks, and exits with the program's status.
 
 While a `pre_launch` hook or a mount command runs, the signal goes to that command. The
-run is then refused, and the program is not started.
+run is then refused, and the program is not started. What the command's shell started may
+[need `exec`](/guide/hooks#post_exit) to be ended with it.
 
 A program may ignore these signals, and bailey then keeps waiting. Use `--timeout`, or
 [`bailey kill`](/reference/cli#bailey-kill) with the name of the run, to end it for

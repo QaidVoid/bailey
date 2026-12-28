@@ -280,8 +280,21 @@ fn a_signal_during_a_hook_keeps_the_target_from_starting() {
     let config = config.replace("pre_launch = [", hook);
     fs::write(hanging.path("bailey.toml"), config).unwrap();
     let began = Instant::now();
-    assert_eq!(hanging.run(&["/bin/true"]).status.code(), Some(125));
+    let output = hanging.run(&["/bin/true"]);
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(125), "{said}");
+    assert!(said.contains("SIGTERM ended the run"), "{said}");
     assert!(began.elapsed() < Duration::from_secs(15));
+
+    let mounting = Fixture::new(
+        "",
+        "[[fuse]]\nmount = 'kill -TERM $PPID; exec sleep 20'\nat = \"/mnt/second\"\n",
+    );
+    let output = mounting.run(&["/bin/true"]);
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(125), "{said}");
+    assert!(said.contains("SIGTERM ended the run"), "{said}");
+    mounting.undone(125, &output);
 
     let run = Fixture::new("", "");
     let config = fs::read_to_string(run.path("bailey.toml")).unwrap();
