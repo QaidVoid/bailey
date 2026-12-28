@@ -1,6 +1,6 @@
 //! How a policy becomes the mounts of a reconstructed root.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::backend::enforce::staging::{staging_dir, sweep_stale_staging};
@@ -366,6 +366,11 @@ pub(super) fn build_isolation_plan(
     read_only.dedup_by(|a, b| a.visible == b.visible);
     let writable = writable_beneath(policy, &islands, &read_only);
 
+    let mounted = binds.iter().chain(&overlay).map(|bind| bind.at.clone());
+    let kept = conceal.iter().map(|cover| &cover.path);
+    let kept = kept.chain(read_only.iter().map(|entry| &entry.visible));
+    let held = held_in_place(policy, implicit_write, &mounted.collect(), kept);
+
     // The interception bundle: bound read-only over every
     // system trust path the reconstructed root carries, and the host's own
     // bundle added as a bind of its own when the root carries none, so
@@ -424,6 +429,7 @@ pub(super) fn build_isolation_plan(
         conceal,
         read_only,
         writable,
+        held,
         network: mode == NetworkMode::Isolated,
         home: world
             .home_host
@@ -580,6 +586,33 @@ fn writable_beneath(policy: &Policy, islands: &[ReadOnly], read_only: &[ReadOnly
     writable.sort();
     writable.dedup();
     writable
+}
+
+/// The directories above `kept` that the target could rename, since they lie in
+/// one it can write. What is `mounted` cannot be renamed.
+fn held_in_place<'a>(
+    policy: &Policy,
+    implicit: &[PathBuf],
+    mounted: &BTreeSet<PathBuf>,
+    kept: impl Iterator<Item = &'a PathBuf>,
+) -> Vec<PathBuf> {
+    let rules = policy.filesystem.iter();
+    let rules = rules.filter(|rule| rule.access.contains(policy::Access::WRITE));
+    let writable: Vec<PathBuf> = rules
+        .map(|rule| rule.visible().clone())
+        .chain(implicit.iter().map(|path| to_visible_path(policy, path)))
+        .collect();
+    let is_movable = |dir: &Path| {
+        let above = dir.parent();
+        above.is_some_and(|above| writable.iter().any(|root| above.starts_with(root)))
+            && !mounted.contains(dir)
+    };
+    let held: BTreeSet<PathBuf> = kept
+        .flat_map(|path| path.ancestors().skip(1))
+        .filter(|dir| is_movable(dir))
+        .map(Path::to_path_buf)
+        .collect();
+    held.into_iter().collect()
 }
 
 /// Read-only grants that no writable grant overlaps, so the path is read-only

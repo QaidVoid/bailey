@@ -116,6 +116,9 @@ pub struct IsolationPlan {
     pub read_only: Vec<ReadOnly>,
     /// Paths beneath those that stay writable, as the target sees them.
     pub writable: Vec<PathBuf>,
+    /// Directories that lead to a covered or read-only path, which the target
+    /// must not move away to put another in the place.
+    pub held: Vec<PathBuf>,
     /// Whether to also take the target out of the host's network namespace.
     pub network: bool,
     /// The private home: where it lives on the host, and where it appears
@@ -917,6 +920,7 @@ fn setup_root(plan: &IsolationPlan, handoff: RawFd) -> io::Result<()> {
             ));
         }
     }
+    keep_mounts(&new_root, &plan.held)?;
     keep_mounts(&new_root, &plan.writable)?;
     remount_read_only(&new_root, &plan.read_only)?;
 
@@ -1097,8 +1101,8 @@ fn mount_tmpfs(target: &Path, size_bytes: u64, mode: &str) -> io::Result<()> {
 }
 
 /// Give each path a mount of its own, which a read-only remount of a directory
-/// above it leaves alone. A link has none: what it leads to is granted, or not,
-/// by its own path.
+/// above it leaves alone, and which cannot be renamed. A link has none: what it
+/// leads to is granted, or not, by its own path.
 fn keep_mounts(new_root: &Path, paths: &[PathBuf]) -> io::Result<()> {
     for path in paths {
         let named = path.strip_prefix("/").unwrap_or(path);

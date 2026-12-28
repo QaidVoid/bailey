@@ -257,6 +257,45 @@ fn landlock_still_denies_writes_under_isolation() {
 }
 
 #[test]
+fn the_directories_above_a_kept_path_stay_in_place() {
+    if !isolation_active() {
+        common::skip("isolation unavailable on this host");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    for (name, text) in [("a/b/kept/file", "original"), ("c/d/denied", "original")] {
+        fs::create_dir_all(work.join(name).parent().unwrap()).unwrap();
+        fs::write(work.join(name), text).unwrap();
+    }
+    let config = dir.path().join("bailey.toml");
+    fs::write(
+        &config,
+        format!(
+            "[filesystem]\nread = [\"{0}\"]\nwrite = [\"{0}\"]\n\
+             read_only = [\"{0}/a/b/kept\"]\ndeny = [\"{0}/c/d/denied\"]\n",
+            work.display()
+        ),
+    )
+    .unwrap();
+    let script = "for it in a a/b a/b/kept c c/d c/d/denied; do mv $it moved && echo moved $it; done; \
+                  echo x > a/new && mv a/new a/b/new && echo written";
+    let output = Command::new(bailey())
+        .args(["run", "-c"])
+        .arg(&config)
+        .args(["/bin/sh", "-c", script])
+        .current_dir(&work)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.stdout, b"written\n", "{said}");
+    for name in ["a/b/kept/file", "c/d/denied"] {
+        assert_eq!(fs::read_to_string(work.join(name)).unwrap(), "original");
+    }
+    assert_eq!(fs::read_to_string(work.join("a/b/new")).unwrap(), "x\n");
+}
+
+#[test]
 fn a_read_only_island_survives_inside_a_writable_grant() {
     if !isolation_active() {
         common::skip("isolation unavailable on this host");

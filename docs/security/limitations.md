@@ -404,6 +404,13 @@ trusted config is therefore more than a policy: it is also the commands it
 names, run unconfined as the user. Trusting a config that sets hooks is
 trusting whoever can write it to run programs as you.
 
+### What is kept from a program stays where it is
+
+A path that is read-only or denied cannot be moved away either, nor can the directories of the
+host above it. Each of them is a mount of its own then, so moving a file across them copies it,
+and a hard link across them is refused. Where one of these paths is reached through a symbolic
+link that the target can replace, bailey warns, since a mount holds only what a link leads to.
+
 ### A passed variable is passed in full
 
 The environment is deny-by-default, but `pass` forwards a variable verbatim. If
