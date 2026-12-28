@@ -31,6 +31,10 @@ const VERSION: u32 = 1;
 /// What the name of a layer still being written starts with.
 const INCOMING: &str = ".incoming-";
 
+/// What a layer consists of.
+const RECORD: &str = "record.json";
+const FILES: &str = "files";
+
 /// The directory holding a lock for each project.
 const LOCKS: &str = "locks";
 
@@ -108,26 +112,26 @@ impl Layer {
     /// The contents of the layer's files, unless they were lost with the
     /// process that held them.
     pub(crate) fn files(&self) -> Option<File> {
-        open_directory(&self.path.join("files")).ok()
+        open_directory(&self.path.join(FILES)).ok()
     }
 
     /// Write the record again after it changed.
     pub(super) fn save(&self) -> io::Result<()> {
         let next = self.path.join("record.next");
         write_record(&next, &self.record)?;
-        publish(&next, &self.path.join("record.json"))
+        publish(&next, &self.path.join(RECORD))
     }
 
     /// Copy the contents in `from` beside the record.
     pub(super) fn add_files(&self, from: &File) -> io::Result<()> {
         let incoming = self.path.join("files.next");
         copy_files(&self.record.changes, from, &incoming)?;
-        publish(&incoming, &self.path.join("files"))
+        publish(&incoming, &self.path.join(FILES))
     }
 
     /// Have the directory `from`, which is in the store, be the contents.
     pub(super) fn move_files(&self, from: &Path) -> io::Result<()> {
-        publish(from, &self.path.join("files"))
+        publish(from, &self.path.join(FILES))
     }
 
     /// Take the changes at the paths that are `gone` out. Returns how much is
@@ -141,7 +145,7 @@ impl Layer {
         let dropped: Vec<PathBuf> = gone
             .iter()
             .filter(|path| !kept.contains(path))
-            .map(|path| self.path.join("files").join(path))
+            .map(|path| self.path.join(FILES).join(path))
             .collect();
         let counts = left.counts();
         self.record.changes = left;
@@ -288,33 +292,15 @@ fn digest(path: &Path) -> String {
 
 /// Put a layer in the store, with the contents in `files` where there are any.
 pub(super) fn add(id: &str, record: Record, files: Option<&File>) -> io::Result<Layer> {
-    put(id, record, |record, to| match files {
-        Some(files) => copy_files(&record.changes, files, to),
-        None => Ok(()),
-    })
-}
-
-/// Put a layer in the store, whose contents are the directory `files` in it.
-pub(super) fn add_moved(id: &str, record: Record, files: &Path) -> io::Result<Layer> {
-    put(id, record, |_, to| fs::rename(files, to))
-}
-
-/// Where this process prepares the layer called `id`.
-pub(super) fn incoming(root: &Path, id: &str) -> PathBuf {
-    root.join(format!("{INCOMING}{}-{id}", std::process::id()))
-}
-
-fn put(
-    id: &str,
-    record: Record,
-    fill: impl FnOnce(&Record, &Path) -> io::Result<()>,
-) -> io::Result<Layer> {
     let root = prepare()?;
     sweep(&root);
     let incoming = incoming(&root, id);
     fs::DirBuilder::new().mode(0o700).create(&incoming)?;
-    let written = write_record(&incoming.join("record.json"), &record)
-        .and_then(|()| fill(&record, &incoming.join("files")))
+    let written = write_record(&incoming.join(RECORD), &record)
+        .and_then(|()| match files {
+            Some(files) => copy_files(&record.changes, files, &incoming.join(FILES)),
+            None => Ok(()),
+        })
         .and_then(|()| {
             let path = root.join(id);
             publish(&incoming, &path)?;
@@ -331,6 +317,36 @@ fn put(
             Err(error)
         }
     }
+}
+
+/// Have the directory `dir`, which is in the store, be the layer called `id`,
+/// with what is in its directory `upper` as the contents.
+///
+/// Wherever this ends early, [`complete`] goes on.
+pub(super) fn turn_into(dir: &Path, id: &str, upper: &Path, record: &Record) -> io::Result<()> {
+    write_record(&dir.join(RECORD), record)?;
+    write_out(&File::open(dir)?)?;
+    fs::rename(upper, dir.join(FILES))?;
+    complete(dir, id).map(drop)
+}
+
+/// Do the last step of [`turn_into`], if that is all that is missing. Returns
+/// whether it was.
+pub(super) fn complete(dir: &Path, id: &str) -> io::Result<bool> {
+    if dir.join(FILES).symlink_metadata().is_err() {
+        return Ok(false);
+    }
+    let path = dir.with_file_name(id);
+    fs::rename(dir, &path)?;
+    if let Some(root) = path.parent() {
+        sync_directory(root)?;
+    }
+    Ok(true)
+}
+
+/// Where this process prepares the layer called `id`.
+pub(super) fn incoming(root: &Path, id: &str) -> PathBuf {
+    root.join(format!("{INCOMING}{}-{id}", std::process::id()))
 }
 
 /// Have a rename in `dir` outlast a power failure, where its filesystem can.
@@ -479,7 +495,7 @@ fn read(layer: &Path) -> io::Result<Record> {
         version: u32,
     }
 
-    let text = fs::read(layer.join("record.json"))?;
+    let text = fs::read(layer.join(RECORD))?;
     let Versioned { version } = serde_json::from_slice(&text)?;
     if version != VERSION {
         return Err(io::Error::other(format!(

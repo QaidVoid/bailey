@@ -487,7 +487,7 @@ impl Environment {
 
     /// Since when each path of the layer is based on the project, as far as
     /// that was noted.
-    fn moments(&self) -> io::Result<Moments> {
+    pub(super) fn moments(&self) -> io::Result<Moments> {
         match fs::read(self.dir.join(MOMENTS)) {
             Ok(text) => Ok(serde_json::from_slice(&text)?),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Moments::default()),
@@ -566,22 +566,26 @@ impl Environment {
         self.fresh_layer(record)
     }
 
+    /// Have the layer hold nothing. What it held goes away at once, so that no
+    /// part of it is left when this ends early.
     fn fresh_layer(&self, record: &mut Record) -> io::Result<()> {
         let project = &record.baseline.project;
         let baseline = Baseline::of(project).map_err(|error| {
             io::Error::new(error.kind(), format!("`{}`: {error}", project.display()))
         })?;
-        match fs::remove_file(self.dir.join(MOMENTS)) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => {}
-        }
-        for dir in [self.upper(), self.work()] {
-            usage::erase(&dir)?;
-        }
+        let there = |done: io::Result<()>| match done {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            done => done,
+        };
+        let aside = self.dir.join("aside");
+        usage::erase(&aside)?;
+        there(fs::rename(self.upper(), &aside))?;
+        there(fs::remove_file(self.dir.join(MOMENTS)))?;
+        usage::erase(&self.work())?;
         self.make_layer(&baseline)?;
         record.period = None;
         record.baseline = baseline;
-        Ok(())
+        usage::erase(&aside)
     }
 
     /// Drop the project's changes, so that the layer starts from the project

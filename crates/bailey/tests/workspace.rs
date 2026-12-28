@@ -1078,6 +1078,42 @@ fn a_layer_on_the_disk_outlives_its_bailey() {
     assert_eq!(user.read("a") + &user.read("b"), "x\ny\n");
 }
 
+/// The states that a bailey killed while it keeps a layer leaves behind.
+#[test]
+fn a_layer_on_the_disk_outlives_a_bailey_that_was_keeping_it() {
+    if !common::environments() {
+        return;
+    }
+    let user = User::new();
+    user.configure(ON_DISK);
+    let layer = user.keep("echo x > a");
+    let store = user.path("state/bailey/changes");
+    let (kept, live) = (store.join(&layer), store.join(format!(".live-{layer}")));
+    let names = |dir: &Path| {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(names(&kept), ["files", "record.json"]);
+
+    fs::write(kept.join("lock"), "").unwrap();
+    fs::rename(&kept, &live).unwrap();
+    let listed = user.changes(&["list"]).stdout;
+    assert!(listed.contains(&layer), "{listed}");
+    assert!(!live.exists());
+
+    fs::rename(&kept, &live).unwrap();
+    fs::rename(live.join("files"), live.join("upper")).unwrap();
+    fs::write(live.join("run.json"), "").unwrap();
+    user.changes(&["list"])
+        .says(live.to_str().unwrap())
+        .says("stays until you delete it");
+    assert_eq!(fs::read_to_string(live.join("upper/a")).unwrap(), "x\n");
+}
+
 #[test]
 fn a_run_over_the_cap_of_its_layer_on_the_disk_is_ended() {
     if !common::environments() {
@@ -1199,6 +1235,27 @@ fn a_kept_layer_is_settled_in_parts() {
     assert_eq!(user.read("src/two"), "2\n");
     assert_eq!(user.read("lib/old"), "agent\n");
     assert_eq!(user.layers(), [""; 0]);
+}
+
+#[test]
+fn a_part_committed_earlier_keeps_the_rest_from_nothing() {
+    if !overlays() {
+        return;
+    }
+    let user = User::new();
+    user.write("d/x", "x\n");
+    let layer = user.keep("mkdir n; echo 1 > n/x; echo 2 > n/y; chmod 700 d; echo 3 > d/x");
+    user.changes(&["commit", &layer, "--", "n/x", "d/x"])
+        .succeeded();
+    fs::rename(user.project("n"), user.project("moved")).unwrap();
+    user.changes(&["commit", &layer]).succeeded();
+    assert_eq!(user.read("n/y"), "2\n");
+    assert_eq!(user.read("moved/x"), "1\n");
+    let mode = fs::metadata(user.project("d"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700);
 }
 
 #[test]
@@ -1535,8 +1592,8 @@ fn a_file_removed_during_the_run_is_not_restored() {
     }
     user.changes(&["commit", &layer])
         .exited(1)
-        .says("a: not in the project any more")
-        .says("b: not in the project any more");
+        .says("a: not in the project, which may have had it")
+        .says("b: not in the project, which may have had it");
     assert!(!user.project("a").exists() && !user.project("new").exists());
 }
 

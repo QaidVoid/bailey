@@ -354,27 +354,29 @@ pub(crate) fn apply(name: &str, parts: &Parts) -> anyhow::Result<()> {
         );
     }
     let range = environment.borrowed(&record);
-    lend(range, &READER, || {
+    let is_unchanged = lend(range, &READER, || {
         let upper = usage::open_own(&environment.upper())?;
         let baseline = record.baseline.clone();
-        let pending = environment.pending(&record, &upper)?;
+        let mut pending = environment.pending(&record, &upper)?;
         let changes = workspace::select(&pending, parts)?;
         eprint!("{}", changes.automatic());
+        let chosen = (&changes, parts);
+        let begin = |begun, pending: &ChangeSet| {
+            environment.write_moments(&Moments::of(pending))?;
+            record.apply = begun;
+            environment.write(&record)
+        };
         let applied =
-            workspace::commit_pending(name, &baseline, &changes, parts, &upper, |begun| {
-                environment.write_moments(&Moments::of(&pending))?;
-                record.apply = begun;
-                environment.write(&record)
-            });
+            workspace::commit_pending(name, &baseline, &mut pending, chosen, &upper, begin);
         if let Err(refused) = applied {
             record.apply = refused.state();
             environment.write(&record)?;
             return Err(refused.explained());
         }
-        record.apply = State::Partial {
-            applied: changes.written_paths().into_iter().map(RawPath).collect(),
-            failure: None,
-        };
+        environment.write_moments(&Moments::of(&pending))?;
+        let settled = changes.settled_paths();
+        let is_unchanged = settled.is_empty();
+        record.apply = to_take_out(settled);
         environment.write(&record)?;
         for entry in changes.refused() {
             eprintln!("bailey: left out: {entry}");
@@ -386,22 +388,37 @@ pub(crate) fn apply(name: &str, parts: &Parts) -> anyhow::Result<()> {
         eprintln!(
             "bailey: applied {part}`{name}` to {}: {}",
             shown(&baseline.project),
-            changes.counts()
+            changes.written_counts()
         );
-        Ok(0)
+        Ok(u64::from(is_unchanged))
     })?;
-    if !parts.is_everything() {
-        return finish(&environment, environment.read()?).map(drop);
+    let mut record = environment.read()?;
+    if is_unchanged == 0 {
+        return finish(&environment, record).map(drop);
     }
-    lend(range, &OWNER, || {
-        environment.empty_layer(&mut environment.read()?)?;
+    lend(environment.borrowed(&record), &OWNER, || {
+        environment.empty_layer(&mut record)?;
         Ok(0)
     })?;
     Ok(())
 }
 
-/// Take what an apply wrote to the project out of the layer, unless the apply
-/// stopped before everything was written. Returns the record after that.
+/// The state of a layer whose changes at `paths` are done with, for [`finish`]
+/// to take them out.
+fn to_take_out(paths: HashSet<PathBuf>) -> State {
+    if paths.is_empty() {
+        return State::Kept;
+    }
+    State::Partial {
+        applied: paths.into_iter().map(RawPath).collect(),
+        failure: None,
+    }
+}
+
+/// Complete what a step that ended early began: take out of the layer what an
+/// apply wrote or a reset was to drop. An apply that stopped before everything
+/// was written stays as it is. Returns the record after that. The caller holds
+/// [`Lock::Life`].
 fn finish(environment: &Environment, mut record: Record) -> anyhow::Result<Record> {
     let gone: HashSet<PathBuf> = match &record.apply {
         State::Partial {
@@ -410,13 +427,17 @@ fn finish(environment: &Environment, mut record: Record) -> anyhow::Result<Recor
         } => applied.iter().map(|path| path.0.clone()).collect(),
         _ => HashSet::new(),
     };
-    if gone.is_empty() {
+    let is_dropped = environment.upper().symlink_metadata().is_err();
+    if gone.is_empty() && !is_dropped {
         return Ok(record);
     }
     lend(environment.borrowed(&record), &OWNER, || {
+        if is_dropped {
+            environment.empty_layer(&mut record)?;
+            return Ok(0);
+        }
         let upper = usage::open_own(&environment.upper())?;
         let changes = environment.pending(&record, &upper)?;
-        record.apply = State::Kept;
         take_out(environment, &mut record, &upper, &changes, &gone)?;
         Ok(0)
     })?;
@@ -424,7 +445,8 @@ fn finish(environment: &Environment, mut record: Record) -> anyhow::Result<Recor
 }
 
 /// Take the paths that are `gone` from `changes` out of the layer, whose
-/// directory is `upper`, and say what is left.
+/// directory is `upper`, and say what is left. The record says which they are
+/// until that is done.
 fn take_out(
     environment: &Environment,
     record: &mut Record,
@@ -434,8 +456,10 @@ fn take_out(
 ) -> anyhow::Result<()> {
     let project = review::open_project(&record.baseline)?;
     shrink::level(upper, &project, changes, gone)?;
-    environment.write(record)?;
     environment.aside(|aside| shrink::take_out(upper, changes, gone, aside))?;
+    let mut moments = environment.moments()?;
+    moments.forget(gone);
+    environment.write_moments(&moments)?;
     let left = environment.pending(record, upper)?;
     if left.differing().next().is_none() {
         return Ok(environment.empty_layer(record)?);
@@ -464,6 +488,8 @@ pub(crate) fn reset(name: &str, parts: &Parts) -> anyhow::Result<()> {
             let upper = usage::open_own(&environment.upper())?;
             let changes = environment.pending(&record, &upper)?;
             let gone = changes.dropped_paths(parts).map_err(anyhow::Error::msg)?;
+            record.apply = to_take_out(gone.clone());
+            environment.write(&record)?;
             take_out(&environment, &mut record, &upper, &changes, &gone)?;
             return Ok(0);
         }

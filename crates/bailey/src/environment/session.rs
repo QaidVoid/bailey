@@ -145,6 +145,7 @@ fn attempt(
                 environment.name
             );
         }
+        record = super::finish(environment, record)?;
         give_range(environment, &mut record)?;
         lend(record.range, &OWNER, || {
             environment.empty_tmp()?;

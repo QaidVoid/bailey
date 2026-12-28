@@ -1633,6 +1633,21 @@ fn every_session_is_limited() {
     assert!(!procs.exists());
 }
 
+/// Have the record name a cgroup that no session can join, until one is refused:
+/// the owner of the environment writes the record too.
+fn wait_until_refused(user: &User) -> Outcome {
+    for _ in 0..20 {
+        user.set_record(|record| {
+            record["run"]["running"]["cgroup"] = "/proc/1/cgroup".into();
+        });
+        let outcome = user.enter("true");
+        if outcome.code != Some(0) {
+            return outcome;
+        }
+    }
+    panic!("every session was let in");
+}
+
 #[test]
 fn a_session_that_cannot_be_limited_is_refused() {
     if !environments() {
@@ -1640,10 +1655,8 @@ fn a_session_that_cannot_be_limited_is_refused() {
     }
     let user = User::new();
     let session = user.stay();
-    user.set_record(|record| {
-        record["run"]["running"]["cgroup"] = "/proc/1/cgroup".into();
-    });
-    user.enter("true").exited(125).says("cgroup, `/proc/1`");
+    let limited = wait_until_refused(&user);
+    limited.exited(125).says("cgroup, `/proc/1`");
     session.leave();
 }
 
@@ -1904,6 +1917,154 @@ fn a_part_of_the_changes_is_dropped() {
     user.env(&["reset", "--", "."]).succeeded();
     let left = user.env(&["diff"]).succeeded().stdout;
     assert!(left.contains("0 added, 0 modified, 0 deleted"), "{left}");
+}
+
+#[test]
+fn what_cannot_be_applied_stays_in_the_layer() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.enter("mkfifo pipe; echo agent > a; mkdir closed; echo work > closed/f; chmod 0 closed")
+        .succeeded();
+    user.env(&["apply", "work", "--", "pipe"])
+        .exited(1)
+        .says("nothing that is selected can be committed, such as added     pipe");
+    user.env(&["apply", "work"])
+        .succeeded()
+        .says("left out: added     closed/")
+        .says("applied `work` to ")
+        .says("left out: added     pipe")
+        .says(": 0 added, 1 modified, 0 deleted")
+        .says("still pending in `work`: 1 added");
+    assert_eq!(user.read("a"), "agent\n");
+    user.env(&["apply", "work"]).exited(1).says("closed/");
+    user.enter("test ! -e pipe; chmod 755 closed").succeeded();
+    user.env(&["apply", "work"]).succeeded();
+    assert_eq!(user.read("closed/f"), "work\n");
+}
+
+#[test]
+fn applying_nothing_keeps_what_is_pending() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.enter("echo agent > a; echo c > c").succeeded();
+    user.env(&["apply", "work", "--except", "a", "--except", "c"])
+        .exited(1)
+        .says("nothing that was changed is selected");
+    user.env(&["apply", "work", "--except", "."])
+        .exited(1)
+        .says("nothing that was changed is selected");
+    assert_eq!(user.read("a"), "a\n");
+    user.enter("cat a c").succeeded().prints("agent\nc\n");
+    user.env(&["apply", "work"]).succeeded();
+    assert_eq!(user.read("a") + &user.read("c"), "agent\nc\n");
+}
+
+/// What an agent writes after an apply that was killed is no part of that.
+#[test]
+fn a_killed_apply_is_finished_before_the_next_session() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.enter("echo agent > a; echo c > c").succeeded();
+    user.write("a", "agent\n");
+    user.set_record(|record| {
+        record["apply"] = serde_json::json!({"partial": {"applied": ["a"], "failure": null}});
+    });
+    user.enter("echo later > a").succeeded();
+    user.env(&["apply", "work"]).succeeded();
+    assert_eq!(user.read("a"), "later\n");
+    assert_eq!(user.read("c"), "c\n");
+}
+
+#[test]
+fn a_reset_that_was_killed_is_finished() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.enter("echo agent > a").succeeded();
+    user.write("a", "user\n");
+    fs::rename(user.store("upper"), user.store("aside")).unwrap();
+    user.enter("cat a; echo b > b").succeeded().prints("user\n");
+    user.env(&["apply", "work"]).succeeded();
+    assert_eq!(user.read("a"), "user\n");
+    assert_eq!(user.read("b"), "b\n");
+}
+
+#[test]
+fn an_edit_beneath_a_directory_the_agent_closed_is_a_conflict() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    fs::create_dir(user.project("d")).unwrap();
+    user.write("d/x", "x\n");
+    user.enter("echo agent > d/x; chmod 000 d").succeeded();
+    user.write("d/x", "user\n");
+    user.enter("chmod 755 d; cat d/x; echo later >> d/x")
+        .succeeded()
+        .prints("agent\n");
+    user.enter("true").succeeded();
+    user.env(&["apply", "work"])
+        .exited(1)
+        .says("d/x: changed in the project too");
+    assert_eq!(user.read("d/x"), "user\n");
+}
+
+#[test]
+fn what_an_apply_wrote_itself_is_no_conflict() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    fs::create_dir(user.project("d")).unwrap();
+    for name in ["d/x", "d/y"] {
+        user.write(name, "user\n");
+    }
+    fs::hard_link(user.project("a"), user.project("linked")).unwrap();
+    user.enter("chmod 700 d; echo 1 > d/x; echo 2 > d/y; echo 3 > a; echo 4 > linked")
+        .succeeded();
+    user.env(&["apply", "work", "--", "d/x", "a"]).succeeded();
+    user.env(&["apply", "work", "--", "linked"]).succeeded();
+    user.enter("cp -r d e; rm -r d").succeeded();
+    user.env(&["apply", "work"]).succeeded();
+    assert_eq!(user.read("e/x") + &user.read("e/y"), "1\n2\n");
+    assert_eq!(user.read("a") + &user.read("linked"), "3\n4\n");
+    assert!(!user.project("d").exists());
+}
+
+#[test]
+fn an_edit_seen_before_its_directory_was_deleted_is_no_conflict() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    for dir in ["d", "e"] {
+        fs::create_dir(user.project(dir)).unwrap();
+        for name in ["y", "z"] {
+            user.write(&format!("{dir}/{name}"), "first\n");
+        }
+    }
+    user.enter("echo agent > d/y; echo agent > e/y").succeeded();
+    user.write("d/z", "user\n");
+    user.write("e/y", "user\n");
+    user.enter("cat d/z; rm -r d e")
+        .succeeded()
+        .prints("user\n");
+    user.enter("true").succeeded();
+    let refused = user
+        .env(&["apply", "work"])
+        .exited(1)
+        .says("e/y: changed in the project too");
+    assert!(!refused.stderr.contains("d/"), "{}", refused.stderr);
+    user.env(&["apply", "work", "--", "d"]).succeeded();
+    assert!(!user.project("d").exists());
+    assert_eq!(user.read("e/y"), "user\n");
 }
 
 #[test]

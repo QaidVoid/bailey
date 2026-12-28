@@ -4,7 +4,7 @@
 //! the run started. Everything is checked before the first write, and every
 //! write goes through a descriptor resolved beneath the project.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::{CString, OsStr};
 use std::fs::{File, Permissions};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -86,7 +86,11 @@ pub(super) fn conflicts(
             Ok(Some(real)) => real,
             Ok(None) => {
                 if entry.copied {
-                    conflict(&entry.path, "not in the project any more", Stake::Nothing);
+                    conflict(
+                        &entry.path,
+                        "not in the project, which may have had it",
+                        Stake::Nothing,
+                    );
                 }
                 continue;
             }
@@ -130,8 +134,13 @@ pub(super) fn conflicts(
             }
         };
         walk(&inner, &entry.path, &mut |place, found| {
+            let since = entry.since(baseline);
+            let since = match changes.hidden.get(place.path) {
+                Some(earlier) => since.min(*earlier),
+                None => since,
+            };
             match found {
-                Found::Entry(node) if changed(node) => {
+                Found::Entry(node) if node.changed_since(since) => {
                     conflict(place.path, CHANGED, Stake::Replaced)
                 }
                 Found::Unreadable(error) => {
@@ -147,6 +156,30 @@ pub(super) fn conflicts(
         })?;
     }
     Ok(found.into_iter().collect())
+}
+
+/// The paths of `pending` that a commit of `chosen` touches in the project
+/// without settling them, where nothing else changed them: directories above
+/// what it writes, and files that have another name there.
+pub(super) fn bystanders(
+    project: &File,
+    baseline: &Baseline,
+    pending: &ChangeSet,
+    chosen: &ChangeSet,
+) -> HashSet<PathBuf> {
+    let written = chosen.written_paths();
+    let above: HashSet<&Path> = written.iter().flat_map(|path| path.ancestors()).collect();
+    let touched = pending.entries.iter().filter(|entry| {
+        let Ok(Some(real)) = Node::find(project, &entry.path) else {
+            return false;
+        };
+        let is_touched = match real.is_dir() {
+            true => above.contains(entry.path.as_path()),
+            false => real.meta.nlink() > 1,
+        };
+        is_touched && !real.changed_since(entry.since(baseline))
+    });
+    touched.map(|entry| entry.path.clone()).collect()
 }
 
 /// Where a commit stopped.
@@ -170,7 +203,12 @@ pub(super) fn apply(
     for (entry, differs) in changes.applied() {
         let done = match differs {
             true => apply_one(project, entry, files, id),
-            false => open_up(project, &entry.path),
+            false => match open_up(project, &entry.path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    apply_one(project, entry, files, id)
+                }
+                opened => opened,
+            },
         };
         let stopped = |error| Stopped {
             path: entry.path.clone(),

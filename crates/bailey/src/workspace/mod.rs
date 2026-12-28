@@ -22,6 +22,7 @@ use crate::backend::pidfd::PidFd;
 use crate::backend::world::World;
 use crate::launch::signals;
 use crate::policy::{Access, FsRule, OnExit, Policy, Storage};
+use crate::strings::shell_quoted;
 pub(crate) use commit::DeferredSignals;
 use commit::{Conflict, Stake, Stopped, apply, conflicts, open_project};
 use layer::{ChangeSet, Difference, Entry, Kind, LISTED, shown, size};
@@ -670,9 +671,9 @@ impl Session {
             }
         }
         match live {
-            Some(live) => store::add_moved(&id, record, &live.upper())?,
-            None => store::add(&id, record, Some(&upper))?,
-        };
+            Some(live) => live.keep(&record)?,
+            None => store::add(&id, record, Some(&upper)).map(drop)?,
+        }
         outcome.settled = Settled::Kept;
         outcome.fulfilled = action == OnExit::Keep && !over;
         if mode != Summary::Json {
@@ -832,9 +833,10 @@ impl Refused {
             .iter()
             .find(|conflict| conflict.stake != Stake::Blocked)?;
         let path = match here == project {
-            true => shown(&taken.path),
-            false => shown(&project.join(&taken.path)),
+            true => taken.path.clone(),
+            false => project.join(&taken.path),
         };
+        let path = shell_quoted(path.to_str()?);
         Some(format!(
             "add `--theirs {path}` to take the layer's version of it, or `--except {path}` to \
              leave it for later"
@@ -948,7 +950,7 @@ fn commit_live(
     begun.state = begun_state();
     let layer = store::add(id, begun, None).map_err(failed)?;
     let changes = record.changes.clone();
-    let written = write_project(layer, &project, upper, &changes);
+    let written = write_project(layer, &project, upper, &changes, &HashSet::new());
     written.map(drop).inspect_err(|_| {
         let kept = store::find(id).and_then(|layer| match live {
             Some(live) => layer.move_files(&live.upper()),
@@ -981,19 +983,28 @@ pub(crate) fn commit_kept(id: &str, parts: &Parts) -> Result<(ChangeSet, Option<
     let project = open_project(&layer.record.baseline).map_err(failed)?;
     let baseline = &layer.record.baseline;
     let former = refuse_conflicts(&project, baseline, &changes, &files, parts)?;
+    let touched = commit::bystanders(&project, baseline, &layer.record.changes, &changes);
     keep_former(baseline, &project, &former).map_err(failed)?;
     layer.record.state = begun_state();
     layer.save().map_err(failed)?;
-    let left = write_project(layer, &project, &files, &changes)?;
+    let left = write_project(layer, &project, &files, &changes, &touched)?;
     Ok((changes, left))
 }
 
-/// The changes of `parts`, or why they cannot be told.
+/// The changes of `parts`, or why they cannot be told or committed.
 pub(crate) fn select(changes: &ChangeSet, parts: &Parts) -> io::Result<ChangeSet> {
-    match parts.is_everything() && parts.theirs.is_empty() {
-        true => Ok(changes.clone()),
-        false => changes.select(parts).map_err(io::Error::other),
+    let selected = match parts.is_everything() && parts.theirs.is_empty() {
+        true => changes.clone(),
+        false => changes.select(parts).map_err(io::Error::other)?,
+    };
+    if selected.written_paths().is_empty()
+        && let Some(refused) = selected.refused().next()
+    {
+        return Err(io::Error::other(format!(
+            "nothing that is selected can be committed, such as {refused}"
+        )));
     }
+    Ok(selected)
 }
 
 /// Keep what the project has at `paths`, which is about to be replaced, and say
@@ -1071,18 +1082,23 @@ fn refuse_conflicts(
 
 /// Write `changes` of `layer` into the project, and take them out of the store
 /// once that is done. The caller holds the project's lock, and the record
-/// already says that a commit began. Returns how much is left in the layer.
+/// already says that a commit began. What is left at the paths in `touched` is
+/// based on the project as it is then. Returns how much is left in the layer.
 fn write_project(
     mut layer: Layer,
     project: &File,
     files: &File,
     changes: &ChangeSet,
+    touched: &HashSet<PathBuf>,
 ) -> Result<Option<String>, Refused> {
     let id = layer.id.clone();
     let Err(refused) = write_changes(&id, project, changes, files) else {
         let is_part = *changes != layer.record.changes;
         let settled = match is_part {
-            true => layer.shrink(&changes.written_paths()),
+            true => moment().and_then(|now| {
+                layer.record.changes.rebase(touched, now);
+                layer.shrink(&changes.written_paths())
+            }),
             false => layer.remove().map(|()| None),
         };
         return Ok(settled.unwrap_or_else(|error| {
@@ -1145,25 +1161,33 @@ pub(crate) fn pending(
     Ok(changes)
 }
 
-/// Write `changes`, whose files are in `upper`, into the project of
-/// `baseline`. `parts` says where they win over the project's. `begin` runs once nothing conflicts, before the first write,
-/// and is given what to record until this returns. The caller holds
-/// [`DeferredSignals`] until it recorded the outcome.
+/// Write `changes`, which are those of `parts` in `pending` and whose files are
+/// in `upper`, into the project of `baseline`.
+///
+/// `begin` runs once nothing conflicts, before the first write, and is given
+/// what to record until this returns. After that, `pending` says since when
+/// what this touched but did not settle is based on the project. The caller
+/// holds [`DeferredSignals`] until it recorded the outcome.
 pub(crate) fn commit_pending(
     id: &str,
     baseline: &Baseline,
-    changes: &ChangeSet,
-    parts: &Parts,
+    pending: &mut ChangeSet,
+    (changes, parts): (&ChangeSet, &Parts),
     upper: &File,
-    begin: impl FnOnce(State) -> io::Result<()>,
+    begin: impl FnOnce(State, &ChangeSet) -> io::Result<()>,
 ) -> Result<(), Refused> {
     let failed = |error| Refused::Failed(baseline.project.clone(), error);
     let _lock = store::lock(&baseline.project).map_err(failed)?;
     let project = open_project(baseline).map_err(failed)?;
     let former = refuse_conflicts(&project, baseline, changes, upper, parts)?;
     keep_former(baseline, &project, &former).map_err(failed)?;
-    begin(begun_state()).map_err(failed)?;
-    write_changes(id, &project, changes, upper)
+    let touched = commit::bystanders(&project, baseline, pending, changes);
+    begin(begun_state(), pending).map_err(failed)?;
+    write_changes(id, &project, changes, upper)?;
+    if let Ok(now) = moment() {
+        pending.rebase(&touched, now);
+    }
+    Ok(())
 }
 
 /// Delete what a commit called `id` left in the project when it was killed.

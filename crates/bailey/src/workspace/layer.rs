@@ -1,5 +1,6 @@
 //! What a layer changes, and how that is told.
 
+use std::collections::HashMap;
 use std::ffi::CStr;
 use std::fmt::Write as _;
 use std::fs::File;
@@ -83,7 +84,7 @@ pub(crate) struct Entry {
     pub refusal: Option<Refusal>,
     /// Since when this is based on what the project has, where that is not when
     /// the run started.
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<(i64, i64)>,
 }
 
@@ -172,6 +173,10 @@ pub(crate) struct ChangeSet {
     /// The bytes its files take once each is written out, which is more than
     /// the layer holds where several of them are links to one file.
     pub written: u64,
+    /// Since when paths are based on the project that something above them
+    /// replaced or deleted later.
+    #[serde(skip)]
+    pub hidden: HashMap<PathBuf, (i64, i64)>,
 }
 
 impl ChangeSet {
@@ -225,7 +230,11 @@ impl ChangeSet {
             }
             Ok(())
         })?;
-        let mut read = Self { entries, written };
+        let mut read = Self {
+            entries,
+            written,
+            hidden: HashMap::new(),
+        };
         read.refuse(denied);
         Ok(read)
     }
@@ -349,7 +358,7 @@ impl ChangeSet {
     }
 
     /// The entries that differ from the project, as it was compared.
-    pub(crate) fn differing(&self) -> impl Iterator<Item = &Entry> {
+    pub(crate) fn differing(&self) -> impl Iterator<Item = &Entry> + Clone {
         self.entries
             .iter()
             .filter(|entry| entry.difference.is_some())
@@ -362,9 +371,18 @@ impl ChangeSet {
 
     /// How many paths are added, modified and deleted.
     pub(crate) fn counts(&self) -> String {
+        Self::counted(self.differing())
+    }
+
+    /// How many paths a commit adds, modifies and deletes.
+    pub(crate) fn written_counts(&self) -> String {
+        Self::counted(self.differing().filter(|entry| entry.refusal.is_none()))
+    }
+
+    fn counted<'a>(entries: impl Iterator<Item = &'a Entry> + Clone) -> String {
         let count = |difference| {
-            self.entries
-                .iter()
+            let entries = entries.clone();
+            entries
                 .filter(|entry| entry.difference == Some(difference))
                 .count()
         };
@@ -430,10 +448,12 @@ impl ChangeSet {
 /// in their order.
 ///
 /// Where the layer puts a directory in the place of something else, nothing is
-/// beneath it, even if that was a symlink to a directory.
+/// beneath it, even if that was a symlink to a directory. Beneath one that
+/// replaces a directory, nothing is reached through a symlink in that.
 pub(super) struct Counterparts<'a> {
     project: &'a File,
     made: Option<PathBuf>,
+    replaced: Option<PathBuf>,
 }
 
 impl<'a> Counterparts<'a> {
@@ -441,6 +461,7 @@ impl<'a> Counterparts<'a> {
         Self {
             project,
             made: None,
+            replaced: None,
         }
     }
 
@@ -450,11 +471,20 @@ impl<'a> Counterparts<'a> {
         {
             return Ok(None);
         }
-        let real = Node::find(self.project, &entry.path)?;
-        if entry.kind == (Kind::Directory { replaces: true })
-            && real.as_ref().is_some_and(|real| !real.is_dir())
-        {
-            self.made = Some(entry.path.clone());
+        let within =
+            |dir: &Option<PathBuf>| dir.as_ref().is_some_and(|dir| entry.path.starts_with(dir));
+        let real = match Node::find(self.project, &entry.path) {
+            Err(error) if error.raw_os_error() == Some(libc::ELOOP) && within(&self.replaced) => {
+                None
+            }
+            real => real?,
+        };
+        if entry.kind == (Kind::Directory { replaces: true }) {
+            match &real {
+                Some(real) if !real.is_dir() => self.made = Some(entry.path.clone()),
+                Some(_) if !within(&self.replaced) => self.replaced = Some(entry.path.clone()),
+                _ => {}
+            }
         }
         Ok(real)
     }
@@ -537,7 +567,7 @@ pub(crate) fn size(bytes: u64) -> String {
 }
 
 /// Describe one entry of an overlay's upper directory.
-fn entry(path: PathBuf, node: &Node) -> Entry {
+pub(super) fn entry(path: PathBuf, node: &Node) -> Entry {
     let meta = &node.meta;
     let kind = meta.file_type();
     let mut refusal = None;

@@ -124,6 +124,17 @@ impl Live {
         usage::measure(&[&self.upper()])
     }
 
+    /// Have it be a kept layer, as `record` says.
+    pub(super) fn keep(&self, record: &Record) -> io::Result<()> {
+        store::turn_into(&self.dir, &self.id, &self.upper(), record)?;
+        let kept = self.dir.with_file_name(&self.id);
+        for left in ["run.json", "lock"] {
+            let _ = fs::remove_file(kept.join(left));
+        }
+        let _ = usage::erase(&kept.join("work"));
+        Ok(())
+    }
+
     /// Delete what is left of it.
     pub(super) fn remove(&self) -> io::Result<()> {
         usage::erase(&self.dir)
@@ -168,6 +179,9 @@ fn adopt_one(root: &Path, id: &str, dir: &Path) -> io::Result<()> {
         dir: dir.to_path_buf(),
         lock,
     };
+    if store::complete(dir, id)? {
+        return Ok(());
+    }
     if live.upper().symlink_metadata().is_ok() {
         match store::find_only(root, id) {
             Ok(layer) if layer.files().is_none() => layer.move_files(&live.upper())?,
@@ -181,7 +195,18 @@ fn adopt_one(root: &Path, id: &str, dir: &Path) -> io::Result<()> {
 
 /// Put the layer of an interrupted run into the store, if it changes anything.
 fn keep(live: &Live) -> io::Result<()> {
-    let begun: Begun = serde_json::from_slice(&fs::read(live.dir.join("run.json"))?)?;
+    let begun = fs::read(live.dir.join("run.json"))
+        .and_then(|text| Ok(serde_json::from_slice::<Begun>(&text)?))
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "what the run began with cannot be read: {error}. Its changes are in `{}`, \
+                     which stays until you delete it",
+                    live.dir.display()
+                ),
+            )
+        })?;
     let denied: Vec<PathBuf> = begun.denied.into_iter().map(|path| path.0).collect();
     let (upper, mut changes): (File, ChangeSet) = read_layer(&File::open(&live.dir)?, &denied)?;
     let project = open_project(&begun.baseline).ok();
@@ -195,5 +220,5 @@ fn keep(live: &Live) -> io::Result<()> {
     record.kept = std::time::Duration::from_secs(ended);
     record.state = State::Kept;
     record.interrupted = true;
-    store::add_moved(&live.id, record, &live.upper()).map(drop)
+    live.keep(&record)
 }

@@ -4,13 +4,17 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use super::RawPath;
-use super::layer::{ChangeSet, Difference, Entry, Kind, shown};
-use super::tree::{Found, walk};
+use super::commit::set_permissions;
+use super::layer::{
+    ChangeSet, DIRECTORY_PERMISSIONS, Difference, Entry, Kind, Refusal, entry, shown,
+};
+use super::tree::{Found, open_within, walk};
 
 /// The changes a command is about, by paths within the project.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -96,6 +100,7 @@ impl ChangeSet {
         Ok(Self {
             entries,
             written: self.written,
+            hidden: self.hidden.clone(),
         })
     }
 
@@ -144,6 +149,26 @@ impl ChangeSet {
             .collect()
     }
 
+    /// The paths that a commit of this settles: those it writes, and those of
+    /// what no project can have, such as a socket.
+    pub(crate) fn settled_paths(&self) -> HashSet<PathBuf> {
+        let unsupported = self
+            .refused()
+            .filter(|entry| entry.refusal == Some(Refusal::Unsupported));
+        let mut settled = self.written_paths();
+        settled.extend(unsupported.map(|entry| entry.path.clone()));
+        settled
+    }
+
+    /// Note `moment` for the entries at `paths`.
+    pub(crate) fn rebase(&mut self, paths: &HashSet<PathBuf>, moment: (i64, i64)) {
+        for entry in &mut self.entries {
+            if paths.contains(&entry.path) {
+                entry.since = Some(moment);
+            }
+        }
+    }
+
     /// The paths of everything that dropping `parts` takes out. A new directory
     /// stays when something in it does.
     pub(crate) fn dropped_paths(&self, parts: &Parts) -> Result<HashSet<PathBuf>, String> {
@@ -186,6 +211,7 @@ impl ChangeSet {
         Self {
             entries,
             written: self.written,
+            hidden: self.hidden.clone(),
         }
     }
 }
@@ -201,29 +227,45 @@ struct Known {
     since: (i64, i64),
     /// Whether nothing was at the path then, whatever overlayfs recorded.
     new: bool,
+    /// Whether it was a directory that shows what the project has in it.
+    merged: bool,
+}
+
+impl Known {
+    /// Since when `entry`, seen now, is based on the project. A directory that
+    /// stopped showing the project's in `period` hides what that had until then.
+    fn since(&self, entry: &Entry, period: (i64, i64)) -> (i64, i64) {
+        match self.merged && !is_merged(entry) {
+            true => period,
+            false => self.since,
+        }
+    }
+}
+
+fn is_merged(entry: &Entry) -> bool {
+    entry.kind == Kind::Directory { replaces: false }
 }
 
 impl Moments {
     /// Note `period` for every path in `upper` that is not known, and forget
-    /// those that are not there any more.
+    /// those that are not there any more. One is still known where a directory
+    /// above it was replaced or deleted since, or cannot be listed.
     pub(crate) fn renew(&mut self, upper: &File, period: (i64, i64)) -> io::Result<()> {
-        let mut known = self.by_path();
-        let mut renewed = Vec::new();
-        walk(upper, Path::new(""), &mut |place, found| {
-            let listed = renewed
-                .last()
-                .is_some_and(|last: &Known| last.path.0 == place.path);
-            if !matches!(found, Found::Finished) && !listed {
-                let entry = known.remove(place.path);
-                renewed.push(entry.unwrap_or_else(|| Known {
-                    path: RawPath(place.path.to_path_buf()),
-                    since: period,
-                    new: false,
-                }));
-            }
-            Ok(())
-        })?;
-        self.0 = renewed;
+        let mut renewal = Renewal {
+            period,
+            known: self.by_path(),
+            renewed: Vec::new(),
+            hiding: HashSet::new(),
+        };
+        renewal.renewed.extend(renewal.known.remove(Path::new("")));
+        renewal.note(upper, Path::new(""))?;
+        let hiding = renewal.hiding;
+        let hidden = renewal.known.into_values().filter(|known| {
+            let mut above = known.path.0.ancestors().skip(1);
+            above.any(|above| hiding.contains(above))
+        });
+        self.0 = renewal.renewed;
+        self.0.extend(hidden);
         Ok(())
     }
 
@@ -232,30 +274,99 @@ impl Moments {
     pub(super) fn tell(&self, changes: &mut ChangeSet, period: (i64, i64)) {
         let mut known = self.by_path();
         for entry in &mut changes.entries {
+            let moment = known.remove(entry.path.as_path());
             if entry.path.as_os_str().is_empty() {
+                entry.since = moment.map(|known| known.since);
                 continue;
             }
-            let moment = known.remove(entry.path.as_path());
-            entry.since = Some(moment.as_ref().map_or(period, |known| known.since));
+            let since = moment.as_ref().map(|known| known.since(entry, period));
+            entry.since = Some(since.unwrap_or(period));
             entry.copied &= !moment.is_some_and(|known| known.new);
         }
+        let hidden = known.into_iter();
+        changes.hidden = hidden.map(|(path, known)| (path, known.since)).collect();
     }
 
     /// The moments of the entries of `changes`, after they were compared with
     /// the project.
     pub(crate) fn of(changes: &ChangeSet) -> Self {
-        let known = changes.entries.iter().filter_map(|entry| {
+        let entries = changes.entries.iter().filter_map(|entry| {
             Some(Known {
                 path: RawPath(entry.path.clone()),
                 since: entry.since?,
                 new: entry.difference == Some(Difference::Added) && !entry.copied,
+                merged: is_merged(entry),
             })
         });
-        Self(known.collect())
+        let hidden = changes.hidden.iter().map(|(path, since)| Known {
+            path: RawPath(path.clone()),
+            since: *since,
+            new: false,
+            merged: false,
+        });
+        Self(entries.chain(hidden).collect())
+    }
+
+    /// Forget the paths that are `gone` from the layer.
+    pub(crate) fn forget(&mut self, gone: &HashSet<PathBuf>) {
+        self.0.retain(|known| !gone.contains(&known.path.0));
     }
 
     fn by_path(&self) -> HashMap<PathBuf, Known> {
         let known = self.0.iter().cloned();
         known.map(|known| (known.path.0.clone(), known)).collect()
+    }
+}
+
+struct Renewal {
+    period: (i64, i64),
+    /// What was known, less what was found again.
+    known: HashMap<PathBuf, Known>,
+    renewed: Vec<Known>,
+    /// The paths beneath which the layer does not show what is known.
+    hiding: HashSet<PathBuf>,
+}
+
+impl Renewal {
+    fn note(&mut self, dir: &File, at: &Path) -> io::Result<()> {
+        walk(dir, at, &mut |place, found| {
+            match found {
+                Found::Entry(node) => {
+                    let entry = entry(place.path.to_path_buf(), node);
+                    let known = self.known.remove(place.path);
+                    if !is_merged(&entry) {
+                        self.hiding.insert(entry.path.clone());
+                    }
+                    let since = known.as_ref().map(|known| known.since(&entry, self.period));
+                    self.renewed.push(Known {
+                        since: since.unwrap_or(self.period),
+                        new: known.is_some_and(|known| known.new),
+                        merged: is_merged(&entry),
+                        path: RawPath(entry.path),
+                    });
+                }
+                Found::Unreadable(_) if self.note_closed(place.parent, place.path).is_err() => {
+                    self.hiding.insert(place.path.to_path_buf());
+                }
+                _ => {}
+            }
+            Ok(())
+        })
+    }
+
+    /// Note what is in the directory at `path`, which its mode keeps even its
+    /// owner from listing. It keeps that mode.
+    fn note_closed(&mut self, parent: &File, path: &Path) -> io::Result<()> {
+        let name = Path::new(path.file_name().unwrap_or_default());
+        let named = open_within(parent, name, libc::O_PATH | libc::O_DIRECTORY)?.into();
+        let mode = File::metadata(&named)?.mode() & DIRECTORY_PERMISSIONS;
+        if mode & 0o500 == 0o500 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        set_permissions(&named, mode | 0o700)?;
+        let noted = open_within(&named, Path::new(""), libc::O_DIRECTORY)
+            .and_then(|dir| self.note(&dir.into(), path));
+        set_permissions(&named, mode)?;
+        noted
     }
 }

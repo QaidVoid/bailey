@@ -1140,6 +1140,20 @@ fn a_file_moved_beneath_a_replaced_symlink_is_new() {
 }
 
 #[test]
+fn a_directory_in_the_place_of_a_symlink_goes_with_the_directory_around_it() {
+    let fixture = Fixture::new(|project| {
+        fs::create_dir(project.join("d")).unwrap();
+        symlink(".", project.join("d/b")).unwrap();
+    });
+    fixture.write("d/b/f", "x");
+    let mut changes = ChangeSet::read(&fixture.files(), &[]).unwrap();
+    replacing(&mut changes, "d");
+    fixture.compare(&mut changes);
+    fixture.apply(&changes);
+    assert_eq!(fixture.read("d/b/f"), "x");
+}
+
+#[test]
 fn a_huge_hole_costs_nothing_to_compare() {
     let image = |path: &Path, last: &[u8]| {
         use std::os::unix::fs::FileExt;
@@ -1160,6 +1174,18 @@ fn a_huge_hole_costs_nothing_to_compare() {
         listed(&changes),
         [("other".to_owned(), Difference::Modified)]
     );
+}
+
+#[test]
+fn the_way_on_can_be_pasted() {
+    let conflict = Conflict {
+        path: "my dir/a".into(),
+        reason: String::new(),
+        stake: Stake::Replaced,
+    };
+    let refused = Refused::Conflicts("/proj".into(), vec![conflict]);
+    let way = refused.way_on(Path::new("/proj")).unwrap();
+    assert!(way.contains("`--theirs 'my dir/a'`"), "{way}");
 }
 
 #[test]
