@@ -469,9 +469,7 @@ struct EchoServer {
 
 impl EchoServer {
     fn start() -> Self {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let udp = UdpSocket::bind(("127.0.0.1", port)).unwrap();
+        let (listener, udp) = Self::on_one_port("127.0.0.1").unwrap();
         Self::serve(listener, udp)
     }
 
@@ -480,15 +478,21 @@ impl EchoServer {
     /// never answer. A dual-stack `::` bind serves v4 dials as well, which
     /// the v6 destination tests lean on; a host without v6 falls back to v4.
     fn start_wildcard() -> Self {
-        if let Ok(listener) = TcpListener::bind(("::", 0)) {
-            let port = listener.local_addr().unwrap().port();
-            let udp = UdpSocket::bind(("::", port)).unwrap();
-            return Self::serve(listener, udp);
-        }
-        let listener = TcpListener::bind(("0.0.0.0", 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let udp = UdpSocket::bind(("0.0.0.0", port)).unwrap();
+        let bound = Self::on_one_port("::").or_else(|_| Self::on_one_port("0.0.0.0"));
+        let (listener, udp) = bound.unwrap();
         Self::serve(listener, udp)
+    }
+
+    /// A port that is free for both protocols, which one that is free for TCP
+    /// need not be.
+    fn on_one_port(address: &str) -> std::io::Result<(TcpListener, UdpSocket)> {
+        loop {
+            let listener = TcpListener::bind((address, 0))?;
+            match UdpSocket::bind((address, listener.local_addr()?.port())) {
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {}
+                udp => return Ok((listener, udp?)),
+            }
+        }
     }
 
     fn serve(listener: TcpListener, udp: UdpSocket) -> Self {
