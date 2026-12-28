@@ -213,9 +213,10 @@ pub fn check_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A name for a run of `program`, short enough to take a numeric suffix.
-fn derived_name(program: &Path) -> String {
-    let file = program.file_name().unwrap_or_default().to_string_lossy();
+/// The last part of `path` as a name, short enough to take a numeric suffix, or
+/// `None` when it holds nothing a name can start with.
+pub(crate) fn name_from(path: &Path) -> Option<String> {
+    let file = path.file_name().unwrap_or_default().to_string_lossy();
     let name: String = file
         .chars()
         .map(|c| {
@@ -228,7 +229,12 @@ fn derived_name(program: &Path) -> String {
         .skip_while(|c| !c.is_ascii_alphanumeric())
         .take(NAME_LIMIT - format!("-{SUFFIX_LIMIT}").len())
         .collect();
-    if name.is_empty() { "run".into() } else { name }
+    (!name.is_empty()).then_some(name)
+}
+
+/// A name for a run of `program`.
+fn derived_name(program: &Path) -> String {
+    name_from(program).unwrap_or_else(|| "run".into())
 }
 
 /// The arguments of `command` that fit in a record.

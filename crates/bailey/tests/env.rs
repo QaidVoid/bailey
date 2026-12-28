@@ -407,6 +407,40 @@ fn a_running_environment_is_listed_and_ended_with_the_runs() {
 }
 
 #[test]
+fn an_environment_is_found_by_its_directory() {
+    let user = User::without_environment();
+    fs::create_dir(user.project("dir")).unwrap();
+    let env = |dir: &str, args: &[&str]| {
+        let mut command = user.command(&["env"]);
+        let command = command.args(args).current_dir(user.project(dir));
+        Outcome::of(command.output().unwrap())
+    };
+    for command in ["update", "diff", "apply", "reset", "stop"] {
+        env("", &[command]).exited(1).says("bailey env create");
+    }
+    env("", &["enter"]).exited(125).says("bailey env create");
+    env("", &["remove"]).exited(2);
+
+    env("", &["create"]).succeeded().says("created `proj`");
+    env("", &["create"]).exited(1).says("already exists");
+    if environments() {
+        let project = user.project("dir");
+        env("dir", &["enter", "--quiet", "--", "pwd"])
+            .succeeded()
+            .prints(&format!("{}\n", project.display()));
+    }
+    env("dir", &["stop"]);
+    env("dir", &["reset"]).succeeded().says("`proj`");
+
+    env("dir", &["create"]).succeeded().says("created `dir`");
+    env("dir", &["reset"]).succeeded().says("`dir`");
+    env("", &["create", "other"]).succeeded();
+    env("", &["reset"]).exited(1).says("other, proj");
+    env("dir", &["reset"]).succeeded().says("`dir`");
+    env("", &["reset", "other"]).succeeded();
+}
+
+#[test]
 fn an_unknown_environment_is_named() {
     let user = User::without_environment();
     for command in [

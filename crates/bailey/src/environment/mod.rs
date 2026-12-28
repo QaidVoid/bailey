@@ -129,6 +129,50 @@ pub(crate) fn exists(name: &str) -> bool {
     Environment::find(name).is_ok()
 }
 
+/// The environment whose project is the current directory or the nearest one
+/// above it.
+pub(crate) fn here() -> anyhow::Result<String> {
+    let current = std::env::current_dir()?.canonicalize()?;
+    let projects: Vec<(String, PathBuf)> = Environment::all()?
+        .into_iter()
+        .filter_map(|environment| {
+            let record = environment.read().ok()?;
+            Some((environment.name, record.baseline.project))
+        })
+        .collect();
+    for dir in current.ancestors() {
+        let names: Vec<&str> = projects
+            .iter()
+            .filter(|(_, project)| project == dir)
+            .map(|(name, _)| name.as_str())
+            .collect();
+        match names.as_slice() {
+            [] => {}
+            [name] => return Ok((*name).to_owned()),
+            several => anyhow::bail!(
+                "several environments are for {}, so name one: {}",
+                shown(dir),
+                several.join(", ")
+            ),
+        }
+    }
+    anyhow::bail!(
+        "no environment is for {} or a directory above it; make one with `bailey env create`",
+        shown(&current)
+    )
+}
+
+/// The name an environment for the current directory gets when none is given.
+pub(crate) fn name_here() -> anyhow::Result<String> {
+    let current = std::env::current_dir()?.canonicalize()?;
+    crate::registry::name_from(&current).ok_or_else(|| {
+        anyhow::anyhow!(
+            "no name can be made from {}; give one with `bailey env create NAME`",
+            shown(&current)
+        )
+    })
+}
+
 /// The environments that run.
 pub(crate) fn running() -> anyhow::Result<Vec<Listed>> {
     let mut running = Vec::new();

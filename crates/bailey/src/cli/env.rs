@@ -19,8 +19,8 @@ enum EnvCommand {
     /// Create an environment for the current directory. Its base is the
     /// untrusted floor, unless a profile is named.
     Create {
-        /// What to call it.
-        name: String,
+        /// What to call it. Defaults to the name of the directory.
+        name: Option<String>,
         #[command(flatten)]
         choices: PolicyArgs,
     },
@@ -28,20 +28,22 @@ enum EnvCommand {
     /// network flags given here replace all it had. The profile stays unless
     /// named.
     Update {
-        /// The environment to change, which must be stopped.
-        name: String,
+        /// The environment to change, which must be stopped. Defaults to
+        /// the one of the current directory.
+        name: Option<String>,
         #[command(flatten)]
         choices: PolicyArgs,
     },
     /// Run a command in an environment, or a shell, starting it if needed.
     #[command(visible_alias = "exec")]
     Enter {
-        /// The environment to enter.
-        name: String,
+        /// The environment to enter. Defaults to
+        /// the one of the current directory.
+        name: Option<OsString>,
         /// Do not say what holds in the environment.
         #[arg(long)]
         quiet: bool,
-        /// The command and its arguments. Defaults to your shell.
+        /// The command and its arguments, after `--`. Defaults to your shell.
         #[arg(trailing_var_arg = true)]
         command: Vec<OsString>,
     },
@@ -50,23 +52,27 @@ enum EnvCommand {
     List,
     /// Show how the project's files would change.
     Diff {
-        /// The environment to look at, which may be running.
-        name: String,
+        /// The environment to look at, which may be running. Defaults to
+        /// the one of the current directory.
+        name: Option<String>,
     },
     /// Write the project changes to the real directory, unless it changed too.
     Apply {
-        /// The environment to apply, which must be stopped.
-        name: String,
+        /// The environment to apply, which must be stopped. Defaults to
+        /// the one of the current directory.
+        name: Option<String>,
     },
     /// Drop the project changes and keep the home.
     Reset {
-        /// The environment to reset, which must be stopped.
-        name: String,
+        /// The environment to reset, which must be stopped. Defaults to
+        /// the one of the current directory.
+        name: Option<String>,
     },
     /// End every process of an environment.
     Stop {
-        /// The environment to stop.
-        name: String,
+        /// The environment to stop. Defaults to
+        /// the one of the current directory.
+        name: Option<String>,
     },
     /// Delete an environment with its project changes and its home.
     #[command(visible_alias = "rm")]
@@ -87,22 +93,31 @@ pub(crate) fn cmd_env(args: EnvArgs) -> anyhow::Result<i32> {
     match args.command {
         EnvCommand::Create { name, mut choices } => {
             let profiles = std::mem::take(&mut choices.profile);
+            let name = name.map_or_else(environment::name_here, Ok)?;
             environment::create(&name, profiles, environment::Flags::of(choices)?)?;
         }
         EnvCommand::Update { name, mut choices } => {
             let profiles = std::mem::take(&mut choices.profile);
-            environment::update(&name, profiles, environment::Flags::of(choices)?)?;
+            environment::update(&named(name)?, profiles, environment::Flags::of(choices)?)?;
         }
         EnvCommand::Enter {
             name,
             quiet,
             command,
-        } => return environment::enter(&name, &command, quiet),
+        } => {
+            let (name, command) = split_session(name, command, std::env::args_os());
+            let name = match name {
+                Some(name) => name.to_string_lossy().into_owned(),
+                None => environment::here()?,
+            };
+            return environment::enter(&name, &command, quiet);
+        }
         EnvCommand::List => environment::list()?,
-        EnvCommand::Diff { name } => environment::diff(&name, &resolve_helper("diff")?)?,
-        EnvCommand::Apply { name } => environment::apply(&name)?,
-        EnvCommand::Reset { name } => environment::reset(&name)?,
+        EnvCommand::Diff { name } => environment::diff(&named(name)?, &resolve_helper("diff")?)?,
+        EnvCommand::Apply { name } => environment::apply(&named(name)?)?,
+        EnvCommand::Reset { name } => environment::reset(&named(name)?)?,
         EnvCommand::Stop { name } => {
+            let name = named(name)?;
             if !environment::stop(&name)? {
                 eprintln!("bailey: `{name}` is not running");
             }
@@ -110,4 +125,78 @@ pub(crate) fn cmd_env(args: EnvArgs) -> anyhow::Result<i32> {
         EnvCommand::Remove { name, force } => environment::remove(&name, force)?,
     }
     Ok(0)
+}
+
+/// The environment that was named, or the one of the current directory.
+fn named(name: Option<String>) -> anyhow::Result<String> {
+    name.map_or_else(environment::here, Ok)
+}
+
+/// Tell the name of an environment from the command to run in it.
+///
+/// What follows `--` is the command. Where no name came before it, the parser
+/// took the first word of the command for one.
+fn split_session(
+    name: Option<OsString>,
+    mut command: Vec<OsString>,
+    line: impl Iterator<Item = OsString>,
+) -> (Option<OsString>, Vec<OsString>) {
+    let before: Vec<OsString> = line.skip(3).collect();
+    let end = before.iter().position(|word| word == "--");
+    let unnamed = end.is_some_and(|end| {
+        before[..end]
+            .iter()
+            .all(|word| word.as_encoded_bytes().starts_with(b"-"))
+    });
+    if !unnamed {
+        return (name, command);
+    }
+    command.splice(..0, name);
+    (None, command)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_command_is_told_from_a_name() {
+        #[derive(clap::Parser)]
+        struct Line {
+            #[command(subcommand)]
+            env: Env,
+        }
+        #[derive(clap::Subcommand)]
+        enum Env {
+            Env(EnvArgs),
+        }
+        let split = |words: &[&str]| {
+            let line = [&["bailey", "env", "enter"], words].concat();
+            let Env::Env(args) = <Line as clap::Parser>::parse_from(&line).env;
+            let EnvCommand::Enter { name, command, .. } = args.command else {
+                panic!("{line:?}");
+            };
+            let (name, command) =
+                split_session(name, command, line.iter().map(|word| OsString::from(*word)));
+            let words = |words: Vec<OsString>| {
+                let words = words.into_iter().map(|word| word.into_string().unwrap());
+                words.collect::<Vec<_>>().join(" ")
+            };
+            (name.map(|name| words(vec![name])), words(command))
+        };
+        let work = Some("work".to_owned());
+        assert_eq!(split(&[]), (None, String::new()));
+        assert_eq!(split(&["work"]), (work.clone(), String::new()));
+        assert_eq!(split(&["--", "ls", "-l"]), (None, "ls -l".into()));
+        assert_eq!(split(&["--quiet", "--", "ls"]), (None, "ls".into()));
+        assert_eq!(
+            split(&["work", "--", "ls", "-l"]),
+            (work.clone(), "ls -l".into())
+        );
+        assert_eq!(
+            split(&["work", "--quiet", "--", "ls"]),
+            (work.clone(), "ls".into())
+        );
+        assert_eq!(split(&["work", "ls", "-l"]), (work, "ls -l".into()));
+    }
 }

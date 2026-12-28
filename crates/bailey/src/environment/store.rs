@@ -243,7 +243,7 @@ impl Environment {
         };
         let _ = fs::remove_dir_all(&incoming.dir);
         if error.kind() == io::ErrorKind::DirectoryNotEmpty {
-            anyhow::bail!("an environment called `{name}` already exists");
+            anyhow::bail!("an environment called `{name}` already exists; choose another name");
         }
         anyhow::bail!("`{name}` could not be created: {error}")
     }
