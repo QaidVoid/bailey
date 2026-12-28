@@ -17,6 +17,7 @@ kernel:
   user namespaces: yes
   workspace overlay: available
   environments: available, with up to 63 user namespaces inside
+  containers in environments: available, with 65536 ids
   cgroup delegation: no
     resource limits will be skipped
     systemd is not init; there is no user manager to ask

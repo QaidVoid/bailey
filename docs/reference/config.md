@@ -113,7 +113,7 @@ CRI-O, k3s, Incus, LXD and Docker Desktop at their usual paths. Where a granted 
 holds one of them, it is empty in the sandbox. A run that cannot do that is refused if a
 program in it could connect: one with `self_fuse`, or one without isolation on a kernel
 before 7.1. See the [limitations](/security/limitations#the-host-s-container-engine) for
-what is not found.
+what is not found. An [environment](/guide/containers) can run an engine of its own.
 
 ### Placing a grant somewhere else
 

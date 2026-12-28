@@ -54,6 +54,7 @@ export default defineConfig({
             { text: 'A confined shell', link: '/guide/shell' },
             { text: 'A copy-on-write workspace', link: '/guide/workspace' },
             { text: 'Environments for coding agents', link: '/guide/agent-environments' },
+            { text: 'Containers in an environment', link: '/guide/containers' },
             { text: 'Shell integration', link: '/guide/hook' },
             { text: 'Configuration', link: '/guide/configuration' },
             { text: 'Trusting a config', link: '/guide/trusting-a-config' },

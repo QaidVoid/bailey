@@ -63,7 +63,8 @@ that you installed in your home.
 ## Sandboxes inside
 
 Up to 63 user namespaces may exist inside at a time. That is enough for tools
-such as bubblewrap, and for agents and browsers that sandbox their own children.
+such as bubblewrap, and for agents and browsers that sandbox their own children. With
+`--containers` an environment also [runs Podman](/guide/containers).
 
 ::: warning This opens kernel code that an ordinary run keeps closed
 A program that may create a user namespace reaches parts of the kernel that only

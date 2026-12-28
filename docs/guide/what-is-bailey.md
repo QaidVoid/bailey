@@ -52,7 +52,8 @@ cannot quietly bless a program's call home.
 ## What bailey is not
 
 - **Not a container runtime.** There is no image, no layer store, no registry.
-  Bailey runs the binary that is already on your disk.
+  Bailey runs the binary that is already on your disk, which can be
+  [Podman in an environment](/guide/containers).
 - **Not a VM.** The program runs on your kernel, at native speed. The trade-off is
   that the kernel's sandboxing primitives are the ceiling on what can be enforced.
 - **Not malware analysis.** Audit mode tells you what a program did during one

@@ -350,6 +350,10 @@ environment and apply above every config file each time it starts. A file named 
 and an agent may be able to change it. Run `update` to take over a later version.
 Flags that no start could use are refused.
 
+`--containers` gives the environment the ids that the host assigns to you, so that
+[Podman works in it](/guide/containers). It is kept like the other flags, and refused with
+the reason where the host has no such ids.
+
 `enter` says what holds in the environment and what does not. `--quiet` leaves that
 out. The session starts in the directory you are in when that is within the
 project, and in the project otherwise.
