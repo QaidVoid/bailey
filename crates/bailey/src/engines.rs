@@ -3,7 +3,9 @@
 //! Whoever can talk to one can have it mount any file of the host into a new
 //! container, so a grant of its socket is a grant of everything.
 
+use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 
 use crate::policy::{Access, Policy, behind_links};
@@ -30,6 +32,17 @@ const SESSION: [&str; 5] = ["docker.sock", "docker", "podman", "containerd", "bu
 /// The same for Docker Desktop, beneath the home.
 const HOME: [&str; 2] = [".docker/run", ".docker/desktop"];
 
+/// What engines call the socket in a directory of theirs.
+const SOCKETS: [&str; 7] = [
+    "docker.sock",
+    "podman.sock",
+    "containerd.sock",
+    "containerd/containerd.sock",
+    "buildkitd.sock",
+    "crio.sock",
+    "unix.socket",
+];
+
 fn places() -> Vec<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let system = SYSTEM.iter().map(PathBuf::from);
@@ -49,6 +62,25 @@ fn real(path: &Path) -> PathBuf {
     path.canonicalize()
         .or_else(|_| behind_links(path))
         .unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Whether the user could connect to the engine at `place`, now or once it made
+/// its socket there. Of a directory that cannot be listed, the usual names count.
+fn connectable(place: &Path) -> bool {
+    let name = CString::new(place.as_os_str().as_bytes());
+    if name.is_ok_and(|name| unsafe { libc::access(name.as_ptr(), libc::W_OK) } == 0) {
+        return true;
+    }
+    if !place.is_dir() {
+        return false;
+    }
+    match place.read_dir() {
+        Ok(entries) => entries.flatten().any(|entry| {
+            let kind = entry.file_type();
+            kind.is_ok_and(|kind| kind.is_dir() || kind.is_socket()) && connectable(&entry.path())
+        }),
+        Err(_) => SOCKETS.iter().any(|name| connectable(&place.join(name))),
+    }
 }
 
 /// The places of engines that are on this host, with links resolved.
@@ -83,10 +115,7 @@ pub(crate) fn granted(policy: &Policy) -> Option<String> {
 /// whether the kernel asks for a grant to connect.
 pub(crate) fn exposed(policy: &Policy, mediated: bool) -> Option<String> {
     let mut places = present();
-    places.retain(|place| {
-        let name = std::ffi::CString::new(place.as_os_str().as_bytes());
-        name.is_ok_and(|name| unsafe { libc::access(name.as_ptr(), libc::W_OK) } == 0)
-    });
+    places.retain(|place| connectable(place));
     let grants = policy.filesystem.iter();
     let mut open = grants.filter(|rule| !mediated || rule.access.contains(Access::CONNECT));
     open.find_map(|rule| {

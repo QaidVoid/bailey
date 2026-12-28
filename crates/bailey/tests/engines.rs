@@ -115,3 +115,19 @@ fn an_engine_that_cannot_be_covered_refuses_the_run() {
         assert_eq!(said.contains("container engine"), refused, "{flag}: {said}");
     }
 }
+
+/// An engine shared by a group is often in a directory that only root writes.
+#[test]
+fn a_socket_in_a_closed_directory_refuses_the_run() {
+    let host = Host::new();
+    let engine = host.path("home/.docker/run");
+    for mode in [0o555, 0o111] {
+        fs::set_permissions(&engine, fs::Permissions::from_mode(mode)).unwrap();
+        let args = ["run", "--no-isolate", "--allow-connect", "../.docker"];
+        let output = host.run(&[&args[..], &["/bin/true"]].concat());
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(125), "{mode:o}: {said}");
+        assert!(said.contains("container engine"), "{mode:o}: {said}");
+    }
+    fs::set_permissions(&engine, fs::Permissions::from_mode(0o755)).unwrap();
+}
