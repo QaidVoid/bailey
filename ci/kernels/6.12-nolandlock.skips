@@ -51,6 +51,7 @@ network::auto_mode_uses_the_private_namespace # the host's address is the sandbo
 ? network::configured_broker_confines_the_run # this pasta cannot map the host loopback for a broker
 network::deny_inside_an_allowed_range # the host's address is the sandbox's own (QEMU slirp)
 network::dns_dropped_without_a_wildcard_rule # the host's address is the sandbox's own (QEMU slirp)
+? network::dns_over_tcp_reaches_the_forwarder # this pasta lacks an option the test needs
 network::every_stream_protocol_respects_port_rules # landlock does not enforce port rules before ABI 4
 ? network::proxy_net_occupied_publication_fails_before_hooks_or_target # this pasta lacks an option the test needs
 ? network::proxy_net_publishes_only_requested_loopback_tcp_and_keeps_forwarding # this pasta lacks an option the test needs

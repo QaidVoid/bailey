@@ -1451,9 +1451,13 @@ print('dns-ok')
 
 /// The forwarder answers DNS over TCP as well, which a truncated or large
 /// answer drives the resolver to: the netfilter allowance must carry it.
+/// A pasta from before `--map-host-loopback` forwards DNS over UDP alone.
 #[test]
 fn dns_over_tcp_reaches_the_forwarder() {
     if !proxy_net_available() {
+        return;
+    }
+    if pasta_lacks("--map-host-loopback") {
         return;
     }
     let output = run_python(
@@ -1560,7 +1564,9 @@ fn deny_inside_an_allowed_range() {
             "[network]\n\
              egress_allow = [\n\
              \x20 {{ host = \"{v4}/24\", port = {carried} }},\n\
+             \x20 {{ host = \"{v4}/24\", port = {carried}, protocol = \"udp\" }},\n\
              \x20 {{ host = \"{v4}/24\", port = {denied} }},\n\
+             \x20 {{ host = \"{v4}/24\", port = {denied}, protocol = \"udp\" }},\n\
              \x20 {{ host = \"{v6}/64\", port = {carried} }},\n\
              \x20 {{ host = \"{v6}/64\", port = {denied} }},\n\
              ]\n\
