@@ -11,7 +11,8 @@ if [[ $- == *i* ]]; then
     __bailey_hook() {
         local code=$?
         __bailey_hook_arrive || :
-        return "$code"
+        # With `set -e` a status that is handed on would end the shell.
+        [[ $- == *e* ]] || return "$code"
     }
 
     __bailey_hook_arrive() {
@@ -20,8 +21,12 @@ if [[ $- == *i* ]]; then
         __bailey_hook_last="$PWD"
 
         local IFS=' ' here state project words message reply
+        local -a within=()
         here="$(pwd -P)"
-        [[ "$here/" == "${__bailey_hook_entered-}/"* ]] || __bailey_hook_entered=
+        for project in "${__bailey_hook_entered[@]}"; do
+            [[ "$here/" == "$project/"* ]] && within+=("$project")
+        done
+        __bailey_hook_entered=("${within[@]}")
         IFS=$'\t' read -r state project words message \
             < <(command bailey hook status --porcelain 2>/dev/null)
         [[ "$project" == "${__bailey_hook_project-}" ]] && return
@@ -46,8 +51,10 @@ if [[ $- == *i* ]]; then
                 fi
                 ;;
             enter)
-                [[ "$project" == "${__bailey_hook_entered-}" ]] && return
-                __bailey_hook_entered="$project"
+                for here in "${__bailey_hook_entered[@]}"; do
+                    [[ "$here" == "$project" ]] && return
+                done
+                __bailey_hook_entered+=("$project")
                 printf '%s\n' "bailey: entering it; \`exit\` leads back here" >&2
                 ;;
             *) return ;;
@@ -57,6 +64,7 @@ if [[ $- == *i* ]]; then
         command bailey $words
     }
 
+    __bailey_hook_entered=()
     case "${PROMPT_COMMAND-}" in
         *__bailey_hook*) ;;
         *) PROMPT_COMMAND="__bailey_hook${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;;

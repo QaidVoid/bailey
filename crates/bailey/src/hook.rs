@@ -71,10 +71,10 @@ impl Notice {
             "info"
         };
         let project = self.project.to_string_lossy();
+        let project = project.replace('\t', "\\t").replace('\n', "\\n");
         let command = self.entry.as_ref().map(Entry::command);
         format!(
-            "{state}\t{}\t{}\t{}",
-            project.escape_debug(),
+            "{state}\t{project}\t{}\t{}",
             command.unwrap_or_else(|| "-".into()),
             self.message
         )

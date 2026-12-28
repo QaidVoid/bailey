@@ -292,11 +292,16 @@ impl User {
     /// One whose project has a config, which is trusted.
     fn trusting() -> Self {
         let user = Self::new();
-        let config = user.path("proj/bailey.toml");
-        fs::write(&config, "[filesystem]\nread = [\".\"]\n").unwrap();
-        let trusted = user.command(bailey()).arg("trust").arg(&config).output();
-        assert!(trusted.unwrap().status.success());
+        user.trust(&user.path("proj"));
         user
+    }
+
+    /// Give `project` a config that is trusted.
+    fn trust(&self, project: &Path) {
+        let config = project.join("bailey.toml");
+        fs::write(&config, "[filesystem]\nread = [\".\"]\n").unwrap();
+        let trusted = self.command(bailey()).arg("trust").arg(&config).output();
+        assert!(trusted.unwrap().status.success());
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -530,9 +535,14 @@ fn a_config_of_a_parent_is_named_as_it_is_typed() {
 #[test]
 fn a_shell_stays_outside_after_a_project_within_the_one_it_left() {
     for shell in shells() {
-        let user = User::trusting();
-        fs::write(user.path("proj/deep/bailey.toml"), "").unwrap();
-        std::os::unix::fs::symlink(user.path("proj"), user.path("link")).unwrap();
+        let user = User::new();
+        fs::rename(user.path("proj"), user.path("it's a \\ proj")).unwrap();
+        let project = user.path("it's a \\ proj");
+        user.trust(&project);
+        fs::create_dir(project.join("own")).unwrap();
+        user.trust(&project.join("own"));
+        fs::write(project.join("deep/bailey.toml"), "").unwrap();
+        std::os::unix::fs::symlink(&project, user.path("link")).unwrap();
         let mut terminal = Terminal::start(user.shell(shell, "--enter"));
         says(&mut terminal, "cd link", "`exit` leads back");
         says(&mut terminal, WHERE, "[1]");
@@ -541,8 +551,14 @@ fn a_shell_stays_outside_after_a_project_within_the_one_it_left() {
         says(&mut terminal, "cd deep", "not accepted");
         says(&mut terminal, "cd ..", "");
         says(&mut terminal, WHERE, "[]");
+        says(&mut terminal, "cd own", "`exit` leads back");
+        says(&mut terminal, WHERE, "[1]");
+        terminal.send("exit\n");
+        says(&mut terminal, WHERE, "[]");
         says(&mut terminal, "cd ..", "");
-        says(&mut terminal, "cd proj", "`exit` leads back");
+        says(&mut terminal, WHERE, "[]");
+        says(&mut terminal, "cd ..", "");
+        says(&mut terminal, "cd link", "`exit` leads back");
         says(&mut terminal, WHERE, "[1]");
         terminal.send("exit\nexit\n");
         terminal.finish();
@@ -573,6 +589,7 @@ fn the_hook_gets_along_with_the_options_of_a_shell() {
         fs::write(&rc, format!("{before}{options}\n{hook}")).unwrap();
         let mut terminal = Terminal::start(command);
         says(&mut terminal, "cd bin", "");
+        says(&mut terminal, "false && true", "");
         says(&mut terminal, inside, "[]");
         if shell == "zsh" {
             says(&mut terminal, "true", "two");
