@@ -83,7 +83,7 @@ impl Notice {
 
 /// What to say about the project the shell is in.
 ///
-/// That is the nearest directory, up to the home, that has an environment or a
+/// That is the nearest directory, beneath the home if it is there, that has an environment or a
 /// config. The environment is preferred, because the changes made in it are held
 /// back.
 pub fn notice() -> Option<Notice> {
@@ -101,12 +101,8 @@ pub fn notice() -> Option<Notice> {
 
     let home = world::real_home().and_then(|home| home.canonicalize().ok());
     let environments = environment::projects().unwrap_or_default();
-    let above = cwd
-        .ancestors()
-        .skip(1)
-        .take_while(|dir| home.as_deref() != Some(dir));
-    std::iter::once(cwd.as_path())
-        .chain(above)
+    cwd.ancestors()
+        .take_while(|dir| home.as_deref() != Some(dir))
         .enumerate()
         .find_map(|(depth, dir)| {
             about_environments(&environments, dir, depth).or_else(|| about_config(dir, depth))
@@ -302,7 +298,7 @@ fn posix_wrappers() -> String {
             continue;
         }
         out.push_str(&format!(
-            "{name}() {{ command bailey run {name} \"$@\"; }}\n"
+            "function {name} {{ command bailey run {name} \"$@\"; }}\n"
         ));
     }
     out

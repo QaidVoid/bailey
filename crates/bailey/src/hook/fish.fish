@@ -15,6 +15,10 @@ if status is-interactive
         end
         set -g __bailey_hook_last $PWD
 
+        if not string match -q -- "$__bailey_hook_entered/*" (pwd -P | string collect)/
+            set -g __bailey_hook_entered
+        end
+
         set -l fields (command bailey hook status --porcelain 2>/dev/null | string split \t)
         set -l project "$fields[2]"
         if test "$project" = "$__bailey_hook_project"
@@ -42,6 +46,10 @@ if status is-interactive
                     return
                 end
             case enter
+                if test "$project" = "$__bailey_hook_entered"
+                    return
+                end
+                set -g __bailey_hook_entered $project
                 printf '%s\n' "bailey: entering it; `exit` leads back here" >&2
             case '*'
                 return

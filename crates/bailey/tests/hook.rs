@@ -522,6 +522,66 @@ fn a_config_of_a_parent_is_named_as_it_is_typed() {
         stdout(&output.output().unwrap())
     };
     assert!(status("proj/deep/er").ends_with("bailey trust ../../bailey.toml\n"));
-    assert!(status("").ends_with("bailey trust ./bailey.toml\n"));
-    assert_eq!(status("bin"), "", "a config of the home is not a project's");
+    for dir in ["", "bin"] {
+        assert_eq!(status(dir), "", "a config of the home is not a project's");
+    }
+}
+
+#[test]
+fn a_shell_stays_outside_after_a_project_within_the_one_it_left() {
+    for shell in shells() {
+        let user = User::trusting();
+        fs::write(user.path("proj/deep/bailey.toml"), "").unwrap();
+        std::os::unix::fs::symlink(user.path("proj"), user.path("link")).unwrap();
+        let mut terminal = Terminal::start(user.shell(shell, "--enter"));
+        says(&mut terminal, "cd link", "`exit` leads back");
+        says(&mut terminal, WHERE, "[1]");
+        terminal.send("exit\n");
+        says(&mut terminal, WHERE, "[]");
+        says(&mut terminal, "cd deep", "not accepted");
+        says(&mut terminal, "cd ..", "");
+        says(&mut terminal, WHERE, "[]");
+        says(&mut terminal, "cd ..", "");
+        says(&mut terminal, "cd proj", "`exit` leads back");
+        says(&mut terminal, WHERE, "[1]");
+        terminal.send("exit\nexit\n");
+        terminal.finish();
+    }
+}
+
+#[test]
+fn the_hook_gets_along_with_the_options_of_a_shell() {
+    let inside = "echo \"[${BAILEY_SANDBOX-}]\"";
+    let installed = shells();
+    for (shell, options) in [
+        ("bash", "set -eu; IFS=$'\\n'"),
+        ("zsh", "setopt ksh_arrays no_unset; IFS=$'\\n'"),
+    ] {
+        if !installed.contains(&shell) {
+            continue;
+        }
+        let user = User::trusting();
+        let config = user.path("config/bailey/profiles");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(config.join("own.toml"), "applies_to = [\"my-tool\"]\n").unwrap();
+        let command = user.shell(shell, "--enter --wrap");
+        let rc = user.path(if shell == "zsh" { ".zshrc" } else { "rc" });
+        let hook = fs::read_to_string(&rc).unwrap();
+        let before = "alias my-tool='my-tool --fast'\n\
+                      p1() { echo one; }\np2() { echo two; }\n\
+                      precmd_functions=(p1 p2)\n";
+        fs::write(&rc, format!("{before}{options}\n{hook}")).unwrap();
+        let mut terminal = Terminal::start(command);
+        says(&mut terminal, "cd bin", "");
+        says(&mut terminal, inside, "[]");
+        if shell == "zsh" {
+            says(&mut terminal, "true", "two");
+        }
+        says(&mut terminal, "cd ../proj", "`exit` leads back");
+        says(&mut terminal, inside, "[1]");
+        terminal.send("exit\n");
+        says(&mut terminal, inside, "[]");
+        terminal.send("exit\n");
+        terminal.finish();
+    }
 }

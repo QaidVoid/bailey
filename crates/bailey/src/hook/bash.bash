@@ -10,7 +10,7 @@
 if [[ $- == *i* ]]; then
     __bailey_hook() {
         local code=$?
-        __bailey_hook_arrive
+        __bailey_hook_arrive || :
         return "$code"
     }
 
@@ -19,7 +19,9 @@ if [[ $- == *i* ]]; then
         [[ "${BAILEY_HOOK-}" == off || "$PWD" == "${__bailey_hook_last-}" ]] && return
         __bailey_hook_last="$PWD"
 
-        local state project words message reply
+        local IFS=' ' here state project words message reply
+        here="$(pwd -P)"
+        [[ "$here/" == "${__bailey_hook_entered-}/"* ]] || __bailey_hook_entered=
         IFS=$'\t' read -r state project words message \
             < <(command bailey hook status --porcelain 2>/dev/null)
         [[ "$project" == "${__bailey_hook_project-}" ]] && return
@@ -43,7 +45,11 @@ if [[ $- == *i* ]]; then
                     return
                 fi
                 ;;
-            enter) printf '%s\n' "bailey: entering it; \`exit\` leads back here" >&2 ;;
+            enter)
+                [[ "$project" == "${__bailey_hook_entered-}" ]] && return
+                __bailey_hook_entered="$project"
+                printf '%s\n' "bailey: entering it; \`exit\` leads back here" >&2
+                ;;
             *) return ;;
         esac
         # The command is one or more plain words, which bailey chose.

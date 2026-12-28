@@ -20,6 +20,7 @@ if [[ -o interactive ]]; then
         [[ "${BAILEY_HOOK-}" == off || "$PWD" == "${__bailey_hook_last-}" ]] && return
         typeset -g __bailey_hook_last="$PWD"
 
+        [[ "${PWD:A}/" == "${__bailey_hook_entered-}/"* ]] || typeset -g __bailey_hook_entered=
         local line state project words message reply
         line="$(command bailey hook status --porcelain 2>/dev/null)"
         local -a fields=("${(@ps:\t:)line}")
@@ -43,13 +44,22 @@ if [[ -o interactive ]]; then
                     return
                 fi
                 ;;
-            enter) print -r -- "bailey: entering it; \`exit\` leads back here" >&2 ;;
+            enter)
+                [[ "$project" == "${__bailey_hook_entered-}" ]] && return
+                typeset -g __bailey_hook_entered="$project"
+                print -r -- "bailey: entering it; \`exit\` leads back here" >&2
+                ;;
             *) return ;;
         esac
-        command bailey ${=words}
+        command bailey ${(s: :)words}
     }
 
-    typeset -ga __bailey_hook_declined precmd_functions
-    (( ${precmd_functions[(Ie)__bailey_hook]} )) ||
-        precmd_functions=(__bailey_hook $precmd_functions)
+    __bailey_hook_install() {
+        emulate -L zsh
+        typeset -ga __bailey_hook_declined precmd_functions
+        (( ${precmd_functions[(Ie)__bailey_hook]} )) ||
+            precmd_functions=(__bailey_hook $precmd_functions)
+    }
+    __bailey_hook_install
+    unfunction __bailey_hook_install
 fi

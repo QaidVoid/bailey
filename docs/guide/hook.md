@@ -76,7 +76,9 @@ to read your environment are left alone.
 
 ::: warning What still runs outside
 - Your shell outside runs the hooks of other tools, such as mise and direnv, when you
-  arrive and after each `exit`. Put bailey's line before theirs, and see
+  arrive and after each `exit`. mise acts on the change of directory itself, which is
+  before bailey enters whatever the order of the two lines is. What keeps a program from
+  leaving a file for them is an environment or an overlay. See
   [files that run by themselves](/guide/workspace#files-that-run-by-themselves).
 - A `pre_launch` hook in the config runs on `cd`. You accepted it with `bailey trust`,
   and a changed file has to be accepted again.
