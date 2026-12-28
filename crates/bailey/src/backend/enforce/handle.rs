@@ -19,7 +19,8 @@ use crate::backend::{BackendError, fdpass, forward, fuse, isolation, relay};
 use crate::event::Usage;
 use crate::launch::signals;
 use crate::registry::{self, Claim, Process, Running};
-use crate::workspace;
+use crate::workspace::layer::size;
+use crate::workspace::{self, Waited};
 
 /// How a run ended.
 ///
@@ -478,9 +479,22 @@ impl RunHandle {
         let target = self.started.target.try_clone()?;
         let _following = signals::follow(&target);
         let mut reach = None;
-        if self.outcome.is_none() && !self.started.target.wait_exit(self.deadline)? {
+        let waited = match &self.workspace {
+            _ if self.outcome.is_some() => Waited::Ended,
+            Some(session) => session.wait(&self.started.target, self.deadline)?,
+            None if self.started.target.wait_exit(self.deadline)? => Waited::Ended,
+            None => Waited::Late,
+        };
+        if let (Waited::Full(used), Some(session)) = (waited, &self.workspace) {
+            tell!(
+                "bailey: ended the run: its layer holds {}, and may hold {}",
+                size(used),
+                size(session.cap)
+            );
+        }
+        if waited != Waited::Ended {
             match self.kill() {
-                Ok(reached) => reach = Some(reached),
+                Ok(reached) => reach = (waited == Waited::Late).then_some(reached),
                 Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
                 Err(error) => return Err(BackendError::Io(error)),
             }
@@ -520,7 +534,8 @@ impl RunHandle {
             setup.cgroup.wait_empty();
         }
         drop(setup);
-        if let (Some(session), Some(layer)) = (self.workspace.take(), self.started.layer.take()) {
+        if let Some(session) = self.workspace.take() {
+            let layer = self.started.layer.take();
             self.report.workspace = Some(session.settle(layer, &exit, self.summary));
         }
         match self.summary {

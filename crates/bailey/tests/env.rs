@@ -1739,6 +1739,222 @@ fn an_apply_refuses_what_changed_on_both_sides() {
 }
 
 #[test]
+fn an_edit_that_a_later_session_saw_is_no_conflict() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.enter("echo one > b").succeeded();
+    user.write("a", "user\n");
+    user.enter("echo agent >> a").succeeded();
+    user.enter("true").succeeded();
+    user.env(&["apply", "work"]).succeeded();
+    assert_eq!(user.read("a"), "user\nagent\n");
+}
+
+#[test]
+fn an_edit_that_the_layer_hides_is_a_conflict() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.enter("echo one > a").succeeded();
+    user.write("a", "user\n");
+    user.enter("echo two > a").succeeded();
+    user.enter("echo three > a").succeeded();
+    user.env(&["apply", "work"])
+        .exited(1)
+        .says("a: changed in the project too")
+        .says("--theirs a");
+    assert_eq!(user.read("a"), "user\n");
+}
+
+#[test]
+fn an_edit_between_a_read_and_a_replacement_is_a_conflict() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.enter("true").succeeded();
+    let mut child = user
+        .session("cat a > c; echo read; read go; echo agent >> c; mv c a")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = [0; 5];
+    let mut stdout = child.stdout.take().unwrap();
+    stdout.read_exact(&mut said).unwrap();
+    user.write("a", "user\n");
+    drop(child.stdin.take());
+    child.wait().unwrap();
+    user.env(&["apply", "work"])
+        .exited(1)
+        .says("a: changed in the project too");
+}
+
+#[test]
+fn a_record_without_moments_has_one_for_the_layer() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.enter("echo one > b").succeeded();
+    fs::remove_file(user.store("moments.json")).unwrap();
+    user.set_record(|record| drop(record.as_object_mut().unwrap().remove("period")));
+    user.write("b", "user\n");
+    user.enter("echo two > b").succeeded();
+    user.env(&["apply", "work"])
+        .exited(1)
+        .says("b: changed in the project too");
+}
+
+#[test]
+fn a_part_of_the_changes_is_applied() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    fs::create_dir(user.project("src")).unwrap();
+    user.write("src/main", "main\n");
+    user.enter(
+        "echo agent > a; rm b; mkdir -p new/deep src/in; echo 1 > new/deep/one; echo 2 > new/two; \
+         chmod 555 new; mv src/main src/moved; echo x > src/in/x",
+    )
+    .succeeded();
+    user.env(&["apply", "work", "--", "new/deep", "a"])
+        .succeeded()
+        .says("applied a part of `work`")
+        .says("still pending in `work`: ");
+    assert_eq!(user.read("a"), "agent\n");
+    assert_eq!(user.read("new/deep/one"), "1\n");
+    assert!(!user.project("new/two").exists());
+    assert_eq!(user.read("b"), "b\n");
+
+    let differs = user.env(&["diff", "work"]).succeeded().stdout;
+    assert!(!differs.contains("new/deep"), "{differs}");
+    user.write("new/deep/user", "user\n");
+    user.enter("cat a new/deep/one new/two new/deep/user src/moved; test ! -e b")
+        .succeeded()
+        .prints("agent\n1\n2\nuser\nmain\n");
+
+    user.env(&["apply", "work", "--", "src/in"]).succeeded();
+    user.env(&["apply", "work"]).succeeded();
+    assert_eq!(user.read("new/two"), "2\n");
+    assert_eq!(user.read("new/deep/user"), "user\n");
+    assert_eq!(user.read("src/moved"), "main\n");
+    assert!(!user.project("b").exists() && !user.project("src/main").exists());
+    let mode = fs::metadata(user.project("new")).unwrap().permissions();
+    assert_eq!(mode.mode() & 0o777, 0o555);
+    fs::set_permissions(user.project("new"), fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn a_conflict_is_left_for_later_or_settled() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.enter("echo agent > a; echo agent > b; rm -f gone")
+        .succeeded();
+    for name in ["a", "b"] {
+        user.write(name, "user\n");
+    }
+    user.enter("echo c > c").succeeded();
+    user.env(&["apply", "work", "--except", "a", "--except", "b"])
+        .succeeded();
+    assert_eq!(user.read("c"), "c\n");
+    user.env(&["apply", "work", "--theirs", "a"])
+        .exited(1)
+        .says("b: changed in the project too");
+    assert_eq!(user.read("a"), "user\n");
+    let said = user
+        .env(&["apply", "work", "--theirs", "a", "--", "a"])
+        .succeeded()
+        .stderr;
+    assert_eq!(user.read("a"), "agent\n");
+    let kept = said.split(" is in ").nth(1).unwrap();
+    let kept = Path::new(kept.split(',').next().unwrap()).join("a");
+    assert_eq!(fs::read_to_string(kept).unwrap(), "user\n");
+    assert_eq!(user.read("b"), "user\n");
+    user.env(&["apply", "work", "--theirs", "."])
+        .exited(1)
+        .says("needs the path");
+}
+
+#[test]
+fn a_part_of_the_changes_is_dropped() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.enter("echo agent > a; rm b; mkdir -p new; echo 1 > new/one; echo 2 > new/two")
+        .succeeded();
+    user.env(&["reset", "work", "--", "a", "new/one"])
+        .succeeded()
+        .says("dropped a part");
+    user.enter("cat a; ls new; test ! -e b")
+        .succeeded()
+        .prints("a\ntwo\n");
+    user.env(&["reset", "work", "--", "gone"])
+        .exited(1)
+        .says("nothing at `gone` was changed");
+    user.env(&["reset", "--except", "new/two"]).succeeded();
+    user.enter("cat b; ls new").succeeded().prints("b\ntwo\n");
+    user.env(&["reset", "--", "."]).succeeded();
+    let left = user.env(&["diff"]).succeeded().stdout;
+    assert!(left.contains("0 added, 0 modified, 0 deleted"), "{left}");
+}
+
+#[test]
+fn an_apply_that_was_killed_after_it_wrote_is_finished() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.enter("echo agent > a; mkdir new; echo 1 > new/one; echo 2 > new/two")
+        .succeeded();
+    user.write("a", "agent\n");
+    fs::create_dir(user.project("new")).unwrap();
+    user.write("new/one", "1\n");
+    user.set_record(|record| {
+        let applied = ["a", "new", "new/one"];
+        record["apply"] = serde_json::json!({"partial": {"applied": applied, "failure": null}});
+    });
+    user.env(&["apply", "work"])
+        .succeeded()
+        .says("still pending in `work`: 1 added")
+        .says("applied `work`");
+    assert_eq!(user.read("new/two"), "2\n");
+    assert_eq!(user.read("new/one"), "1\n");
+}
+
+/// What was written is the project's, so an interruption while it is taken out
+/// of the layer loses nothing.
+#[test]
+fn what_was_applied_and_is_still_in_the_layer_is_no_change() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.enter("echo agent > a; mkdir new; echo 1 > new/one; echo c > c")
+        .succeeded();
+    user.env(&["apply", "work", "--except", "c"]).succeeded();
+    for name in ["a", "new/one"] {
+        let layer = user.project_layer(name);
+        fs::create_dir_all(layer.parent().unwrap()).unwrap();
+        fs::copy(user.project(name), layer).unwrap();
+    }
+    let differs = user.env(&["diff", "work"]).succeeded().stdout;
+    assert!(
+        differs.contains("1 added, 0 modified, 0 deleted"),
+        "{differs}"
+    );
+    user.env(&["apply", "work"]).succeeded();
+    assert_eq!(user.read("c"), "c\n");
+}
+
+#[test]
 fn an_apply_that_stopped_part_way_needs_a_reset() {
     if !environments() {
         return;

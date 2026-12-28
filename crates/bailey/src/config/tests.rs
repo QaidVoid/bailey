@@ -10,7 +10,7 @@ use crate::config::read::{
 use crate::config::values::{expand_flag_path, normalize_lexical, parse_address, parse_size};
 use crate::policy::{
     Access, DenyRule, Destination, DnsSetting, Egress, EgressRule, NetworkMode, OnExit, Policy,
-    PortForward, Protocol,
+    PortForward, Protocol, Storage,
 };
 
 /// A layer found by no discovery walk, as a profile or the global config
@@ -74,7 +74,7 @@ fn workspace_scalars_follow_the_nearest_layer() {
     let layers = [
         layer(
             "/work",
-            "[workspace]\noverlay = \"a\"\non_exit = \"commit\"",
+            "[workspace]\noverlay = \"a\"\non_exit = \"commit\"\nstorage = \"disk\"",
         ),
         layer("/work/near", "[workspace]\noverlay = \"b\""),
     ];
@@ -83,6 +83,11 @@ fn workspace_scalars_follow_the_nearest_layer() {
     assert_eq!(
         workspace.overlay_source.as_deref(),
         Some("/work/near/bailey.toml")
+    );
+    assert_eq!(workspace.storage, Storage::Disk);
+    assert_eq!(
+        workspace.storage_source.as_deref(),
+        Some("/work/bailey.toml")
     );
     assert_eq!(workspace.on_exit, OnExit::Commit);
     assert_eq!(

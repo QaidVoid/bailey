@@ -422,6 +422,106 @@ fn a_moved_entry_does_not_conflict_where_nothing_was() {
     assert_eq!(fixture.conflicts(&changes), [""; 0]);
 }
 
+fn parts(only: &[&str], except: &[&str]) -> Parts {
+    let paths = |paths: &[&str]| paths.iter().map(PathBuf::from).collect();
+    Parts {
+        only: paths(only),
+        except: paths(except),
+        theirs: Vec::new(),
+    }
+}
+
+/// A layer with a new directory, a replaced one, a deleted one and a file.
+fn mixed() -> (Fixture, ChangeSet) {
+    let fixture = Fixture::new(|project| {
+        for dir in ["build", "docs", "src"] {
+            fs::create_dir(project.join(dir)).unwrap();
+            fs::write(project.join(dir).join("old"), "old").unwrap();
+        }
+    });
+    fixture.write("build/out", "out");
+    fixture.write("new/deep/a", "a");
+    fixture.write("new/b", "b");
+    fixture.write("src/old", "changed");
+    fixture.write("src/same", "same");
+    fixture.delete("docs");
+    let mut changes = ChangeSet::read(&fixture.files(), &[]).unwrap();
+    replacing(&mut changes, "build");
+    replacing(&mut changes, "new");
+    fixture.compare(&mut changes);
+    (fixture, changes)
+}
+
+#[test]
+fn a_part_is_applied_with_the_new_directories_above_it() {
+    let (fixture, changes) = mixed();
+    let part = changes.select(&parts(&["new/deep", "docs"], &[])).unwrap();
+    fixture.apply(&part);
+    assert_eq!(fixture.read("new/deep/a"), "a");
+    assert!(!fixture.project("new/b").exists());
+    assert!(!fixture.project("docs").exists());
+    assert_eq!(fixture.read("src/old"), "old");
+    let left = changes.without(&part.written_paths());
+    let left: Vec<_> = listed(&left).into_iter().map(|(path, _)| path).collect();
+    assert_eq!(left, ["build", "build/out", "new/b", "src/old", "src/same"]);
+}
+
+#[test]
+fn what_is_left_is_applied_later() {
+    let (fixture, changes) = mixed();
+    let part = changes.select(&parts(&[], &["new/b", "src/old"])).unwrap();
+    fixture.apply(&part);
+    assert_eq!(fixture.read("src/same"), "same");
+    assert!(!fixture.project("build/old").exists());
+    let left = changes.without(&part.written_paths());
+    fixture.apply(&left);
+    assert_eq!(fixture.read("new/b"), "b");
+    assert_eq!(fixture.read("new/deep/a"), "a");
+    assert_eq!(fixture.read("src/old"), "changed");
+}
+
+#[test]
+fn a_part_that_cannot_be_told_is_refused() {
+    let (_fixture, changes) = mixed();
+    for (parts, said) in [
+        (parts(&["build/out"], &[]), "all of `build` was replaced"),
+        (parts(&[], &["docs/old"]), "all of `docs` was replaced"),
+        (
+            parts(&["src", "gone"], &[]),
+            "nothing at `gone` was changed",
+        ),
+        (parts(&["new"], &["new"]), "nothing that was changed is"),
+    ] {
+        let refused = changes.select(&parts).unwrap_err();
+        assert!(refused.contains(said), "{refused}");
+        assert_eq!(changes.dropped_paths(&parts).unwrap_err(), refused);
+    }
+}
+
+#[test]
+fn dropping_a_part_keeps_the_directory_of_the_rest() {
+    let (fixture, changes) = mixed();
+    let gone = changes.dropped_paths(&parts(&["new"], &["new/b"])).unwrap();
+    assert_eq!(gone.len(), 2, "{gone:?}");
+    fixture.apply(&changes.without(&gone));
+    assert_eq!(fixture.read("new/b"), "b");
+    assert!(!fixture.project("new/deep").exists());
+}
+
+#[test]
+fn a_path_is_meant_from_where_the_user_is() {
+    let within = |here: &str, path: &str| {
+        part::within_project(Path::new("/p"), Path::new(here), Path::new(path))
+            .map(|path| path.display().to_string())
+    };
+    assert_eq!(within("/p/src", "a").unwrap(), "src/a");
+    assert_eq!(within("/p/src", "../a/./b/").unwrap(), "a/b");
+    assert_eq!(within("/elsewhere", "a").unwrap(), "a");
+    assert_eq!(within("/elsewhere", "/p/a").unwrap(), "a");
+    assert_eq!(within("/p", ".").unwrap(), "");
+    assert!(within("/p", "../a").unwrap_err().contains("not in /p"));
+}
+
 #[test]
 fn a_symlink_becomes_a_directory() {
     let fixture = Fixture::new(|project| {

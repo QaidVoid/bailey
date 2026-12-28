@@ -21,14 +21,15 @@ pub(crate) fn list(layers: &[Layer]) {
     }
     let width = layers.iter().map(|layer| layer.id.len()).max().unwrap_or(0);
     println!(
-        "{:<width$}  {:<7}  {:>8}  {:<38}  PROJECT",
+        "{:<width$}  {:<11}  {:>8}  {:<38}  PROJECT",
         "ID", "STATE", "AGE", "CHANGES"
     );
     for layer in layers {
         println!(
-            "{:<width$}  {:<7}  {:>8}  {:<38}  {}",
+            "{:<width$}  {:<11}  {:>8}  {:<38}  {}",
             layer.id,
             match layer.record.state {
+                State::Kept if layer.record.interrupted => "interrupted",
                 State::Kept => "kept",
                 State::Partial { .. } => "partial",
             },
@@ -50,6 +51,9 @@ pub(crate) fn show(layer: &Layer) {
     println!("size:    {} of {}", size(record.size), size(record.cap));
     println!("changes: {}", record.changes.counts());
     print!("{}", record.changes.listing(usize::MAX));
+    if record.interrupted {
+        println!("bailey was killed during the run, so its last changes may be incomplete");
+    }
     let State::Partial { applied, failure } = &record.state else {
         return;
     };

@@ -427,6 +427,10 @@ fn apply_layer(acc: &mut Accumulator, layer: &Layer) -> Result<(), ConfigError> 
         acc.workspace.on_exit = on_exit;
         acc.workspace.on_exit_source = Some(layer.path.display().to_string());
     }
+    if let Some(storage) = layer.raw.workspace.storage {
+        acc.workspace.storage = storage;
+        acc.workspace.storage_source = Some(layer.path.display().to_string());
+    }
 
     if let Some(env) = &layer.raw.env {
         if env.reset {

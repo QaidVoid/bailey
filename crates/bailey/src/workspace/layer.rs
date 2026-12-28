@@ -81,12 +81,21 @@ pub(crate) struct Entry {
     /// everything in it.
     pub replaces: bool,
     pub refusal: Option<Refusal>,
+    /// Since when this is based on what the project has, where that is not when
+    /// the run started.
+    #[serde(skip)]
+    pub since: Option<(i64, i64)>,
 }
 
 impl Entry {
     /// Whether applying this takes away whatever is at its path.
     pub(super) fn removes(&self) -> bool {
         !matches!(self.kind, Kind::Directory { replaces: false })
+    }
+
+    /// Since when a change of the project at its path is a conflict.
+    pub(super) fn since(&self, baseline: &Baseline) -> (i64, i64) {
+        self.since.unwrap_or(baseline.started)
     }
 
     pub(super) fn permissions(&self) -> u32 {
@@ -208,6 +217,7 @@ impl ChangeSet {
                             difference: None,
                             replaces: false,
                             refusal,
+                            since: None,
                         }),
                     }
                 }
@@ -315,7 +325,7 @@ impl ChangeSet {
                 None => Ok(None),
             };
             if let (Ok(None), Some(project)) = (&real, project) {
-                entry.copied &= !undisturbed(project, &entry.path, baseline.started);
+                entry.copied &= !undisturbed(project, &entry.path, entry.since(baseline));
             }
             entry.replaces = matches!(&real, Ok(Some(real)) if real.is_dir())
                 && entry.removes()
@@ -577,6 +587,7 @@ fn entry(path: PathBuf, node: &Node) -> Entry {
         difference: None,
         replaces: false,
         refusal,
+        since: None,
     }
 }
 

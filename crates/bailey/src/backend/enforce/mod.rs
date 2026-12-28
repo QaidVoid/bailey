@@ -452,6 +452,7 @@ impl EnforceBackend {
                 .chain(held.into_iter().flat_map(|(lock, entry)| [lock, entry]))
                 .chain([child_errors.as_raw_fd()])
                 .chain(handoff_fd)
+                .chain(session.as_ref().and_then(workspace::Session::lock))
                 .chain(announce.as_ref().map(|(fd, _)| *fd))
                 .collect(),
             forwards: announce,
@@ -460,9 +461,12 @@ impl EnforceBackend {
         if self.summary == Summary::Established {
             report.print_established();
         }
+        let hands_over = session
+            .as_ref()
+            .is_some_and(workspace::Session::is_in_memory);
         let started = match handoff {
             Some((ours, childs)) => {
-                start_isolated(ours, childs, session.is_some(), move || child.confine())
+                start_isolated(ours, childs, hands_over, move || child.confine())
                     .map_err(BackendError::Io)
             }
             None => start_plain(command, move || child.confine()),

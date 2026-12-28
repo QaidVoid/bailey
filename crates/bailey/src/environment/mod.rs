@@ -13,8 +13,9 @@ pub(crate) mod mapping;
 mod owner;
 mod session;
 mod store;
-mod usage;
+pub(crate) mod usage;
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
@@ -32,9 +33,10 @@ use crate::cli::live::{Kind, Listed};
 use crate::launch::root::refuse_root;
 use crate::policy::Policy;
 use crate::profiles;
-use crate::workspace::layer::{shown, size};
+use crate::workspace::layer::{ChangeSet, shown, size};
+use crate::workspace::part::{Moments, Parts};
 use crate::workspace::store::State;
-use crate::workspace::{self, Baseline, DeferredSignals, Host, review};
+use crate::workspace::{self, Baseline, DeferredSignals, Host, RawPath, review, shrink};
 
 /// How many user namespaces may exist beneath an environment's guard. Its own
 /// spends one of them.
@@ -324,7 +326,7 @@ pub(crate) fn diff(name: &str, program: &Path) -> anyhow::Result<()> {
     let record = environment.read()?;
     lend(environment.borrowed(&record), &READER, || {
         let upper = usage::open_own(&environment.upper())?;
-        let changes = workspace::pending(&record.baseline, &upper, &record.denied())?;
+        let changes = environment.pending(&record, &upper)?;
         println!("{}: {}", shown(&record.baseline.project), changes.counts());
         print!("{}", changes.listing(LISTED));
         let project = review::open_project(&record.baseline)?;
@@ -334,9 +336,16 @@ pub(crate) fn diff(name: &str, program: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Write the changes of the environment called `name` to its project.
-pub(crate) fn apply(name: &str) -> anyhow::Result<()> {
-    let (environment, _life, mut record) = hold(name)?;
+/// The project of the environment called `name`.
+pub(crate) fn project(name: &str) -> anyhow::Result<PathBuf> {
+    Ok(Environment::find(name)?.read()?.baseline.project)
+}
+
+/// Write `parts` of the changes of the environment called `name` to its project.
+pub(crate) fn apply(name: &str, parts: &Parts) -> anyhow::Result<()> {
+    let (environment, _life, record) = hold(name)?;
+    let _deferred = DeferredSignals::hold();
+    let mut record = finish(&environment, record)?;
     if record.apply != State::Kept {
         anyhow::bail!(
             "an apply of `{name}` began before and did not complete, so the project may already \
@@ -344,32 +353,46 @@ pub(crate) fn apply(name: &str) -> anyhow::Result<()> {
              with `bailey env reset {name}`"
         );
     }
-    let _deferred = DeferredSignals::hold();
     let range = environment.borrowed(&record);
     lend(range, &READER, || {
         let upper = usage::open_own(&environment.upper())?;
         let baseline = record.baseline.clone();
-        let changes = workspace::pending(&baseline, &upper, &record.denied())?;
+        let pending = environment.pending(&record, &upper)?;
+        let changes = workspace::select(&pending, parts)?;
         eprint!("{}", changes.automatic());
-        let applied = workspace::commit_pending(name, &baseline, &changes, &upper, |begun| {
-            record.apply = begun;
-            environment.write(&record)
-        });
+        let applied =
+            workspace::commit_pending(name, &baseline, &changes, parts, &upper, |begun| {
+                environment.write_moments(&Moments::of(&pending))?;
+                record.apply = begun;
+                environment.write(&record)
+            });
         if let Err(refused) = applied {
             record.apply = refused.state();
             environment.write(&record)?;
-            anyhow::bail!("{refused}");
+            return Err(refused.explained());
         }
+        record.apply = State::Partial {
+            applied: changes.written_paths().into_iter().map(RawPath).collect(),
+            failure: None,
+        };
+        environment.write(&record)?;
         for entry in changes.refused() {
             eprintln!("bailey: left out: {entry}");
         }
+        let part = match parts.is_everything() {
+            true => "",
+            false => "a part of ",
+        };
         eprintln!(
-            "bailey: applied `{name}` to {}: {}",
+            "bailey: applied {part}`{name}` to {}: {}",
             shown(&baseline.project),
             changes.counts()
         );
         Ok(0)
     })?;
+    if !parts.is_everything() {
+        return finish(&environment, environment.read()?).map(drop);
+    }
     lend(range, &OWNER, || {
         environment.empty_layer(&mut environment.read()?)?;
         Ok(0)
@@ -377,15 +400,82 @@ pub(crate) fn apply(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Drop the project changes of the environment called `name`.
-pub(crate) fn reset(name: &str) -> anyhow::Result<()> {
-    let (environment, _life, mut record) = hold(name)?;
+/// Take what an apply wrote to the project out of the layer, unless the apply
+/// stopped before everything was written. Returns the record after that.
+fn finish(environment: &Environment, mut record: Record) -> anyhow::Result<Record> {
+    let gone: HashSet<PathBuf> = match &record.apply {
+        State::Partial {
+            applied,
+            failure: None,
+        } => applied.iter().map(|path| path.0.clone()).collect(),
+        _ => HashSet::new(),
+    };
+    if gone.is_empty() {
+        return Ok(record);
+    }
     lend(environment.borrowed(&record), &OWNER, || {
+        let upper = usage::open_own(&environment.upper())?;
+        let changes = environment.pending(&record, &upper)?;
+        record.apply = State::Kept;
+        take_out(environment, &mut record, &upper, &changes, &gone)?;
+        Ok(0)
+    })?;
+    environment.read()
+}
+
+/// Take the paths that are `gone` from `changes` out of the layer, whose
+/// directory is `upper`, and say what is left.
+fn take_out(
+    environment: &Environment,
+    record: &mut Record,
+    upper: &File,
+    changes: &ChangeSet,
+    gone: &HashSet<PathBuf>,
+) -> anyhow::Result<()> {
+    let project = review::open_project(&record.baseline)?;
+    shrink::level(upper, &project, changes, gone)?;
+    environment.write(record)?;
+    environment.aside(|aside| shrink::take_out(upper, changes, gone, aside))?;
+    let left = environment.pending(record, upper)?;
+    if left.differing().next().is_none() {
+        return Ok(environment.empty_layer(record)?);
+    }
+    eprintln!(
+        "bailey: still pending in `{}`: {}",
+        environment.name,
+        left.counts()
+    );
+    Ok(environment.settled(record)?)
+}
+
+/// Drop `parts` of the project changes of the environment called `name`.
+pub(crate) fn reset(name: &str, parts: &Parts) -> anyhow::Result<()> {
+    let (environment, _life, mut record) = hold(name)?;
+    if !parts.is_everything() {
+        record = finish(&environment, record)?;
+    }
+    if !parts.is_everything() && record.apply != State::Kept {
+        anyhow::bail!(
+            "an apply of `{name}` did not complete, so its changes can only be dropped as a whole"
+        );
+    }
+    lend(environment.borrowed(&record), &OWNER, || {
+        if !parts.is_everything() {
+            let upper = usage::open_own(&environment.upper())?;
+            let changes = environment.pending(&record, &upper)?;
+            let gone = changes.dropped_paths(parts).map_err(anyhow::Error::msg)?;
+            take_out(&environment, &mut record, &upper, &changes, &gone)?;
+            return Ok(0);
+        }
         sweep(&environment, &record);
         environment.empty_layer(&mut record)?;
         Ok(0)
     })?;
-    eprintln!("bailey: dropped the project changes of `{name}`");
+    let what = match parts.is_everything() {
+        true => "the project changes",
+        false => "a part of the project changes",
+    };
+    eprintln!("bailey: dropped {what} of `{name}`");
     Ok(())
 }
 
@@ -393,7 +483,7 @@ pub(crate) fn reset(name: &str) -> anyhow::Result<()> {
 fn sweep(environment: &Environment, record: &Record) {
     if record.apply != State::Kept
         && let Ok(upper) = usage::open_own(&environment.upper())
-        && let Ok(changes) = workspace::pending(&record.baseline, &upper, &record.denied())
+        && let Ok(changes) = environment.pending(record, &upper)
     {
         workspace::sweep(&environment.name, &record.baseline, &changes);
     }
@@ -453,8 +543,8 @@ pub(crate) fn remove(name: &str, force: bool) -> anyhow::Result<()> {
 
 fn remove_held(environment: Environment, record: &Record, force: bool) -> anyhow::Result<()> {
     let name = environment.name.clone();
-    let changes = usage::open_own(&environment.upper())
-        .and_then(|upper| workspace::pending(&record.baseline, &upper, &record.denied()));
+    let changes =
+        usage::open_own(&environment.upper()).and_then(|upper| environment.pending(record, &upper));
     let holds = match &changes {
         Ok(changes) if changes.differing().next().is_none() => None,
         Ok(changes) => Some(format!(

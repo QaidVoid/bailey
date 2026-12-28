@@ -149,6 +149,7 @@ fn attempt(
         lend(record.range, &OWNER, || {
             environment.empty_tmp()?;
             environment.renew_layer(&mut record)?;
+            environment.begin_period(&mut record)?;
             environment.write(&record)?;
             Ok(0)
         })?;

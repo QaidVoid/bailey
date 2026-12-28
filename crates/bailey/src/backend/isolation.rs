@@ -994,7 +994,8 @@ fn mount_overlay(
 fn check_user_attributes(dir: BorrowedFd<'_>) -> io::Result<()> {
     keeps_user_attributes(dir).map_err(|error| {
         io::Error::other(format!(
-            "tmpfs does not hold user extended attributes here, which needs Linux 6.6 or later: {error}"
+            "tmpfs does not hold user extended attributes here, which needs Linux 6.6 or later, \
+             while `storage = \"disk\"` does not: {error}"
         ))
     })
 }

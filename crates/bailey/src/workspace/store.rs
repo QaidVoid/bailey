@@ -5,8 +5,8 @@
 //! another name and renamed into place, so a layer is there whole or not at
 //! all.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry as Slot;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
@@ -19,10 +19,11 @@ use sha2::{Digest, Sha256};
 
 use super::commit::copy_contents;
 use super::layer::{ChangeSet, Kind};
-use super::tree::open_within;
-use super::{Baseline, open_directory};
+use super::tree::{Found, Node, open_within, walk};
+use super::{Baseline, live, open_directory};
 use crate::backend::random_suffix;
 use crate::backend::world::real_home;
+use crate::environment::usage;
 
 /// The record format this build reads and writes.
 const VERSION: u32 = 1;
@@ -61,6 +62,9 @@ pub(crate) struct Record {
     pub size: u64,
     pub cap: u64,
     pub state: State,
+    /// Whether bailey was killed before the run ended.
+    #[serde(default)]
+    pub interrupted: bool,
     pub changes: ChangeSet,
 }
 
@@ -79,6 +83,7 @@ impl Record {
             size,
             cap,
             state: State::Kept,
+            interrupted: false,
             changes,
         }
     }
@@ -120,8 +125,36 @@ impl Layer {
         publish(&incoming, &self.path.join("files"))
     }
 
+    /// Have the directory `from`, which is in the store, be the contents.
+    pub(super) fn move_files(&self, from: &Path) -> io::Result<()> {
+        publish(from, &self.path.join("files"))
+    }
+
+    /// Take the changes at the paths that are `gone` out. Returns how much is
+    /// left, or removes the layer when nothing is.
+    pub(super) fn shrink(mut self, gone: &HashSet<PathBuf>) -> io::Result<Option<String>> {
+        let left = self.record.changes.without(gone);
+        if left.differing().next().is_none() {
+            return self.remove().map(|()| None);
+        }
+        let kept: HashSet<&PathBuf> = left.entries.iter().map(|entry| &entry.path).collect();
+        let dropped: Vec<PathBuf> = gone
+            .iter()
+            .filter(|path| !kept.contains(path))
+            .map(|path| self.path.join("files").join(path))
+            .collect();
+        let counts = left.counts();
+        self.record.changes = left;
+        self.record.state = State::Kept;
+        self.save()?;
+        for path in dropped {
+            let _ = fs::remove_file(path);
+        }
+        Ok(Some(counts))
+    }
+
     pub(super) fn remove(self) -> io::Result<()> {
-        fs::remove_dir_all(&self.path)
+        usage::erase(&self.path)
     }
 }
 
@@ -146,6 +179,17 @@ pub(super) fn write_out(file: &File) -> io::Result<()> {
 
 /// A name for a layer of `project`.
 pub(super) fn new_id(project: &Path) -> String {
+    let suffix = random_suffix();
+    format!(
+        "{}-{}-{}",
+        plain_name(project),
+        now().as_secs(),
+        &suffix[..8]
+    )
+}
+
+/// The name of `project`, in letters that are plain everywhere.
+fn plain_name(project: &Path) -> String {
     let name = project.file_name().unwrap_or_default().to_string_lossy();
     let base: String = name
         .trim_start_matches('-')
@@ -156,22 +200,121 @@ pub(super) fn new_id(project: &Path) -> String {
         })
         .take(48)
         .collect();
-    let base = if base.is_empty() { "project" } else { &base };
-    let suffix = random_suffix();
-    format!("{base}-{}-{}", now().as_secs(), &suffix[..8])
+    match base.is_empty() {
+        true => "project".to_owned(),
+        false => base,
+    }
+}
+
+/// Copy what `project`, the directory at `path`, has at `paths` into the store,
+/// in the place of what was there before. Returns where that is.
+pub(super) fn keep_former(path: &Path, project: &File, paths: &[PathBuf]) -> io::Result<PathBuf> {
+    let root = state_dir().ok_or_else(|| io::Error::other("no home is known"))?;
+    let root = root.join("replaced");
+    make_private(&root)?;
+    let kept = root.join(format!("{}-{}", plain_name(path), &digest(path)[..8]));
+    let incoming = root.join(format!(".{}", random_suffix()));
+    let mut copied: Option<&PathBuf> = None;
+    for path in paths {
+        if copied.is_some_and(|copied| path.starts_with(copied)) {
+            continue;
+        }
+        copied = Some(path);
+        if let Err(error) = copy_tree(project, path, &incoming) {
+            let _ = fs::remove_dir_all(&incoming);
+            return Err(io::Error::new(
+                error.kind(),
+                format!("{}: {error}", path.display()),
+            ));
+        }
+    }
+    match fs::remove_dir_all(&kept) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => publish(&incoming, &kept)?,
+    }
+    Ok(kept)
+}
+
+/// Copy the files, directories and symlinks at `path` in `from` to the same
+/// path in `to`.
+fn copy_tree(from: &File, path: &Path, to: &Path) -> io::Result<()> {
+    let make = |dir: &Path| {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+    };
+    let copy = |parent: &File, name: &Path, node: &Node, to: &Path| {
+        if node.is_dir() {
+            return make(to);
+        }
+        if node.meta.is_symlink() {
+            return std::os::unix::fs::symlink(node.destination()?, to);
+        }
+        if !node.meta.is_file() {
+            return Ok(());
+        }
+        let copied = private_file(to)?;
+        copy_contents(&open_within(parent, name, libc::O_RDONLY)?.into(), &copied)?;
+        copied.set_permissions(fs::Permissions::from_mode(node.meta.mode() & 0o777))
+    };
+    let Some(node) = Node::find(from, path)? else {
+        return Ok(());
+    };
+    make(to.join(path).parent().unwrap_or(to))?;
+    copy(from, path, &node, &to.join(path))?;
+    if !node.is_dir() {
+        return Ok(());
+    }
+    walk(&node.directory()?, path, &mut |place, found| match found {
+        Found::Entry(node) => copy(
+            place.parent,
+            Path::new(place.name),
+            node,
+            &to.join(place.path),
+        ),
+        Found::Finished => Ok(()),
+        Found::Unreadable(error) => Err(error),
+    })
+}
+
+/// A name for the project at `path` that no other has.
+fn digest(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+
+    let digest = Sha256::digest(path.as_os_str().as_bytes());
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Put a layer in the store, with the contents in `files` where there are any.
 pub(super) fn add(id: &str, record: Record, files: Option<&File>) -> io::Result<Layer> {
+    put(id, record, |record, to| match files {
+        Some(files) => copy_files(&record.changes, files, to),
+        None => Ok(()),
+    })
+}
+
+/// Put a layer in the store, whose contents are the directory `files` in it.
+pub(super) fn add_moved(id: &str, record: Record, files: &Path) -> io::Result<Layer> {
+    put(id, record, |_, to| fs::rename(files, to))
+}
+
+/// Where this process prepares the layer called `id`.
+pub(super) fn incoming(root: &Path, id: &str) -> PathBuf {
+    root.join(format!("{INCOMING}{}-{id}", std::process::id()))
+}
+
+fn put(
+    id: &str,
+    record: Record,
+    fill: impl FnOnce(&Record, &Path) -> io::Result<()>,
+) -> io::Result<Layer> {
     let root = prepare()?;
     sweep(&root);
-    let incoming = root.join(format!("{INCOMING}{}-{id}", std::process::id()));
+    let incoming = incoming(&root, id);
     fs::DirBuilder::new().mode(0o700).create(&incoming)?;
     let written = write_record(&incoming.join("record.json"), &record)
-        .and_then(|()| match files {
-            Some(files) => copy_files(&record.changes, files, &incoming.join("files")),
-            None => Ok(()),
-        })
+        .and_then(|()| fill(&record, &incoming.join("files")))
         .and_then(|()| {
             let path = root.join(id);
             publish(&incoming, &path)?;
@@ -265,7 +408,7 @@ fn sweep(root: &Path) {
             && unsafe { libc::kill(pid, 0) } != 0
             && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
         {
-            let _ = fs::remove_dir_all(entry.path());
+            let _ = usage::erase(&entry.path());
         }
     }
 }
@@ -275,6 +418,7 @@ pub(crate) fn list() -> io::Result<Vec<Layer>> {
     let Some(root) = root() else {
         return Ok(Vec::new());
     };
+    live::adopt(&root);
     let entries = match fs::read_dir(&root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -309,7 +453,15 @@ pub(crate) fn find(id: &str) -> io::Result<Layer> {
     if id.is_empty() || id == LOCKS || id.starts_with('.') || id.contains('/') {
         return Err(unknown());
     }
-    let path = root().ok_or_else(unknown)?.join(id);
+    let root = root().ok_or_else(unknown)?;
+    live::adopt(&root);
+    find_only(&root, id)
+}
+
+/// The layer called `id` in the store at `root`, as it is there now.
+pub(super) fn find_only(root: &Path, id: &str) -> io::Result<Layer> {
+    let unknown = || io::Error::new(io::ErrorKind::NotFound, format!("no kept layer is `{id}`"));
+    let path = root.join(id);
     let record = read(&path).map_err(|error| match error.kind() {
         io::ErrorKind::NotFound => unknown(),
         _ => error,
@@ -339,13 +491,9 @@ fn read(layer: &Path) -> io::Result<Record> {
 
 /// Hold the commits to `project`, waiting for one that is under way.
 pub(crate) fn lock(project: &Path) -> io::Result<File> {
-    use std::os::unix::ffi::OsStrExt;
-
     let locks = prepare()?.join(LOCKS);
     make_private(&locks)?;
-    let digest = Sha256::digest(project.as_os_str().as_bytes());
-    let name: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-    let file = private_file(&locks.join(format!("{name}.lock")))?;
+    let file = private_file(&locks.join(format!("{}.lock", digest(project))))?;
     loop {
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
             return Ok(file);

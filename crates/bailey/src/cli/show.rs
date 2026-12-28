@@ -424,10 +424,6 @@ fn print_workspace(out: &mut impl io::Write, policy: &Policy) {
         None => "the default".to_owned(),
     };
     let project = overlay.canonicalize().unwrap_or_else(|_| overlay.clone());
-    let cap = policy
-        .resources
-        .disk_bytes
-        .unwrap_or(workspace::DEFAULT_DISK_BYTES);
     let mut lines = vec![
         format!(
             "overlay: {} ({})",
@@ -440,8 +436,13 @@ fn print_workspace(out: &mut impl io::Write, policy: &Policy) {
             source(&workspace.on_exit_source)
         ),
         format!(
+            "storage: {} ({})",
+            workspace.storage.name(),
+            source(&workspace.storage_source)
+        ),
+        format!(
             "disk: {} ({})",
-            workspace::layer::size(cap),
+            workspace::layer::size(workspace::cap(policy)),
             source(&workspace.disk_source)
         ),
     ];

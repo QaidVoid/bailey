@@ -19,9 +19,11 @@ use crate::cli::flags::{GRANTS, NetworkArgs, PolicyArgs};
 use crate::hooks::Hooks;
 use crate::policy::Policy;
 use crate::registry::{self, Process, check_name, flock, names_inode};
-use crate::workspace::Baseline;
+use crate::workspace::layer::ChangeSet;
+use crate::workspace::part::Moments;
 use crate::workspace::store::{State, make_private, state_dir, sync_directory};
 use crate::workspace::tree::names;
+use crate::workspace::{self, Baseline};
 
 /// The record format this build reads and writes.
 const VERSION: u32 = 1;
@@ -29,8 +31,8 @@ const VERSION: u32 = 1;
 /// What the name of an environment that is being deleted starts with.
 const REMOVED: &str = ".removed-";
 
-/// The storage an environment may use when its policy sets no limit, in bytes.
-pub(super) const DEFAULT_DISK_BYTES: u64 = 20 << 30;
+/// The file that holds the [`Moments`] of the layer.
+const MOMENTS: &str = "moments.json";
 
 /// What is known about an environment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +56,9 @@ pub(super) struct Record {
     /// once it was started with them.
     #[serde(default)]
     pub range: Option<Range>,
+    /// When it was last started, as filesystems note the time.
+    #[serde(default)]
+    pub period: Option<(i64, i64)>,
 }
 
 fn one_or_several<'de, D: Deserializer<'de>>(record: D) -> Result<Vec<String>, D::Error> {
@@ -202,7 +207,11 @@ impl Record {
         self.launch
             .as_ref()
             .and_then(|launch| launch.policy.resources.disk_bytes)
-            .unwrap_or(DEFAULT_DISK_BYTES)
+            .unwrap_or(workspace::DEFAULT_STORAGE_BYTES)
+    }
+
+    fn period(&self) -> (i64, i64) {
+        self.period.unwrap_or(self.baseline.started)
     }
 
     /// The paths of the project that the policy denies or keeps read-only.
@@ -286,6 +295,7 @@ impl Environment {
             usage: None,
             launch: None,
             range: None,
+            period: None,
         })
     }
 
@@ -447,25 +457,77 @@ impl Environment {
 
     /// Replace the record. The caller holds [`Lock::Life`].
     pub(super) fn write(&self, record: &Record) -> io::Result<()> {
-        let fresh = self.dir.join(format!(".record.{}", random_suffix()));
+        self.publish("record.json", &serde_json::to_vec(record)?)
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("the record of `{}` cannot be written: {error}", self.name),
+                )
+            })
+    }
+
+    /// Put a file called `name` that holds `text` in the place of the last one.
+    fn publish(&self, name: &str, text: &[u8]) -> io::Result<()> {
+        let fresh = self.dir.join(format!(".{name}.{}", random_suffix()));
         let written = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&fresh)
             .and_then(|mut file| {
-                file.write_all(&serde_json::to_vec(record)?)?;
+                file.write_all(text)?;
                 file.sync_all()
             })
-            .and_then(|()| fs::rename(&fresh, self.dir.join("record.json")))
+            .and_then(|()| fs::rename(&fresh, self.dir.join(name)))
             .and_then(|()| sync_directory(&self.dir));
-        written.map_err(|error| {
+        written.inspect_err(|_| {
             let _ = fs::remove_file(&fresh);
-            io::Error::new(
-                error.kind(),
-                format!("the record of `{}` cannot be written: {error}", self.name),
-            )
         })
+    }
+
+    /// Since when each path of the layer is based on the project, as far as
+    /// that was noted.
+    fn moments(&self) -> io::Result<Moments> {
+        match fs::read(self.dir.join(MOMENTS)) {
+            Ok(text) => Ok(serde_json::from_slice(&text)?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Moments::default()),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(super) fn write_moments(&self, moments: &Moments) -> io::Result<()> {
+        self.publish(MOMENTS, &serde_json::to_vec(moments)?)
+    }
+
+    /// Note that what the sessions change from now on is based on the project
+    /// as it is now. The caller holds [`Lock::Life`] and writes `record`.
+    pub(super) fn begin_period(&self, record: &mut Record) -> io::Result<()> {
+        let mut moments = self.moments()?;
+        moments.renew(&usage::open_own(&self.upper())?, record.period())?;
+        self.write_moments(&moments)?;
+        record.period = Some(workspace::moment()?);
+        Ok(())
+    }
+
+    /// What the layer, whose directory is `upper`, changes in the project.
+    pub(super) fn pending(&self, record: &Record, upper: &File) -> io::Result<ChangeSet> {
+        workspace::pending(
+            &record.baseline,
+            upper,
+            &record.denied(),
+            &self.moments()?,
+            record.period(),
+        )
+    }
+
+    /// Run `take` with an empty directory beside the layer, and delete that
+    /// with all it holds then.
+    pub(super) fn aside(&self, take: impl FnOnce(&File) -> io::Result<()>) -> io::Result<()> {
+        let aside = self.dir.join("aside");
+        usage::erase(&aside)?;
+        private_dir(&aside)?;
+        let taken = take(&File::open(&aside)?);
+        taken.and(usage::erase(&aside))
     }
 
     /// The range of `record`, unless this host does not lend it and nothing in
@@ -497,7 +559,7 @@ impl Environment {
         if record.apply != State::Kept || !names(&upper)?.is_empty() {
             return Ok(());
         }
-        let changes = crate::workspace::pending(&record.baseline, &upper, &record.denied())?;
+        let changes = self.pending(record, &upper)?;
         if changes.differing().next().is_some() {
             return Ok(());
         }
@@ -509,10 +571,15 @@ impl Environment {
         let baseline = Baseline::of(project).map_err(|error| {
             io::Error::new(error.kind(), format!("`{}`: {error}", project.display()))
         })?;
+        match fs::remove_file(self.dir.join(MOMENTS)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
         for dir in [self.upper(), self.work()] {
             usage::erase(&dir)?;
         }
         self.make_layer(&baseline)?;
+        record.period = None;
         record.baseline = baseline;
         Ok(())
     }
@@ -521,6 +588,11 @@ impl Environment {
     /// as it is now. The caller holds [`Lock::Life`].
     pub(super) fn empty_layer(&self, record: &mut Record) -> io::Result<()> {
         self.fresh_layer(record)?;
+        self.settled(record)
+    }
+
+    /// Record that the layer is whole, and how much there is now.
+    pub(super) fn settled(&self, record: &mut Record) -> io::Result<()> {
         record.apply = State::Kept;
         record.usage = None;
         if let Ok(bytes) = owner::measure(self, None) {

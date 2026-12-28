@@ -992,6 +992,131 @@ fn a_run_killed_before_settling_leaves_nothing() {
     );
 }
 
+const ON_DISK: &str = "[workspace]\nstorage = \"disk\"\n";
+
+#[test]
+fn a_layer_on_the_disk_is_settled_like_one_in_memory() {
+    if !common::environments() {
+        return;
+    }
+    let user = User::new();
+    let script = "echo x > a; rm b; mkdir -p new/closed; echo y > new/closed/y; ln new/closed/y z; \
+                  chmod 555 new/closed; ln -s a link; chmod 555 .";
+    let before = user.snapshot();
+    user.configure(&format!("{ON_DISK}on_exit = \"discard\"\n"));
+    user.run(&[], script)
+        .succeeded()
+        .says("of 20 GiB used")
+        .says("dropped the changes");
+    user.run(&[], "true").succeeded().says("0 added");
+    assert_eq!(user.layers(), [""; 0]);
+
+    user.configure(&format!("{ON_DISK}on_exit = \"keep\"\n"));
+    user.run(&[], script).succeeded().says("kept the changes");
+    assert_eq!(user.snapshot(), before);
+    let [layer] = &user.layers()[..] else {
+        panic!("{:?}", user.layers());
+    };
+    let shown = user.changes(&["show", layer]).succeeded().stdout;
+    assert!(!shown.contains("killed"), "{shown}");
+    user.changes(&["commit", layer]).succeeded();
+    assert_eq!(user.read("new/closed/y"), "y\n");
+    assert_eq!(user.layers(), [""; 0]);
+
+    user.configure(&format!("{ON_DISK}on_exit = \"commit\"\n"));
+    user.run(&[], "chmod 755 . new/closed; rm link; echo again > a")
+        .succeeded();
+    assert_eq!(user.read("a"), "again\n");
+    assert_eq!(user.layers(), [""; 0]);
+}
+
+#[test]
+fn a_layer_on_the_disk_outlives_its_bailey() {
+    if !common::environments() {
+        return;
+    }
+    let user = User::new();
+    user.configure(&format!("{ON_DISK}on_exit = \"commit\"\n"));
+    let mut run = user.script(
+        &["--overlay", "."],
+        "echo x > a; echo ready; read line; echo y > b; echo later; read line",
+    );
+    run.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = run.spawn().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut ready = [0; 6];
+    stdout.read_exact(&mut ready).unwrap();
+    wait_for("the run to be listed", || {
+        let listed = user.command(&["ps"]).output().unwrap().stdout;
+        String::from_utf8(listed).unwrap().contains("sh")
+    });
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let listed = user.changes(&["list"]).stdout;
+    assert!(listed.contains("no changes are kept"), "{listed}");
+    std::io::Write::write_all(&mut stdin, b"\n").unwrap();
+    stdout.read_exact(&mut ready).unwrap();
+    drop((stdin, stdout));
+    wait_for("the target to end", || {
+        user.changes(&["list"]).stdout.contains("interrupted")
+    });
+    assert_eq!(user.read("a"), "a\n");
+    let shown = user.changes(&["show"]).succeeded().stdout;
+    assert!(
+        shown.contains("bailey was killed during the run"),
+        "{shown}"
+    );
+    let differs = user.changes(&["diff"]).succeeded().stdout;
+    assert!(
+        differs.contains("+x") && differs.contains("+y"),
+        "{differs}"
+    );
+    user.changes(&["commit"]).succeeded();
+    assert_eq!(user.read("a") + &user.read("b"), "x\ny\n");
+}
+
+#[test]
+fn a_run_over_the_cap_of_its_layer_on_the_disk_is_ended() {
+    if !common::environments() {
+        return;
+    }
+    let user = User::new();
+    user.configure(&format!("{ON_DISK}[resources]\ndisk = \"4MiB\"\n"));
+    user.run(
+        &[],
+        "dd if=/dev/zero of=big bs=1M count=8 2> /dev/null; sleep 20",
+    )
+    .exited(137)
+    .says("may hold 4 MiB")
+    .says("kept the changes");
+    assert!(!user.project("big").exists());
+}
+
+#[test]
+fn a_killed_commit_of_a_layer_on_the_disk_keeps_its_contents() {
+    if !common::environments() {
+        return;
+    }
+    let user = User::new();
+    user.configure(&format!("{ON_DISK}on_exit = \"commit\"\n"));
+    let mut child = user
+        .script(&["--overlay", ".", "--quiet"], MANY)
+        .spawn()
+        .unwrap();
+    wait_for("the first write", || {
+        fs::read_dir(user.project("")).unwrap().count() > 10
+    });
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let show = user.changes(&["show"]).succeeded().stdout;
+    assert!(show.contains("bailey was killed"), "{show}");
+    assert!(!show.contains("contents were lost"), "{show}");
+    assert_eq!(user.layers().len(), 1);
+}
+
 #[test]
 fn a_kept_layer_is_reviewed_and_committed() {
     if !overlays() {
@@ -1040,6 +1165,39 @@ fn a_kept_layer_is_reviewed_and_committed() {
         fs::read_link(user.project("link")).unwrap(),
         Path::new("/etc")
     );
+    assert_eq!(user.layers(), [""; 0]);
+}
+
+#[test]
+fn a_kept_layer_is_settled_in_parts() {
+    if !overlays() {
+        return;
+    }
+    let user = User::new();
+    user.write("lib/old", "old\n");
+    let layer = user.keep(
+        "mkdir -p src; echo 1 > src/one; echo 2 > src/two; echo lock > lock; echo agent > lib/old",
+    );
+    user.write("lib/old", "user\n");
+    user.changes(&["commit", &layer, "--", "src/one"])
+        .succeeded()
+        .says("committed a part of")
+        .says("still in");
+    assert_eq!(user.read("src/one"), "1\n");
+    assert!(!user.project("src/two").exists() && !user.project("lock").exists());
+    user.changes(&["discard", &layer, "--", "lock"]).succeeded();
+    let shown = user.changes(&["show", &layer]).succeeded().stdout;
+    assert!(!shown.contains("lock") && !shown.contains("one"), "{shown}");
+    user.changes(&["commit", &layer])
+        .exited(1)
+        .says("--theirs lib/old");
+    user.changes(&["commit", &layer, "--", "lock"])
+        .exited(1)
+        .says("nothing at `lock` was changed");
+    user.changes(&["commit", &layer, "--theirs", "lib/old"])
+        .succeeded();
+    assert_eq!(user.read("src/two"), "2\n");
+    assert_eq!(user.read("lib/old"), "agent\n");
     assert_eq!(user.layers(), [""; 0]);
 }
 

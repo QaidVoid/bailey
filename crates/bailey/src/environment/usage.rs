@@ -1,4 +1,4 @@
-//! Measuring and deleting the storage of an environment.
+//! Measuring and deleting what a program wrote into the store.
 
 use std::collections::HashSet;
 use std::ffi::{CString, OsStr, OsString};
@@ -15,7 +15,7 @@ use crate::workspace::tree::{Node, names, open_within};
 /// The bytes on disk of everything in `dirs`.
 ///
 /// What cannot be opened, or is gone before it is, counts as nothing.
-pub(super) fn measure(dirs: &[&Path]) -> io::Result<u64> {
+pub(crate) fn measure(dirs: &[&Path]) -> io::Result<u64> {
     let mut seen = HashSet::new();
     let mut bytes = 0;
     for dir in dirs {
@@ -45,7 +45,7 @@ pub(super) fn has_others(dirs: &[&Path]) -> bool {
 
 /// Delete `dir` and everything in it, whatever its directories allow, unless
 /// something is mounted there. Nothing being there is what was asked for.
-pub(super) fn erase(dir: &Path) -> io::Result<()> {
+pub(crate) fn erase(dir: &Path) -> io::Result<()> {
     let root = match open_named(dir).and_then(|named| let_in(named, 0o700)) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         root => root?,

@@ -8,7 +8,7 @@ use serde::Deserialize;
 
 use crate::config::values::absolute;
 use crate::config::{ConfigError, Origin, Source};
-use crate::policy::OnExit;
+use crate::policy::{OnExit, Storage};
 use crate::profiles;
 use crate::trust::Store;
 
@@ -279,6 +279,7 @@ pub(super) struct RawResources {
 pub(super) struct RawWorkspace {
     pub(super) overlay: Option<String>,
     pub(super) on_exit: Option<OnExit>,
+    pub(super) storage: Option<Storage>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

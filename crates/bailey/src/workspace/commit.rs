@@ -30,6 +30,18 @@ const TEMPORARY: &str = ".bailey-commit-";
 pub(crate) struct Conflict {
     pub path: PathBuf,
     pub reason: String,
+    pub stake: Stake,
+}
+
+/// What taking the layer's version of a path in conflict means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Stake {
+    /// It cannot be taken.
+    Blocked,
+    /// What the project has there goes away.
+    Replaced,
+    /// Nothing goes away.
+    Nothing,
 }
 
 impl std::fmt::Display for Conflict {
@@ -58,22 +70,23 @@ pub(super) fn conflicts(
     files: &File,
 ) -> io::Result<Vec<Conflict>> {
     let mut found = BTreeSet::new();
-    let mut conflict = |path: &Path, reason: &str| {
+    let mut conflict = |path: &Path, reason: &str, stake: Stake| {
         found.insert(Conflict {
             path: path.to_path_buf(),
             reason: reason.to_owned(),
+            stake,
         });
     };
-    let changed = |node: &Node| node.changed_since(baseline.started);
     const CHANGED: &str = "changed in the project too";
 
     let mut counterparts = Counterparts::of(project);
     for (entry, differs) in changes.applied() {
+        let changed = |node: &Node| node.changed_since(entry.since(baseline));
         let real = match counterparts.find(entry) {
             Ok(Some(real)) => real,
             Ok(None) => {
                 if entry.copied {
-                    conflict(&entry.path, "not in the project any more");
+                    conflict(&entry.path, "not in the project any more", Stake::Nothing);
                 }
                 continue;
             }
@@ -81,13 +94,14 @@ pub(super) fn conflicts(
                 conflict(
                     &entry.path,
                     "cannot be reached without following a symlink or crossing a mount",
+                    Stake::Blocked,
                 );
                 continue;
             }
         };
         if !differs {
             if !real.is_dir() {
-                conflict(&entry.path, CHANGED);
+                conflict(&entry.path, CHANGED, Stake::Blocked);
             }
             continue;
         }
@@ -95,7 +109,11 @@ pub(super) fn conflicts(
             continue;
         }
         if changed(&real) {
-            conflict(&entry.path, CHANGED);
+            let stake = match real.is_dir() && !entry.removes() {
+                true => Stake::Nothing,
+                false => Stake::Replaced,
+            };
+            conflict(&entry.path, CHANGED, stake);
         }
         if !real.is_dir() || !entry.removes() {
             continue;
@@ -103,15 +121,25 @@ pub(super) fn conflicts(
         let inner = match real.directory() {
             Ok(inner) => inner,
             Err(error) => {
-                conflict(&entry.path, &format!("cannot be removed: {error}"));
+                conflict(
+                    &entry.path,
+                    &format!("cannot be removed: {error}"),
+                    Stake::Blocked,
+                );
                 continue;
             }
         };
         walk(&inner, &entry.path, &mut |place, found| {
             match found {
-                Found::Entry(node) if changed(node) => conflict(place.path, CHANGED),
+                Found::Entry(node) if changed(node) => {
+                    conflict(place.path, CHANGED, Stake::Replaced)
+                }
                 Found::Unreadable(error) => {
-                    conflict(place.path, &format!("cannot be removed: {error}"));
+                    conflict(
+                        place.path,
+                        &format!("cannot be removed: {error}"),
+                        Stake::Blocked,
+                    );
                 }
                 _ => {}
             }

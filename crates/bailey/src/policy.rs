@@ -515,6 +515,27 @@ impl OnExit {
     }
 }
 
+/// Where a run keeps the changes to its workspace until they are settled.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Storage {
+    /// In memory, which goes away with the run.
+    #[default]
+    Memory,
+    /// On the disk, where they outlive a bailey that was killed.
+    Disk,
+}
+
+impl Storage {
+    /// The name a config spells it by.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Memory => "memory",
+            Self::Disk => "disk",
+        }
+    }
+}
+
 /// The project directory a run works on copy-on-write.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Workspace {
@@ -527,6 +548,12 @@ pub struct Workspace {
     pub on_exit: OnExit,
     /// What set the exit action, or `None` for the default.
     pub on_exit_source: Option<String>,
+    /// Where the changes are until then.
+    #[serde(default)]
+    pub storage: Storage,
+    /// What set the storage, or `None` for the default.
+    #[serde(default)]
+    pub storage_source: Option<String>,
     /// What set the cap in [`ResourceLimits::disk_bytes`], or `None` for the
     /// default.
     pub disk_source: Option<String>,

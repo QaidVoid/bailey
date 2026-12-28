@@ -3,6 +3,7 @@
 use clap::Subcommand;
 use std::ffi::OsString;
 
+use crate::cli::changes::{PartArgs, TheirsArg};
 use crate::cli::end_with_the_reader;
 use crate::cli::flags::PolicyArgs;
 use crate::environment;
@@ -64,12 +65,18 @@ enum EnvCommand {
         /// The environment to apply, which must be stopped. Defaults to
         /// the one of the current directory.
         name: Option<String>,
+        #[command(flatten)]
+        parts: PartArgs,
+        #[command(flatten)]
+        theirs: TheirsArg,
     },
     /// Drop the project changes and keep the home.
     Reset {
         /// The environment to reset, which must be stopped. Defaults to
         /// the one of the current directory.
         name: Option<String>,
+        #[command(flatten)]
+        parts: PartArgs,
     },
     /// End every process of an environment.
     Stop {
@@ -135,8 +142,20 @@ pub(crate) fn cmd_env(args: EnvArgs) -> anyhow::Result<i32> {
         }
         EnvCommand::List => environment::list()?,
         EnvCommand::Diff { name } => environment::diff(&named(name)?, &resolve_helper("diff")?)?,
-        EnvCommand::Apply { name } => environment::apply(&named(name)?)?,
-        EnvCommand::Reset { name } => environment::reset(&named(name)?)?,
+        EnvCommand::Apply {
+            name,
+            parts,
+            theirs,
+        } => {
+            let name = named(name)?;
+            let parts = parts.within(&environment::project(&name)?, theirs.theirs)?;
+            environment::apply(&name, &parts)?;
+        }
+        EnvCommand::Reset { name, parts } => {
+            let name = named(name)?;
+            let parts = parts.within(&environment::project(&name)?, Vec::new())?;
+            environment::reset(&name, &parts)?;
+        }
         EnvCommand::Stop { name } => {
             let name = named(name)?;
             if !environment::stop(&name)? {
