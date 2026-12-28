@@ -295,7 +295,8 @@ pub(super) fn report_unenforceable_denials(policy: &Policy, nested: bool, report
             path.display()
         ));
     }
-    for path in policy.nested_denials() {
+    let there = |path: &&PathBuf| path.symlink_metadata().is_ok();
+    for path in policy.nested_denials().filter(there) {
         report.note(format!(
             "warning: `{}` is denied but nested under a granted path, \
              and is not enforced without namespace isolation. {remedy}.",

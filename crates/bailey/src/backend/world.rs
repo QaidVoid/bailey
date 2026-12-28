@@ -261,6 +261,9 @@ pub(crate) fn search_path(policy: &Policy, usual: &str) -> String {
 /// Where the target finds `dir`, which the policy adds to `PATH`, or why it can
 /// run nothing from there.
 pub(crate) fn search_dir(policy: &Policy, dir: &Path) -> Result<PathBuf, &'static str> {
+    if dir.to_string_lossy().contains(':') {
+        return Err("it holds a colon, which separates directories");
+    }
     if !dir.is_dir() {
         return Err("there is no such directory");
     }

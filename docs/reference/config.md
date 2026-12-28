@@ -41,7 +41,7 @@ profiles = ["rust", "node"]
 | `write` | list of paths | Grant write on each path hierarchy |
 | `execute` | list of paths | Grant execute on each path hierarchy |
 | `connect` | list of paths | Permit connecting to a pathname UNIX socket at each path |
-| `deny` | list of paths | Retract a grant of the same path and record the path as denied. A component `*` stands for every directory there |
+| `deny` | list of paths | Retract a grant of the same path and record the path as denied. A component `*` stands for every name there |
 | `read_only` | list of paths | Make a path read-only inside a writable grant. Needs the isolation layer |
 | `reset` | bool | Clear all filesystem grants from lower layers before applying this one |
 

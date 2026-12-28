@@ -38,6 +38,8 @@ deny = [
     "~/.fnm/node-versions/*/installation/etc",
     "~/.volta/tools/image/node/*/etc",
     "~/n/etc",
+    "~/.local/share/pnpm/nodejs/*/etc",
+    "${PNPM_HOME}/nodejs/*/etc",
 ]
 
 [env]

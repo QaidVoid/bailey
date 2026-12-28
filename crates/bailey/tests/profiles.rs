@@ -413,6 +413,8 @@ fn a_toolchain_comes_without_the_logins_kept_beside_a_version() {
         ),
         ("node", ".volta/tools/image/node/24.1.0", "etc/npmrc"),
         ("node", "n", "etc/npmrc"),
+        ("node", ".local/share/pnpm/nodejs/24.1.0", "etc/npmrc"),
+        ("python", ".pyenv/versions/3.14.1/envs/web", "pip.conf"),
         (
             "mise",
             ".local/share/mise/installs/node/24.1.0",
@@ -436,10 +438,14 @@ fn a_toolchain_comes_without_the_logins_kept_beside_a_version() {
         fs::create_dir_all(login.parent().unwrap()).unwrap();
         fs::write(version.join("tool"), "the tool\n").unwrap();
         fs::write(&login, "a token\n").unwrap();
+        let latest = version.with_file_name("latest");
+        let _ = fs::remove_file(&latest);
+        std::os::unix::fs::symlink(version.file_name().unwrap(), &latest).unwrap();
         let script = format!(
-            "cat {}; cat {}",
+            "cat {}; cat {} {}",
             version.join("tool").display(),
-            login.display()
+            login.display(),
+            latest.join(login.strip_prefix(&version).unwrap()).display()
         );
         let output = user
             .command(&["run", "-p", profile, "--", "/bin/sh", "-c", &script])
@@ -472,4 +478,34 @@ fn a_profile_says_nothing_about_a_manager_that_is_not_there() {
         assert!(output.status.success(), "{profile}: {said}");
         assert!(!said.contains("not set"), "{profile}: {said}");
     }
+}
+
+#[test]
+fn a_denial_holds_through_a_link_and_for_every_name() {
+    if !bailey::backend::isolation::available() {
+        common::skip("needs user namespaces");
+        return;
+    }
+    let user = User::new("", &[]);
+    fs::create_dir_all(user.path("work/real/secret")).unwrap();
+    fs::write(user.path("work/real/secret/key"), "a key\n").unwrap();
+    fs::write(user.path("work/real/open"), "open\n").unwrap();
+    std::os::unix::fs::symlink("real", user.path("work/link")).unwrap();
+    let script = "cat real/open real/secret/key link/secret/key";
+    let run = |denial: &str| {
+        let policy = format!("[filesystem]\nread = [\".\"]\ndeny = [\"{denial}\"]\n");
+        fs::write(user.path("work/policy.toml"), policy).unwrap();
+        user.bailey(&["run", "-c", "policy.toml", "--", "/bin/sh", "-c", script])
+    };
+    for denial in ["link/secret", "*/secret", "real/secret/*"] {
+        let output = run(denial);
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.stdout, b"open\n", "{denial}: {said}");
+    }
+    let output = run("real/*.pem");
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(125), "{said}");
+    assert!(said.contains("a whole name"), "{said}");
+    let said = String::from_utf8(run("real/none/*").stderr).unwrap();
+    assert!(said.contains("matches nothing"), "{said}");
 }

@@ -134,6 +134,12 @@ fn apply_layer(acc: &mut Accumulator, layer: &Layer) -> Result<(), ConfigError> 
         }
     }
     for raw in &fs.deny {
+        if raw.split('/').any(|name| name != "*" && name.contains('*')) {
+            return Err(ConfigError::Invalid {
+                path: layer.path.clone(),
+                reason: format!("filesystem.deny: in `{raw}`, `*` has to stand for a whole name"),
+            });
+        }
         let Some(path) = resolve_path(raw, &layer.base) else {
             continue;
         };
@@ -209,7 +215,14 @@ fn apply_layer(acc: &mut Accumulator, layer: &Layer) -> Result<(), ConfigError> 
             }
             continue;
         };
-        for path in each_version(&path) {
+        let paths = each_version(&path);
+        if paths.is_empty() && !layer.is_bundled() {
+            eprintln!(
+                "bailey: warning: {}: `deny` entry `{raw}` matches nothing that is there now",
+                layer.path.display()
+            );
+        }
+        for path in paths {
             acc.filesystem.remove(&path);
             acc.denied.insert(path);
         }

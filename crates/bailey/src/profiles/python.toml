@@ -22,6 +22,7 @@ execute = [
 ]
 deny = [
     "~/.pyenv/versions/*/pip.conf",
+    "~/.pyenv/versions/*/envs/*/pip.conf",
     "~/.local/share/uv/python/*/pip.conf",
 ]
 

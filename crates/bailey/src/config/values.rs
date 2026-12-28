@@ -289,18 +289,21 @@ pub(super) fn search_dirs(raw: &str, base: &Path) -> Result<Vec<PathBuf>, String
         ));
     }
     let mut found = each_version(&path);
-    found.retain(|dir| !dir.to_string_lossy().contains(':'));
+    found.retain(|dir| !dir.is_file());
     Ok(found)
 }
 
 /// The paths that `path` names. A component `*` stands for every directory there,
-/// the highest version first, because version managers put the version of a tool
-/// into its path.
+/// and for every file as well where it is the last, the highest version first.
+/// Version managers put the version of a tool into its path.
 pub(super) fn each_version(path: &Path) -> Vec<PathBuf> {
     let mut found = vec![PathBuf::new()];
-    for component in path.components() {
+    let mut components = path.components().peekable();
+    while let Some(component) = components.next() {
         found = if component.as_os_str() == "*" {
-            found.iter().flat_map(|dir| versions(dir)).collect()
+            let last = components.peek().is_none();
+            let all = found.iter().flat_map(|dir| versions(dir));
+            all.filter(|path| last || path.is_dir()).collect()
         } else {
             found.iter().map(|dir| dir.join(component)).collect()
         };
@@ -308,14 +311,13 @@ pub(super) fn each_version(path: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// The directories in `dir`, the highest version first.
+/// What is in `dir`, the highest version first.
 fn versions(dir: &Path) -> Vec<PathBuf> {
     let mut found: Vec<_> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
         .collect();
     found.sort_by_cached_key(|path| {
         let name = path.file_name().unwrap_or_default().to_string_lossy();

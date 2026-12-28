@@ -252,12 +252,20 @@ pub(super) fn build_isolation_plan(
         // deny was written to withhold. A relocated grant beneath a bound
         // directory shows the same host path in both places, so every bind
         // that carries it gets a cover.
-        let carriers: Vec<&BindMount> = match &overlay {
-            Some(overlay) if path.starts_with(&overlay.source) => vec![overlay],
-            _ => binds
-                .iter()
-                .filter(|bind| path.starts_with(&bind.source))
-                .collect(),
+        //
+        // A path that leads through a link is covered where it really is, since
+        // a cover does not follow one.
+        let real = behind_links(path);
+        let beneath = |bind: &BindMount| {
+            let source = bind.source.canonicalize();
+            let source = source.as_deref().unwrap_or(&bind.source);
+            let within = real.strip_prefix(source);
+            let within = within.or_else(|_| path.strip_prefix(&bind.source));
+            within.ok().map(|relative| bind.at.join(relative))
+        };
+        let carriers: Vec<PathBuf> = match overlay.as_ref().and_then(beneath) {
+            Some(covered) => vec![covered],
+            None => binds.iter().filter_map(beneath).collect(),
         };
         if carriers.is_empty() {
             continue;
@@ -268,14 +276,10 @@ pub(super) fn build_isolation_plan(
             GrantState::Missing => continue,
             GrantState::Live(meta) => meta.is_dir(),
         };
-        for bind in carriers {
-            let Ok(relative) = path.strip_prefix(&bind.source) else {
-                continue;
-            };
-            conceal.push(Conceal {
-                path: bind.at.join(relative),
-                is_dir,
-            });
+        for path in carriers {
+            if !conceal.iter().any(|cover: &Conceal| cover.path == path) {
+                conceal.push(Conceal { path, is_dir });
+            }
         }
     }
     let temporary = policy.resources.tmp_dir.iter().map(|dir| BindMount {
@@ -613,6 +617,15 @@ enum GrantState {
     Missing,
     /// The path exists.
     Live(std::fs::Metadata),
+}
+
+/// `path` with the links resolved that lead to it, and itself left as it is.
+fn behind_links(path: &Path) -> PathBuf {
+    let parent = path.parent().and_then(|parent| parent.canonicalize().ok());
+    match (parent, path.file_name()) {
+        (Some(parent), Some(name)) => parent.join(name),
+        _ => path.to_path_buf(),
+    }
 }
 
 /// Read the state of a path the policy names.
