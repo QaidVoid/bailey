@@ -342,6 +342,10 @@ terminal or changes its modes, as an editor or a password prompt does. A program
 input with `poll` or `epoll` first, such as one written for Node.js, waits for ever there. Use
 `--no-terminal` for it.
 
+bailey cannot give it the keys on its own account. Another program of the pipeline may open the
+terminal at any time, as `ssh` does to ask for a password, and the sandboxed program would get
+what you type for that.
+
 ## Environments for coding agents
 
 ### Nested namespaces widen what a kernel flaw is worth
