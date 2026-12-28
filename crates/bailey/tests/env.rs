@@ -829,6 +829,14 @@ fn an_environment_for_containers_has_a_range_of_ids() {
         user.enter("grep ^CapEff /proc/self/status; chown 100000 file 2> /dev/null || echo kept")
             .succeeded()
             .prints("CapEff:\t0000000000000000\nkept\n");
+        user.enter(
+            "test -O \"$XDG_RUNTIME_DIR\" && test -w /run && test -r \"$CONTAINERS_CONF_OVERRIDE\" && \
+             cut -d : -f 1 /etc/subuid /etc/subgid | grep -cx \"$(id -un)\"",
+        )
+        .succeeded()
+        .prints("2\n");
+        user.enter("cut -f 8 /proc/net/route | grep -x 000000FF")
+            .exited(1);
         assert!(user.listed().contains("containers can run in it"));
         user.env(&["stop", "work"]);
         user.env(&["update", "work"]).succeeded();
@@ -942,6 +950,52 @@ print(mapped("newuidmap", 1).startswith("1 newuidmap: usage: "))
         .prints(&format!("{}mapped\ndeny\nTrue\n", "True\n".repeat(13)));
 }
 
+#[test]
+fn a_project_that_a_container_took_over_is_entered_again() {
+    if !environments() || !containers() {
+        return;
+    }
+    let user = User::without_environment();
+    fs::set_permissions(user.project(""), fs::Permissions::from_mode(0o750)).unwrap();
+    user.env(&["create", "work", "--containers"]).succeeded();
+    let program = r#"
+def container():
+    open("theirs", "w").close()
+    os.chown(".", 70, 70)
+    print(os.stat(".").st_uid)
+child = nested(1, container)
+print(mapped("newuidmap", child[0], 0, me, 1, 1, first, 1000))
+print(mapped("newgidmap", child[0], 0, group, 1, 1, groups, 1000))
+end(child)
+"#;
+    user.python(&format!("{HELPERS}{ENGINE}{program}"))
+        .succeeded()
+        .prints("mapped\nmapped\n70\n");
+    user.env(&["stop", "work"]);
+    user.enter("pwd")
+        .succeeded()
+        .says("the project is closed to you")
+        .prints("/\n");
+    user.env(&["remove", "--force", "work"]).succeeded();
+}
+
+/// Only a step over files of a container needs the host's programs.
+#[test]
+fn changes_of_the_user_are_applied_without_the_range() {
+    if !environments() || !containers() {
+        return;
+    }
+    let user = User::without_environment();
+    user.env(&["create", "work", "--containers"]).succeeded();
+    user.enter("echo new > a").succeeded();
+    for step in ["apply", "remove"] {
+        let mut command = user.command(&["env", step, "work"]);
+        command.env("BAILEY_HELPER_DIRS", user.path("none"));
+        Outcome::of(command.output().unwrap()).succeeded();
+    }
+    assert_eq!(user.read("a"), "new\n");
+}
+
 /// A container may leave files that the user can neither read nor delete.
 #[test]
 fn files_of_a_container_are_the_environments_own() {
@@ -987,7 +1041,7 @@ end(child)
     elsewhere.env("BAILEY_HELPER_DIRS", user.path("none"));
     Outcome::of(elsewhere.output().unwrap())
         .exited(1)
-        .says("may belong to the ids ");
+        .says("sudo rm -r ");
     assert!(theirs.symlink_metadata().is_ok());
     user.env(&["remove", "work"]).succeeded();
     let store = user.path("state/bailey/envs");
@@ -1030,10 +1084,16 @@ fn ids_the_host_no_longer_assigns_are_named() {
     user.env(&["create", "work", "--containers"]).succeeded();
     user.enter("true").succeeded();
     user.env(&["stop", "work"]);
+    user.set_record(|record| record["range"]["uids"]["count"] = 10.into());
+    user.enter("cut -d : -f 3 /etc/subuid")
+        .succeeded()
+        .prints("10\n");
+    user.env(&["stop", "work"]);
     user.set_record(|record| record["range"]["uids"]["first"] = 7.into());
     user.enter("true")
         .exited(125)
         .says("`/etc/subuid` assign 7:");
+    user.env(&["remove", "work"]).succeeded();
 }
 
 #[test]

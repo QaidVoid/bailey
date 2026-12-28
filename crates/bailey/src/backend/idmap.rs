@@ -51,6 +51,14 @@ impl Range {
             .ok()
             .flatten()
             .ok_or("the user running bailey has no name")?;
+        let group = nix::unistd::getgid();
+        if group != user.gid {
+            return Err(format!(
+                "bailey runs with the group {group}, and the host maps ids only for your own, {}. \
+                 Leave the shell that `newgrp` or `sg` started",
+                user.gid
+            ));
+        }
         let read = |file: &str, own: u32| {
             let text = fs::read_to_string(file).unwrap_or_default();
             assigned(&text, &user.name, user.uid.as_raw(), own).ok_or_else(|| {
@@ -63,7 +71,7 @@ impl Range {
         };
         Ok(Self {
             uids: read("/etc/subuid", user.uid.as_raw())?,
-            gids: read("/etc/subgid", nix::unistd::getgid().as_raw())?,
+            gids: read("/etc/subgid", group.as_raw())?,
         })
     }
 
@@ -146,15 +154,19 @@ pub(crate) fn lend(
     };
     let _ = io::stdout().flush();
     let (mut answer, mut tell) = io::pipe()?;
+    let parent = std::process::id();
     let child = match unsafe { libc::fork() } {
         -1 => return Err(io::Error::last_os_error().into()),
         0 => {
             drop(answer);
-            let entered = range.enter().and_then(|()| hold_only(kept, false));
+            let entered = range
+                .enter()
+                .and_then(|()| hold_only(kept, false))
+                .and_then(|()| end_with(parent));
             let entered = entered.map_err(|error| {
                 anyhow::anyhow!(
-                    "files here may belong to the ids {} and {} that containers had, and this \
-                     host does not lend them to you now: {error}",
+                    "files here may belong to ids that containers had. Have `/etc/subuid` assign \
+                     {} and `/etc/subgid` assign {} to you again: {error}",
                     range.uids,
                     range.gids
                 )
@@ -183,6 +195,17 @@ pub(crate) fn lend(
         }
         [] => anyhow::bail!("a step that needed the ids of containers ended early"),
         reason => anyhow::bail!("{}", String::from_utf8_lossy(reason)),
+    }
+}
+
+/// Have this process told to end once `parent` is gone.
+fn end_with(parent: u32) -> io::Result<()> {
+    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    match std::os::unix::process::parent_id() == parent {
+        true => Ok(()),
+        false => Err(io::Error::other("bailey was ended")),
     }
 }
 

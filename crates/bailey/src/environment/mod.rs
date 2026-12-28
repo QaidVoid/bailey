@@ -322,7 +322,7 @@ fn hold(name: &str) -> anyhow::Result<(Environment, File, Record)> {
 pub(crate) fn diff(name: &str, program: &Path) -> anyhow::Result<()> {
     let environment = Environment::find(name)?;
     let record = environment.read()?;
-    lend(record.range, &READER, || {
+    lend(environment.borrowed(&record), &READER, || {
         let upper = usage::open_own(&environment.upper())?;
         let changes = workspace::pending(&record.baseline, &upper, &record.denied())?;
         println!("{}: {}", shown(&record.baseline.project), changes.counts());
@@ -345,7 +345,7 @@ pub(crate) fn apply(name: &str) -> anyhow::Result<()> {
         );
     }
     let _deferred = DeferredSignals::hold();
-    let range = record.range;
+    let range = environment.borrowed(&record);
     lend(range, &READER, || {
         let upper = usage::open_own(&environment.upper())?;
         let baseline = record.baseline.clone();
@@ -380,7 +380,7 @@ pub(crate) fn apply(name: &str) -> anyhow::Result<()> {
 /// Drop the project changes of the environment called `name`.
 pub(crate) fn reset(name: &str) -> anyhow::Result<()> {
     let (environment, _life, mut record) = hold(name)?;
-    lend(record.range, &OWNER, || {
+    lend(environment.borrowed(&record), &OWNER, || {
         sweep(&environment, &record);
         environment.empty_layer(&mut record)?;
         Ok(0)
@@ -428,7 +428,16 @@ pub(crate) fn stop(name: &str) -> anyhow::Result<bool> {
 /// go with it only when `force` is given.
 pub(crate) fn remove(name: &str, force: bool) -> anyhow::Result<()> {
     let (environment, _life, record) = hold(name)?;
-    lend(record.range, &OWNER, || {
+    let range = environment.borrowed(&record);
+    if let Some(Err(error)) = range.map(Range::probe) {
+        anyhow::bail!(
+            "`{name}` may hold files that belong to ids of its containers, which this host no longer \
+             lends to you: {error}. Have `/etc/subuid` assign them again, or delete it with \
+             `sudo rm -r {}`",
+            shown(environment.dir())
+        );
+    }
+    lend(range, &OWNER, || {
         remove_held(environment, &record, force).map(|()| 0)
     })?;
     Ok(())

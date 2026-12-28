@@ -148,9 +148,11 @@ fn attempt(
         give_range(&mut record)?;
         lend(record.range, &OWNER, || {
             environment.empty_tmp()?;
+            environment.renew_layer(&mut record)?;
+            environment.write(&record)?;
             Ok(0)
         })?;
-        environment.renew_layer(&mut record)?;
+        let mut record = environment.read()?;
         let earlier = record.launch.replace(launch);
         if let Err(full) = refuse_full(environment, &mut record) {
             record.launch = earlier;
@@ -181,22 +183,25 @@ fn attempt(
     Ok(None)
 }
 
-/// Have `record` name the ids its containers get. A range other than the one its
-/// storage was used with would leave files there that belong to nobody.
+/// Have `record` name the ids its containers get. It keeps the ones it had, since
+/// files in the storage may belong to them.
 fn give_range(record: &mut Record) -> anyhow::Result<()> {
     if !record.flags.containers {
         return Ok(());
     }
-    let range = super::range()?;
-    match record.range.replace(range) {
-        Some(earlier) if earlier != range => anyhow::bail!(
-            "the host now assigns other ids to you than when this environment was last started, \
+    match record.range {
+        Some(earlier) if earlier.probe().is_err() => anyhow::bail!(
+            "the host no longer lends you the ids this environment was last started with, \
              and files in it may belong to those. Have `/etc/subuid` assign {} and `/etc/subgid` \
              assign {} again",
             earlier.uids,
             earlier.gids
         ),
-        _ => Ok(()),
+        Some(_) => Ok(()),
+        None => {
+            record.range = Some(super::range()?);
+            Ok(())
+        }
     }
 }
 
@@ -264,11 +269,13 @@ fn furnish(policy: &mut Policy, shell: &Path) {
 
 /// Measure the storage, and refuse to start over the cap.
 fn refuse_full(environment: &Environment, record: &mut Record) -> anyhow::Result<()> {
-    let bytes = [environment.upper(), environment.home()]
-        .iter()
-        .try_for_each(|dir| usage::open_own(dir).map(drop))
-        .map_err(anyhow::Error::from)
-        .and_then(|()| owner::measure(environment, record.range))
+    let bytes = lend(record.range, &OWNER, || {
+        for dir in [environment.upper(), environment.home()] {
+            usage::open_own(&dir)?;
+        }
+        owner::measure(environment, None)
+    });
+    let bytes = bytes
         .with_context(|| format!("the storage of `{}` cannot be measured", environment.name))?;
     record.measured(bytes);
     let cap = record.cap();
@@ -450,9 +457,19 @@ fn join_and_confine(joining: &Joining) -> io::Result<()> {
     }
     seccompiler::apply_filter(&joining.filter).map_err(io::Error::other)?;
     drop_capabilities(false)?;
-    let mut directories = joining.directories.iter();
-    if !directories.any(|dir| std::env::set_current_dir(dir).is_ok()) {
-        return Err(io::Error::other("the project is not there to start in"));
+    let mut start = Err(io::ErrorKind::NotFound.into());
+    for dir in &joining.directories {
+        start = start.or_else(|_| std::env::set_current_dir(dir));
+    }
+    match start {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            eprintln!(
+                "bailey: the project is closed to you here, so this starts in `/`; a container may \
+                 have taken it over, and `bailey env apply` still writes its files"
+            );
+            std::env::set_current_dir("/")?;
+        }
+        start => start.map_err(|_| io::Error::other("the project is not there to start in"))?,
     }
     crate::embed::close_from_at_exec(3)
 }

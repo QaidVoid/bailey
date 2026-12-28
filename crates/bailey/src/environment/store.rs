@@ -468,6 +468,19 @@ impl Environment {
         })
     }
 
+    /// The range of `record` where a step over the storage needs it, because
+    /// something there may belong to a container.
+    pub(super) fn borrowed(&self, record: &Record) -> Option<Range> {
+        record
+            .range
+            .filter(|_| usage::has_others(&[&self.upper(), &self.home(), &self.tmp()]))
+    }
+
+    /// Where its storage is.
+    pub(super) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// Drop what `/tmp` holds. The caller holds [`Lock::Life`].
     pub(super) fn empty_tmp(&self) -> io::Result<()> {
         usage::erase(&self.tmp())?;

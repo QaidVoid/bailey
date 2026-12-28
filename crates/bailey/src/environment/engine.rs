@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::backend::idmap::{self, Range};
-use crate::backend::isolation::{BindMount, IsolationPlan};
+use crate::backend::isolation::{BindMount, IsolationPlan, host_identity};
 use crate::backend::world::runtime_dir_inside;
 use crate::policy::{Access, DeviceRule, Policy};
 
@@ -45,14 +45,14 @@ pub(super) fn furnish(policy: &mut Policy) {
 }
 
 fn runtime_dir(policy: &Policy) -> PathBuf {
-    let usual = || PathBuf::from(format!("/run/user/{}", nix::unistd::getuid()));
+    let usual = || PathBuf::from(format!("/run/user/{}", host_identity().0));
     runtime_dir_inside(policy).unwrap_or_else(usual)
 }
 
 /// Have `plan` hold what an engine needs to use `range`: the programs that map
 /// ids, the files that say which, and a `/run` of its own.
 pub(crate) fn plan(plan: &mut IsolationPlan, policy: &Policy, range: Range) -> Result<(), String> {
-    let user = nix::unistd::User::from_uid(nix::unistd::getuid());
+    let user = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(host_identity().0));
     let user = user.ok().flatten();
     let user = user.ok_or("the user running bailey has no name")?.name;
     let this = std::env::current_exe().map_err(|error| error.to_string())?;

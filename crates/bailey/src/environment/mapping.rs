@@ -14,7 +14,7 @@ use std::os::linux::net::SocketAddrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nix::sys::signal::SigSet;
 
@@ -32,7 +32,7 @@ const SOCKET: &str = "bailey-idmap";
 const PATIENCE: Duration = Duration::from_secs(2);
 
 /// The most a request may hold, in bytes. The kernel takes 340 lines.
-const LONGEST: u64 = 16 << 10;
+const LONGEST: usize = 16 << 10;
 
 /// Which ids a request is for.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -116,13 +116,8 @@ fn serve(listener: &UnixListener, range: Range) -> ! {
 /// Do what `caller` asks for, or say why not.
 fn answer(caller: &UnixStream, range: Range) -> Result<(), String> {
     let failed = |error: io::Error| error.to_string();
-    caller.set_read_timeout(Some(PATIENCE)).map_err(failed)?;
     caller.set_write_timeout(Some(PATIENCE)).map_err(failed)?;
-    let mut request = String::new();
-    caller
-        .take(LONGEST)
-        .read_to_string(&mut request)
-        .map_err(failed)?;
+    let request = listen(caller).map_err(failed)?;
     let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
     if peer_uid(caller).map_err(failed)? != uid {
         return Err("only the user of the environment can have ids mapped".to_owned());
@@ -146,6 +141,26 @@ fn answer(caller: &UnixStream, range: Range) -> Result<(), String> {
     }
     write_map(kind, process, uid, own, &lines)
         .map_err(|error| format!("write to {} failed: {error}", kind.file()))
+}
+
+/// What `caller` has to say, if it is done within [`PATIENCE`].
+fn listen(mut caller: &UnixStream) -> io::Result<String> {
+    let deadline = Instant::now() + PATIENCE;
+    let mut request = Vec::new();
+    let mut part = [0; 1 << 10];
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || request.len() > LONGEST {
+            return Err(io::Error::other(
+                "the request took too long or is too large",
+            ));
+        }
+        caller.set_read_timeout(Some(left))?;
+        match caller.read(&mut part)? {
+            0 => return String::from_utf8(request).map_err(io::Error::other),
+            read => request.extend_from_slice(&part[..read]),
+        }
+    }
 }
 
 /// Write `lines` as the map of the user namespace `process` is in, if a program

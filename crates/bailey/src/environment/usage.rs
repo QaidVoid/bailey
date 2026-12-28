@@ -29,6 +29,20 @@ pub(super) fn measure(dirs: &[&Path]) -> io::Result<u64> {
     Ok(bytes)
 }
 
+/// Whether something in `dirs` may belong to another user than this one, or
+/// cannot be looked at.
+pub(super) fn has_others(dirs: &[&Path]) -> bool {
+    let own = unsafe { libc::geteuid() };
+    let foreign =
+        |meta: &fs::Metadata| meta.uid() != own || (meta.is_dir() && meta.mode() & 0o500 != 0o500);
+    let mut found = false;
+    for dir in dirs {
+        found |= dir.symlink_metadata().is_ok_and(|meta| foreign(&meta));
+        found |= visit(dir, &mut |node| found |= foreign(&node.meta)).is_err();
+    }
+    found
+}
+
 /// Delete `dir` and everything in it, whatever its directories allow, unless
 /// something is mounted there. Nothing being there is what was asked for.
 pub(super) fn erase(dir: &Path) -> io::Result<()> {
