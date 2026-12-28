@@ -5,7 +5,7 @@ use std::path::Path;
 use super::layer::Kind;
 
 /// Such files, anywhere in a project, with what runs them. A `*` stands for any
-/// text within a name, `**` for one or more names, and a `/` at the end for
+/// text within a name, `**` for one or more names that lead to a repository, and a `/` at the end for
 /// everything beneath.
 const KNOWN: &[(&str, &[&str])] = &[
     (
@@ -123,8 +123,9 @@ fn follows(parts: &[&str], names: &[impl AsRef<str>], whole: &impl Fn(Left) -> b
         ([], []) => whole(Left::Nothing),
         ([], _) => whole(Left::Names),
         (_, []) => whole(Left::Parts),
-        (["**", after @ ..], [_, rest @ ..]) => {
-            follows(after, rest, whole) || follows(parts, rest, whole)
+        (["**", after @ ..], [name, rest @ ..]) => {
+            !["refs", "logs"].contains(&name.as_ref())
+                && (follows(after, rest, whole) || follows(parts, rest, whole))
         }
         ([part, after @ ..], [name, rest @ ..]) => {
             same(part, name.as_ref()) && follows(after, rest, whole)
@@ -175,6 +176,7 @@ mod tests {
             "mise.md",
             ".git/index",
             ".git/modules/vendor/lib/index",
+            ".git/modules/lib/refs/heads/hooks/fix",
             ".git/objects/ab/cdef",
             ".git/refs/heads/hooks",
             ".github/CODEOWNERS",
