@@ -490,22 +490,55 @@ fn a_denial_holds_through_a_link_and_for_every_name() {
     fs::create_dir_all(user.path("work/real/secret")).unwrap();
     fs::write(user.path("work/real/secret/key"), "a key\n").unwrap();
     fs::write(user.path("work/real/open"), "open\n").unwrap();
-    std::os::unix::fs::symlink("real", user.path("work/link")).unwrap();
+    fs::create_dir_all(user.path("elsewhere/secret")).unwrap();
+    for (to, link) in [
+        ("real", "work/link"),
+        ("real/secret", "work/alias"),
+        ("../elsewhere", "work/out"),
+    ] {
+        std::os::unix::fs::symlink(to, user.path(link)).unwrap();
+    }
     let script = "cat real/open real/secret/key link/secret/key";
     let run = |denial: &str| {
         let policy = format!("[filesystem]\nread = [\".\"]\ndeny = [\"{denial}\"]\n");
         fs::write(user.path("work/policy.toml"), policy).unwrap();
         user.bailey(&["run", "-c", "policy.toml", "--", "/bin/sh", "-c", script])
     };
-    for denial in ["link/secret", "*/secret", "real/secret/*"] {
+    for denial in ["link/secret", "*/secret", "real/secret/*", "alias"] {
         let output = run(denial);
         let said = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.stdout, b"open\n", "{denial}: {said}");
     }
+    let output = run("out/secret");
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.stdout, b"open\na key\na key\n", "{said}");
     let output = run("real/*.pem");
     let said = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(125), "{said}");
     assert!(said.contains("a whole name"), "{said}");
     let said = String::from_utf8(run("real/none/*").stderr).unwrap();
     assert!(said.contains("matches nothing"), "{said}");
+}
+
+#[test]
+fn the_project_is_the_one_a_link_leads_to() {
+    let user = User::new("", &[]);
+    std::os::unix::fs::symlink("work", user.path("link")).unwrap();
+    let output = user
+        .command(&[
+            "run",
+            "-p",
+            "project",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo x > made",
+        ])
+        .current_dir(user.path("link"))
+        .env("PWD", user.path("link"))
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{said}");
+    assert!(user.path("work/made").exists(), "{said}");
 }

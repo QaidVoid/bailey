@@ -444,21 +444,15 @@ fn expand_variables_tracked(raw: &str) -> (String, bool) {
 /// The value of an environment variable.
 ///
 /// `PWD` is always the directory the run was launched from, which is how a
-/// profile grants "wherever I am" without a file in every project. A shell
-/// exports it with the links that were followed. A program that changed its
-/// directory and then started bailey left it naming another one, and that one is
-/// not what the caller means to grant.
+/// profile grants "wherever I am" without a file in every project. The kernel is
+/// asked for it. The variable names another directory where a program changed its
+/// own before it started bailey, and it keeps the links that a shell followed,
+/// while the target starts where they lead.
 fn variable(name: &str) -> Option<OsString> {
-    let value = std::env::var_os(name);
-    if name != "PWD" {
-        return value;
+    if name == "PWD" {
+        return std::env::current_dir().ok().map(OsString::from);
     }
-    let here = std::env::current_dir().ok()?;
-    let same = |path: &OsString| {
-        let path = Path::new(path);
-        path.is_absolute() && path.canonicalize().is_ok_and(|path| path == here)
-    };
-    value.filter(same).or(Some(here.into()))
+    std::env::var_os(name)
 }
 
 /// Expand a value written in config the way a path written in config is.
