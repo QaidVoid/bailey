@@ -137,6 +137,10 @@ person running the sandbox tells a target who they are and how the host is laid
 out, and no amount of access control takes that back once the target has read
 it.
 
+A path that is a symbolic link shows what it leads to, which nothing else has to grant. The
+exception is a link in a directory that the program can write, since an earlier run may have
+put it there. Grant what it leads to by its own path.
+
 A `deny` beneath a relocated grant is applied at the new location, and two
 different paths may not be placed at the same location.
 

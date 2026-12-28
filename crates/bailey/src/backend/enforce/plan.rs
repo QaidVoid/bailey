@@ -53,6 +53,7 @@ pub(super) fn policy_with_relays(policy: &Policy, relays: &[relay::Relay]) -> Po
 pub(super) fn policy_with_generated(policy: &Policy, generated: &[(PathBuf, PathBuf)]) -> Policy {
     let mut extended = policy.clone();
     for (source, at) in generated {
+        extended.filesystem.retain(|rule| rule.visible() != at);
         extended.filesystem.push(FsRule {
             path: source.clone(),
             access: policy::Access::READ,
@@ -179,6 +180,7 @@ pub(super) fn build_isolation_plan(
 
     let mut binds = Vec::new();
     let mut links = Vec::new();
+    let mut behind = BTreeMap::new();
     // Each bound directory as its host source and where it lands. A path
     // beneath one arrives through it, but only at the root's landing spot: a
     // grant relocated anywhere else, such as a generated `resolv.conf`
@@ -205,6 +207,15 @@ pub(super) fn build_isolation_plan(
                 .is_ok_and(|rest| landed.join(rest) == at)
         });
         if arrives {
+            if path.is_symlink() {
+                let real = behind_named_link(policy, &path, &granted, &relocation);
+                binds.extend(real.iter().map(|real| BindMount {
+                    source: real.clone(),
+                    at: real.clone(),
+                    is_dir: real.is_dir(),
+                }));
+                behind.insert(path, real);
+            }
             continue;
         }
         let meta = match probe_grant(&path)? {
@@ -359,7 +370,7 @@ pub(super) fn build_isolation_plan(
     }
     let grants = unwritable_beneath_implicit(policy, world, implicit_write)
         .into_iter()
-        .chain(metadata_read_only(policy))
+        .chain(metadata_read_only(policy, &behind))
         .filter(|entry| !denied(&entry.host));
     let mut read_only: Vec<ReadOnly> = islands.iter().cloned().chain(grants).collect();
     read_only.sort_by(|a, b| a.visible.cmp(&b.visible));
@@ -451,6 +462,22 @@ pub(super) fn build_isolation_plan(
         overlay: workspace,
         read_only_binds: false,
     })
+}
+
+/// What `path` leads to, where it is a link and no grant shows that. A link that
+/// arrives through the directory above it would lead nowhere otherwise. One that
+/// an earlier run may have put there is left so.
+fn behind_named_link(
+    policy: &Policy,
+    path: &Path,
+    granted: &[PathBuf],
+    relocation: &BTreeMap<PathBuf, PathBuf>,
+) -> Option<PathBuf> {
+    let real = path.canonicalize().ok()?;
+    let is_shown = granted.iter().any(|grant| real.starts_with(grant))
+        || relocation.contains_key(path)
+        || relocation.values().any(|at| *at == real);
+    (!is_shown && policy.replaceable_link(path).is_none()).then_some(real)
 }
 
 /// The `reserved` directories, made where a bind would show them, since a later
@@ -623,7 +650,13 @@ fn held_in_place<'a>(
 /// writable grant overlaps in either direction is left alone: a writable
 /// ancestor keeps the path writable, which is the documented merge rule, and a
 /// writable descendant would be broken by remounting its parent.
-fn metadata_read_only(policy: &Policy) -> Vec<ReadOnly> {
+///
+/// A mount is not placed on a link, so what the links in `behind` lead to is
+/// taken in their place, and one that is not followed is left out.
+fn metadata_read_only(
+    policy: &Policy,
+    behind: &BTreeMap<PathBuf, Option<PathBuf>>,
+) -> Vec<ReadOnly> {
     policy
         .filesystem
         .iter()
@@ -633,16 +666,22 @@ fn metadata_read_only(policy: &Policy) -> Vec<ReadOnly> {
         // fails the whole run. There is nothing to close there either, since
         // its attributes are the kernel's rather than a file's.
         .filter(|rule| !is_kernel_filesystem(&rule.path))
-        .filter(|rule| {
-            !policy.filesystem.iter().any(|other| {
-                other.access.contains(policy::Access::WRITE)
-                    && (rule.path.starts_with(other.path.as_path())
-                        || other.path.starts_with(rule.path.as_path()))
+        .filter_map(|rule| {
+            let (host, visible) = match behind.get(&rule.path) {
+                Some(real) => (real.as_ref()?, real.as_ref()?),
+                None => (&rule.path, rule.visible()),
+            };
+            Some(ReadOnly {
+                host: host.clone(),
+                visible: visible.clone(),
             })
         })
-        .map(|rule| ReadOnly {
-            host: rule.path.clone(),
-            visible: rule.visible().clone(),
+        .filter(|entry| {
+            !policy.filesystem.iter().any(|other| {
+                other.access.contains(policy::Access::WRITE)
+                    && (entry.host.starts_with(other.path.as_path())
+                        || other.path.starts_with(entry.host.as_path()))
+            })
         })
         .collect()
 }
@@ -779,7 +818,7 @@ mod tests {
             at: None,
         });
         assert_eq!(
-            metadata_read_only(&policy)
+            metadata_read_only(&policy, &BTreeMap::new())
                 .iter()
                 .map(|entry| entry.visible.clone())
                 .collect::<Vec<_>>(),
@@ -791,7 +830,7 @@ mod tests {
             access: Access::WRITE,
             at: None,
         });
-        assert!(metadata_read_only(&policy).is_empty());
+        assert!(metadata_read_only(&policy, &BTreeMap::new()).is_empty());
     }
 
     #[test]
@@ -803,7 +842,7 @@ mod tests {
             at: Some(PathBuf::from("/workspace")),
         });
         assert_eq!(
-            metadata_read_only(&policy)
+            metadata_read_only(&policy, &BTreeMap::new())
                 .iter()
                 .map(|entry| entry.visible.clone())
                 .collect::<Vec<_>>(),

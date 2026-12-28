@@ -97,10 +97,11 @@ impl Launch {
             named.recorded(text);
         }
         let Resolved {
-            policy,
+            mut policy,
             hooks,
             profiles,
         } = config::resolve_layers(&bases, request.profiles, program, &sources, &flags)?;
+        policy.follow(Path::new("/etc/resolv.conf"));
         Ok(Self {
             target,
             profiles,

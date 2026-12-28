@@ -1256,3 +1256,99 @@ fn an_isolated_target_cannot_regain_capabilities() {
         );
     }
 }
+
+#[test]
+fn a_named_link_shows_what_it_leads_to() {
+    if !isolation_active() {
+        common::skip("isolation unavailable on this host");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["shown", "elsewhere"] {
+        fs::create_dir(dir.path().join(name)).unwrap();
+    }
+    let file = dir.path().join("elsewhere/file");
+    fs::write(&file, "original\n").unwrap();
+    let at = |name: &str| dir.path().join("shown").join(name);
+    std::os::unix::fs::symlink("../elsewhere/file", at("relative")).unwrap();
+    std::os::unix::fs::symlink(&file, at("absolute")).unwrap();
+    std::os::unix::fs::symlink("../gone", at("dangling")).unwrap();
+    let run = |named: &str, script: &str| {
+        let output = Command::new(bailey())
+            .args(["run", "--quiet", "--allow-read"])
+            .arg(dir.path().join("shown"))
+            .arg("--allow-read")
+            .arg(at(named))
+            .args(["/bin/sh", "-c", script])
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for name in ["relative", "absolute"] {
+        let link = at(name).display().to_string();
+        let script = format!("cat {link}; chmod 777 {link} || echo kept; readlink {link}");
+        let to = fs::read_link(at(name)).unwrap();
+        assert_eq!(
+            run(name, &script),
+            format!("original\nkept\n{}\n", to.display())
+        );
+    }
+    assert_eq!(run("dangling", "echo started"), "started\n");
+}
+
+/// An earlier run may have put the link there.
+#[test]
+fn a_named_link_that_the_target_can_replace_is_not_followed() {
+    if !isolation_active() {
+        common::skip("isolation unavailable on this host");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["work", "fixed", "elsewhere"] {
+        fs::create_dir(dir.path().join(name)).unwrap();
+    }
+    let at = |name: &str| dir.path().join(name).display().to_string();
+    fs::write(at("elsewhere/file"), "original\n").unwrap();
+    let link = |to: &str, name: &str| std::os::unix::fs::symlink(to, at(name)).unwrap();
+    link("../elsewhere", "work/link");
+    link("../work/link/file", "fixed/through");
+    let script = format!(
+        "cat {}/file {}; chmod 777 {}/file; echo started",
+        at("work/link"),
+        at("fixed/through"),
+        at("work/link")
+    );
+    let output = Command::new(bailey())
+        .args(["run", "--quiet", "--allow-read", &at("work")])
+        .args([
+            "--allow-write",
+            &at("work"),
+            "--allow-read",
+            &at("work/link"),
+        ])
+        .args([
+            "--allow-read",
+            &at("fixed"),
+            "--allow-read",
+            &at("fixed/through"),
+        ])
+        .args(["/bin/sh", "-c", &script])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.stdout, b"started\n", "{said}");
+
+    let through = at("fixed/through");
+    let script = format!("cat {through}; chmod 777 {through} || echo kept");
+    let output = Command::new(bailey())
+        .args(["run", "--quiet", "--allow-read", &at("work")])
+        .args(["--allow-write", &at("work"), "--allow-read", &through])
+        .args(["/bin/sh", "-c", &script])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.stdout, b"original\nkept\n",
+        "a link named alone: {said}"
+    );
+}

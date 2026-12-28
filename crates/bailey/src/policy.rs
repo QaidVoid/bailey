@@ -6,7 +6,8 @@
 //! that the enforcement and audit backends can each interpret the same value.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
 
 use bitflags::bitflags;
 
@@ -1075,6 +1076,53 @@ impl Policy {
         })
     }
 
+    /// Grant reading what `link` leads to, where the policy shows the link and
+    /// not that, as it does `/etc/resolv.conf` on a host with systemd-resolved.
+    pub(crate) fn follow(&mut self, link: &Path) {
+        let Some(real) = link.canonicalize().ok().filter(|_| link.is_symlink()) else {
+            return;
+        };
+        let covers = |rule: &FsRule, path: &Path| {
+            rule.at.is_none() && rule.access.contains(Access::READ) && path.starts_with(&rule.path)
+        };
+        let is_shown = |path: &Path| self.filesystem.iter().any(|rule| covers(rule, path));
+        let is_denied = self.denied.iter().any(|deny| link.starts_with(deny));
+        let is_fixed = self.replaceable_link(link).is_none();
+        if is_shown(link) && !is_shown(&real) && !is_denied && is_fixed {
+            self.filesystem.push(FsRule {
+                path: real,
+                access: Access::READ,
+                at: None,
+            });
+        }
+    }
+
+    /// What the target may write of the host.
+    fn writable(&self) -> impl Iterator<Item = &Path> {
+        let grants = self.filesystem.iter();
+        let grants = grants.filter(|rule| rule.access.contains(Access::WRITE));
+        grants.map(|rule| rule.path.as_path())
+    }
+
+    /// The first link on the way to `path` that the target could replace, and so
+    /// have the path lead elsewhere. A change in a workspace overlay is one that
+    /// the user is asked about.
+    pub(crate) fn replaceable_link(&self, path: &Path) -> Option<PathBuf> {
+        let real = |path: &Path| path.canonicalize().ok();
+        let writable: Vec<PathBuf> = self.writable().filter_map(real).collect();
+        let overlay = self.workspace.overlay.iter();
+        let kept = self.read_only.iter().chain(overlay);
+        let kept: Vec<PathBuf> = kept.filter_map(|path| real(path)).collect();
+        links_on_the_way(path).into_iter().find(|link| {
+            let within = |dirs: &[PathBuf]| {
+                let above = link.parent();
+                dirs.iter()
+                    .any(|dir| above.is_some_and(|it| it.starts_with(dir)))
+            };
+            within(&writable) && !within(&kept)
+        })
+    }
+
     /// Denials that sit beneath a grant which still covers them.
     ///
     /// These need a mechanism that can take access away, which Landlock rules
@@ -1102,11 +1150,86 @@ impl Policy {
     }
 }
 
+/// Each link that is followed to reach `path`, at the place where it really is.
+fn links_on_the_way(path: &Path) -> Vec<PathBuf> {
+    const MOST_FOLLOWED: usize = 40;
+
+    let parts = |path: &Path| -> Vec<OsString> {
+        let parts = path.components().rev();
+        parts
+            .filter(|part| matches!(part, Component::Normal(_) | Component::ParentDir))
+            .map(|part| part.as_os_str().to_owned())
+            .collect()
+    };
+    let mut links = Vec::new();
+    let mut place = PathBuf::from("/");
+    let mut left = std::path::absolute(path).map_or_else(|_| Vec::new(), |path| parts(&path));
+    while let Some(part) = left.pop() {
+        if part == ".." {
+            place.pop();
+            continue;
+        }
+        let next = place.join(part);
+        match next.read_link() {
+            Ok(to) if links.len() < MOST_FOLLOWED => {
+                if to.is_absolute() {
+                    place = PathBuf::from("/");
+                }
+                left.extend(parts(&to));
+                links.push(next);
+            }
+            _ => place = next,
+        }
+    }
+    links
+}
+
 /// `path` with the links resolved that lead to it, and itself left as it is.
 pub(crate) fn behind_links(path: &Path) -> std::io::Result<PathBuf> {
     match (path.parent(), path.file_name()) {
         (Some(parent), Some(name)) => Ok(parent.canonicalize()?.join(name)),
         _ => Ok(path.to_path_buf()),
+    }
+}
+
+#[cfg(test)]
+mod follow_tests {
+    use super::*;
+
+    #[test]
+    fn what_a_shown_link_leads_to_is_granted_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = |name: &str| dir.path().canonicalize().unwrap().join(name);
+        for name in ["etc", "run"] {
+            std::fs::create_dir(place(name)).unwrap();
+        }
+        std::fs::write(place("run/stub"), "").unwrap();
+        std::fs::write(place("etc/plain"), "").unwrap();
+        std::os::unix::fs::symlink("../run/stub", place("etc/link")).unwrap();
+        std::os::unix::fs::symlink("../run/gone", place("etc/dangling")).unwrap();
+        let grant = |name: &str, at: Option<&str>| FsRule {
+            path: place(name),
+            access: Access::READ,
+            at: at.map(PathBuf::from),
+        };
+        let added = |rules: &[FsRule], denied: &[&str], link: &str| {
+            let mut policy = Policy {
+                filesystem: rules.to_vec(),
+                denied: denied.iter().map(|name| place(name)).collect(),
+                ..Policy::default()
+            };
+            policy.follow(&place(link));
+            policy.filesystem[rules.len()..].to_vec()
+        };
+        let etc = [grant("etc", None)];
+        assert_eq!(added(&etc, &[], "etc/link"), [grant("run/stub", None)]);
+        assert_eq!(added(&etc, &["etc/link"], "etc/link"), []);
+        assert_eq!(added(&etc, &[], "etc/plain"), []);
+        assert_eq!(added(&etc, &[], "etc/dangling"), []);
+        assert_eq!(added(&[], &[], "etc/link"), []);
+        assert_eq!(added(&[grant("etc", Some("/etc"))], &[], "etc/link"), []);
+        let both = [grant("etc", None), grant("run", None)];
+        assert_eq!(added(&both, &[], "etc/link"), []);
     }
 }
 
