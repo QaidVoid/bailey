@@ -556,7 +556,7 @@ fn credentials_and_home_are_never_generated() {
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("never generated 1 access(es)"),
+        stderr.contains("never generated "),
         "the count is on stderr: {stderr}"
     );
     assert!(

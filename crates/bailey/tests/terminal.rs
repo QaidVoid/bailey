@@ -631,7 +631,7 @@ fn an_editor_draws_and_gives_the_terminal_back() {
     shell.step("export TERM=vt100; before=$(stty -g)\n", PROMPT);
     let flags = "--quiet --allow-read . --allow-write .";
     shell.step(
-        &format!("bailey run {flags} /usr/bin/vim -u NONE -n note\n"),
+        &format!("bailey run {flags} /usr/bin/vim -u NONE -n -c 'set ruler' note\n"),
         "0,0-1",
     );
     shell.step("ihello\x1b:w\r", "written");

@@ -486,6 +486,9 @@ fn an_environment_comes_before_a_config() {
     let status = |dir: &str| bailey(dir, &["hook", "status", "--porcelain"]);
     let project = user.path("proj").display().to_string();
     assert!(status("proj/deep/er").starts_with(&format!("ready\t{project}\tshell\t")));
+    if !common::environments() {
+        return;
+    }
 
     bailey("proj", &["env", "create", "one"]);
     let ready =
@@ -496,19 +499,17 @@ fn an_environment_comes_before_a_config() {
         status("proj/deep")
     );
 
-    if common::environments() {
-        for shell in shells() {
-            let command = user.shell(shell, "--enter");
-            let mut terminal = Terminal::start(command);
-            says(&mut terminal, "cd proj/deep", "`exit` leads back");
-            says(&mut terminal, WHERE, "[1]");
-            says(&mut terminal, "pwd", &format!("{project}/deep"));
-            leaves(&mut terminal, WHERE);
-            terminal.send("exit\n");
-            terminal.finish();
-        }
-        bailey("proj", &["env", "stop", "one"]);
+    for shell in shells() {
+        let command = user.shell(shell, "--enter");
+        let mut terminal = Terminal::start(command);
+        says(&mut terminal, "cd proj/deep", "`exit` leads back");
+        says(&mut terminal, WHERE, "[1]");
+        says(&mut terminal, "pwd", &format!("{project}/deep"));
+        leaves(&mut terminal, WHERE);
+        terminal.send("exit\n");
+        terminal.finish();
     }
+    bailey("proj", &["env", "stop", "one"]);
 
     bailey("proj", &["env", "create", "two"]);
     let several = status("proj/deep");

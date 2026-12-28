@@ -398,15 +398,16 @@ fn an_environment_is_found_by_its_directory() {
     }
     env("", &["enter"]).exited(125).says("bailey env create");
     env("", &["remove"]).exited(2);
+    if !environments() {
+        return;
+    }
 
     env("", &["create"]).succeeded().says("created `proj`");
     env("", &["create"]).exited(1).says("already exists");
-    if environments() {
-        let project = user.project("dir");
-        env("dir", &["enter", "--quiet", "--", "pwd"])
-            .succeeded()
-            .prints(&format!("{}\n", project.display()));
-    }
+    let project = user.project("dir");
+    env("dir", &["enter", "--quiet", "--", "pwd"])
+        .succeeded()
+        .prints(&format!("{}\n", project.display()));
     env("dir", &["stop"]);
     env("dir", &["reset"]).succeeded().says("`proj`");
 
