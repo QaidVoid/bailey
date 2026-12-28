@@ -1,10 +1,10 @@
 [workspace]
 changelog_update = true
 dependencies_update = false
-# The release itself is enabled for `bailey` alone, below. Nothing else in the
-# workspace is something anyone installs.
+# The release itself is enabled for `bailey` alone, below. Its archives carry
+# the broker too, so nothing else in the workspace needs a release of its own.
 git_release_enable = false
-# Off by default, on for the two crates below. `bailey-ebpf` only builds for the
+# Off by default, on for the three crates below. `bailey-ebpf` only builds for the
 # BPF target and the helper is inert without capabilities granted locally, so
 # neither is something anyone would install from crates.io.
 publish = false
@@ -33,7 +33,8 @@ git_release_enable = true
 changelog_path = "./CHANGELOG.md"
 # The other crates have no release of their own, so their commits belong in this
 # changelog rather than nowhere.
-changelog_include = ["bailey-common", "bailey-bpf-helper", "bailey-ebpf"]
+changelog_include = ["bailey-common", "bailey-broker", "bailey-bpf-helper", "bailey-ebpf"]
+version_group = "bailey"
 
 # Published because `bailey` depends on it, and cargo refuses to publish a crate
 # whose dependency is not on the registry. It gets no tag and no GitHub release
@@ -45,6 +46,17 @@ git_tag_enable = false
 git_release_enable = false
 # Its commits reach the root changelog through `changelog_include` above, so a
 # second changelog beside it would just be the same entries in a worse place.
+changelog_update = false
+
+# Published so that `cargo install bailey bailey-broker` puts the two side by
+# side, which is where `bailey` looks for it. It carries the version of `bailey`
+# and shares its changelog, tag and GitHub release.
+[[package]]
+name = "bailey-broker"
+publish = true
+version_group = "bailey"
+git_tag_enable = false
+git_release_enable = false
 changelog_update = false
 
 [[package]]

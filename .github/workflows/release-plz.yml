@@ -14,8 +14,8 @@ name: release-plz
 # the `id-token: write` permission below is what lets the release job exchange a
 # GitHub OIDC token for a short-lived crates.io one. That has to be configured
 # once per crate, under Settings then Trusted Publishing on crates.io, naming
-# this repository and this workflow file. Both `bailey` and `bailey-common` need
-# it, since they are published together.
+# this repository and this workflow file. `bailey`, `bailey-common` and
+# `bailey-broker` need it, since they are published together.
 
 on:
   push:
