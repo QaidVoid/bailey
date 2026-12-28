@@ -51,7 +51,7 @@ containers and builds that need it, which is the network of the environment and 
 host, or name the destinations in `egress_allow` instead of using a broker.
 :::
 
-## Docker tools
+## Docker
 
 `DOCKER_HOST` names the place of Podman's own socket. Start it in the environment, and
 programs that speak to Docker work with the Podman inside:
@@ -59,6 +59,19 @@ programs that speak to Docker work with the Podman inside:
 ```sh
 podman system service --time 0 &
 ```
+
+Docker itself runs there as well, in its rootless mode. Start its daemon in the environment
+and name its socket instead:
+
+```sh
+dockerd-rootless.sh --firewall-backend=nftables > ~/dockerd.log 2>&1 &
+export DOCKER_HOST=unix://$XDG_RUNTIME_DIR/docker.sock
+docker run --rm -it alpine
+```
+
+The daemon would otherwise set up its networks with `iptables`, which may need a kernel module
+that nothing in an environment can load. Images are kept in the home of the environment, and
+the daemon runs until `bailey env stop`.
 
 ## Leaving
 

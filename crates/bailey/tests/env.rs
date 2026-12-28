@@ -1212,7 +1212,7 @@ numbers = {
 }
 for name, (on_arm, on_x86) in numbers.items():
     said = call(on_arm if arm else on_x86, 0, 0, 0, 0, 0)
-    if said != "EPERM":
+    if said != ("ENOSYS" if "key" in name else "EPERM"):
         print(name, said)
 "#
     );

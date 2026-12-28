@@ -219,15 +219,14 @@ pub(crate) fn build_seccomp_filter(
 /// A program there may build sandboxes, so namespaces and mounts are left to
 /// the kernel's own checks. What is refused reaches past every namespace: the
 /// caller's terminal and keyrings, and large kernel surfaces no sandbox needs.
+/// A container runtime gives each container a keyring of its own, and does
+/// without one only where the kernel has none.
 pub(crate) fn environment_seccomp_program() -> anyhow::Result<seccompiler::BpfProgram> {
     use seccompiler::{
         SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter, SeccompRule,
     };
 
     let mut rules: BTreeMap<libc::c_long, Vec<SeccompRule>> = [
-        libc::SYS_keyctl,
-        libc::SYS_add_key,
-        libc::SYS_request_key,
         libc::SYS_io_uring_setup,
         libc::SYS_io_uring_enter,
         libc::SYS_io_uring_register,
@@ -256,7 +255,11 @@ pub(crate) fn environment_seccomp_program() -> anyhow::Result<seccompiler::BpfPr
         SeccompAction::Errno(libc::EPERM as u32),
         target_arch()?,
     )?;
-    Ok(prepend_seccomp_guards(filter.try_into()?))
+    let keyrings = [libc::SYS_keyctl, libc::SYS_add_key, libc::SYS_request_key];
+    let mut program: seccompiler::BpfProgram =
+        keyrings.into_iter().flat_map(unimplemented).collect();
+    program.extend(seccompiler::BpfProgram::try_from(filter)?);
+    Ok(prepend_seccomp_guards(program))
 }
 
 /// `AUDIT_ARCH_*` value for the architecture the filter was built for. seccomp
@@ -306,7 +309,6 @@ fn seccomp_guards() -> Vec<seccompiler::sock_filter> {
     const RET_ERRNO_EAFNOSUPPORT: u32 = 0x0005_0000 | (libc::EAFNOSUPPORT as u32);
     const RET_ERRNO_EPROTONOSUPPORT: u32 = 0x0005_0000 | (libc::EPROTONOSUPPORT as u32);
     const RET_ERRNO_ENOPROTOOPT: u32 = 0x0005_0000 | (libc::ENOPROTOOPT as u32);
-    const RET_ERRNO_ENOSYS: u32 = 0x0005_0000 | (libc::ENOSYS as u32);
 
     const AF_SMC: i32 = 43;
     const IPPROTO_SMC: i32 = 256;
@@ -388,16 +390,24 @@ fn seccomp_guards() -> Vec<seccompiler::sock_filter> {
     // filter below do read. `EPERM` would end thread pools rather than route
     // them to the fallback. What no filter sees, the guard user namespace of
     // the run bounds instead.
-    let clone3_guards = vec![
-        // A = seccomp_data.nr
-        stmt(BPF_LD_W_ABS, NR_OFFSET),
-        // not clone3: skip the refusal and fall into the filter
-        jump(BPF_JMP_JEQ_K, libc::SYS_clone3 as u32, 0, 1),
-        stmt(BPF_RET_K, RET_ERRNO_ENOSYS),
-    ];
-    prologue.extend_from_slice(&clone3_guards);
+    prologue.extend(unimplemented(libc::SYS_clone3));
 
     prologue
+}
+
+/// Refuse the call `nr` as a kernel without it does, so that a program goes on
+/// without what it offers.
+fn unimplemented(nr: libc::c_long) -> [seccompiler::sock_filter; 3] {
+    const LOAD_NUMBER: u16 = 0x20;
+    const SKIP_UNLESS_EQUAL: u16 = 0x15;
+    const RETURN: u16 = 0x06;
+
+    let op = |code, jf, k| seccompiler::sock_filter { code, jt: 0, jf, k };
+    [
+        op(LOAD_NUMBER, 0, 0),
+        op(SKIP_UNLESS_EQUAL, 1, nr as u32),
+        op(RETURN, 0, 0x0005_0000 | libc::ENOSYS as u32),
+    ]
 }
 
 /// Prepends the guard prologue to a generated filter.
