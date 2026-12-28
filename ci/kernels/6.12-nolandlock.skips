@@ -15,6 +15,8 @@ audit::the_target_is_confined_during_an_audit[seccomp] # landlock is unavailable
 audit::unconfined_is_an_explicit_opt_in[ebpf] # no audit helper configured
 audit::unconfined_is_an_explicit_opt_in[seccomp] # --unconfined needs the eBPF observer
 bailey::backend::audit::tests::every_observer_path_records_a_usage # no audit helper with capabilities on this host
+? bailey::environment::gates::a_container_beneath_an_environment_has_a_range_of_ids # no subordinate ids, or no newuidmap, on this host
+? bailey::environment::gates::a_session_cannot_map_the_range_itself # no subordinate ids, or no newuidmap, on this host
 broker::below_landlock_abi_six_the_layers_are_reported_and_unix_still_fails # this kernel has no Landlock network rules to report
 cgroup::a_cgroup_root_override_suppresses_the_scope_request # needs a systemd host
 cgroup::a_session_without_delegation_gets_a_user_scope # the session already has a delegated cgroup

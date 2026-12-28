@@ -3,6 +3,7 @@
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Command;
 
@@ -12,10 +13,12 @@ use nix::sched::{CloneFlags, unshare};
 
 use super::NAMESPACES;
 use super::join::join;
-use crate::backend::isolation::{create_guard_namespace, write_identity_map};
+use crate::backend::isolation::{
+    create_guard_namespace, set_user_namespace_limit, write_identity_map,
+};
 use crate::backend::network::enter_proxy_namespace;
 use crate::backend::pidfd::PidFd;
-use crate::backend::privileges::{hold_only, trim_bounding_set};
+use crate::backend::privileges::{Capability, hold_only, trim_bounding_set};
 use crate::test_support::skip;
 
 type Checked = Result<(), String>;
@@ -573,6 +576,222 @@ fn a_layer_survives_changes_to_the_project_beneath_it() {
         let read = |name: &str| context(name, fs::read_to_string(at(name)));
         holds("the layer stays", read("merged/copied")? == "layer")?;
         holds("the project shows", read("merged/read")? == "new")
+    })
+    .unwrap();
+}
+
+/// The ids beside their own that a user may map, from the host's files.
+#[derive(Clone, Copy)]
+struct Range {
+    uids: (u32, u32),
+    gids: (u32, u32),
+}
+
+/// What a container needs of the host, or `None` where the host lacks it.
+fn range() -> Option<Range> {
+    let user = nix::unistd::User::from_uid(nix::unistd::getuid());
+    let user = user.ok().flatten()?;
+    let first = |file: &str| {
+        let text = fs::read_to_string(file).ok()?;
+        text.lines().find_map(|line| {
+            let mut fields = line.split(':');
+            let whose = fields.next()?;
+            let mine = whose == user.name || whose == user.uid.to_string();
+            let numbers = (fields.next()?.parse().ok()?, fields.next()?.parse().ok()?);
+            mine.then_some(numbers)
+        })
+    };
+    let helpers = ["newuidmap", "newgidmap"].map(|name| crate::cli::resolve_helper(name).is_ok());
+    let range = Range {
+        uids: first("/etc/subuid")?,
+        gids: first("/etc/subgid")?,
+    };
+    (helpers == [true, true]).then_some(range)
+}
+
+fn mapped_range() -> Option<Range> {
+    if unavailable() {
+        return None;
+    }
+    let range = range();
+    if range.is_none() {
+        skip("no subordinate ids, or no newuidmap, on this host");
+    }
+    range
+}
+
+/// Create the namespaces in `flags` once `ready` ran, with maps that `write`
+/// gives this process from outside of them.
+fn enter_mapped(
+    flags: CloneFlags,
+    ready: impl FnOnce() -> Checked,
+    write: impl FnOnce(u32) -> Checked,
+) -> Checked {
+    let this = std::process::id();
+    let (mut asked, mut ask) = context("a pipe", io::pipe())?;
+    let (mut answer, mut tell) = context("a pipe", io::pipe())?;
+    let writer = unsafe { libc::fork() };
+    if writer == 0 {
+        drop((ask, answer));
+        let said = match asked.read_exact(&mut [0]) {
+            Ok(()) => write(this).err().unwrap_or_default(),
+            Err(_) => String::new(),
+        };
+        let _ = tell.write_all(said.as_bytes());
+        unsafe { libc::_exit(0) }
+    }
+    drop((asked, tell));
+    ready()?;
+    context("a namespace", unshare(flags))?;
+    context("the request", ask.write_all(b"g"))?;
+    let mut said = String::new();
+    context("the answer", answer.read_to_string(&mut said))?;
+    unsafe { libc::waitpid(writer, std::ptr::null_mut(), 0) };
+    holds(&said, said.is_empty())
+}
+
+/// Have the host's helpers map every number to itself.
+fn by_the_helpers(range: Range) -> impl FnOnce(u32) -> Checked {
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    move |process| {
+        for (helper, own, (first, count)) in [
+            ("newuidmap", uid, range.uids),
+            ("newgidmap", gid, range.gids),
+        ] {
+            let mut command = Command::new(helper);
+            command.arg(process.to_string());
+            for number in [own, own, 1, first, first, count] {
+                command.arg(number.to_string());
+            }
+            let output = context(helper, command.output())?;
+            let said = String::from_utf8_lossy(&output.stderr);
+            holds(&format!("{helper}: {said}"), output.status.success())?;
+        }
+        Ok(())
+    }
+}
+
+/// Write the maps without a helper, as a process with the capabilities for it in
+/// the parent namespace may.
+fn by_hand(uids: String, gids: String) -> impl FnOnce(u32) -> Checked {
+    move |process| {
+        let write = |file: &str, map: &str| {
+            context(file, fs::write(format!("/proc/{process}/{file}"), map))
+        };
+        write("uid_map", &uids)?;
+        write("gid_map", &gids)
+    }
+}
+
+/// Enter the guard, the proxy and the setup namespace with the range in each.
+fn enter_with_range(range: Range) -> Checked {
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    let ready = || Ok(());
+    enter_mapped(CloneFlags::CLONE_NEWUSER, ready, by_the_helpers(range))?;
+    context("the limit", set_user_namespace_limit(NAMESPACES))?;
+    let with_range = |own: String, (first, count)| format!("{own} 1\n{first} {first} {count}\n");
+    let proxy = by_hand(
+        with_range(format!("0 {uid}"), range.uids),
+        with_range(format!("0 {gid}"), range.gids),
+    );
+    let network = CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWNET;
+    enter_mapped(network, ready, proxy)?;
+    let setup = by_hand(
+        with_range(format!("{uid} 0"), range.uids),
+        with_range(format!("{gid} 0"), range.gids),
+    );
+    enter_mapped(CloneFlags::CLONE_NEWUSER, ready, setup)?;
+    context("the mounts", unshare(CloneFlags::CLONE_NEWNS))?;
+    let private = MsFlags::MS_REC | MsFlags::MS_PRIVATE;
+    mounted("a private tree", None, "/", None, private, None)
+}
+
+/// The maps of a container, in which the user is root.
+fn container(range: Range) -> (String, String) {
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    let map = |own, (first, count)| format!("0 {own} 1\n1 {first} {count}\n");
+    (map(uid, range.uids), map(gid, range.gids))
+}
+
+/// Hold no more than what writing a map takes.
+fn become_the_service() -> Checked {
+    let kept = [Capability::Setuid, Capability::Setgid];
+    let trimmed = context("the bounding set", trim_bounding_set(&kept))?;
+    context("the capabilities", hold_only(&kept, trimmed))
+}
+
+#[test]
+fn a_container_beneath_an_environment_has_a_range_of_ids() {
+    let Some(range) = mapped_range() else {
+        return;
+    };
+    let host = tempfile::tempdir().unwrap();
+    let volume = host.path().join("volume");
+    forked(|| {
+        enter_with_range(range)?;
+        let (uids, gids) = container(range);
+        let service = |process| {
+            become_the_service()?;
+            by_hand(uids, gids)(process)
+        };
+        enter_mapped(CloneFlags::CLONE_NEWUSER, become_a_session, service)?;
+        let groups = [1, 5].map(nix::unistd::Gid::from_raw);
+        context("setgroups", nix::unistd::setgroups(&groups))?;
+        context("its mounts", unshare(CloneFlags::CLONE_NEWNS))?;
+        mounted(
+            "a devpts with a group",
+            Some("devpts"),
+            "/mnt",
+            Some("devpts"),
+            MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC,
+            Some("newinstance,ptmxmode=0666,mode=0620,gid=5"),
+        )?;
+        context("a volume", fs::create_dir(&volume))?;
+        context(
+            "its owner",
+            std::os::unix::fs::chown(&volume, Some(70), Some(70)),
+        )?;
+        let user = |id| {
+            (
+                nix::unistd::Uid::from_raw(id),
+                nix::unistd::Gid::from_raw(id),
+            )
+        };
+        let (uid, gid) = user(70);
+        context("another group", nix::unistd::setresgid(gid, gid, gid))?;
+        context("another user", nix::unistd::setresuid(uid, uid, uid))?;
+        context("a file of theirs", fs::write(volume.join("file"), "kept"))
+    })
+    .unwrap();
+
+    let owner = fs::metadata(volume.join("file")).unwrap().uid();
+    assert_eq!(owner, range.uids.0 + 69);
+    assert!(fs::remove_file(volume.join("file")).is_err());
+
+    forked(|| {
+        enter_mapped(CloneFlags::CLONE_NEWUSER, || Ok(()), by_the_helpers(range))?;
+        let size = context("measuring", fs::metadata(volume.join("file")))?.len();
+        holds("the size is the file's", size == 4)?;
+        context("deleting", fs::remove_dir_all(&volume))
+    })
+    .unwrap();
+    assert!(!volume.exists());
+}
+
+#[test]
+fn a_session_cannot_map_the_range_itself() {
+    let Some(range) = mapped_range() else {
+        return;
+    };
+    forked(|| {
+        enter_with_range(range)?;
+        let (uids, gids) = container(range);
+        let session = |process| {
+            become_a_session()?;
+            let refused = by_hand(uids, gids)(process).is_err();
+            holds("a session wrote a map of the range", refused)
+        };
+        enter_mapped(CloneFlags::CLONE_NEWUSER, become_a_session, session)
     })
     .unwrap();
 }
