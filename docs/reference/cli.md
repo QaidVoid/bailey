@@ -408,23 +408,28 @@ See [trusting a config](/guide/trusting-a-config).
 ## `bailey hook`
 
 ```
-bailey hook fish [--ask] [--wrap]
-bailey hook bash [--ask] [--wrap]
+bailey hook fish [--ask | --enter] [--wrap]
+bailey hook bash [--ask | --enter] [--wrap]
+bailey hook zsh [--ask | --enter] [--wrap]
 bailey hook status [--porcelain]
 bailey hook list-wrapped
 ```
 
-Emits shell integration code to evaluate from your shell config. Entering a
-directory that contains a `bailey.toml` then announces it, once.
+Emits shell integration code to evaluate from your shell config. Entering a project
+that has an environment or a `bailey.toml` then announces it, once.
 
 | Option | Description |
 | --- | --- |
 | `--ask` | Offer to enter a confined shell rather than only mentioning one. Never offers to trust a config |
+| `--enter` | Enter the one environment of the project, or a shell under a config you trusted, on arrival. `exit` leads back |
 | `--wrap` | Define a function for each program your own profiles claim with `applies_to` |
 
 `bailey hook status` prints what the hook would say about the current directory,
-and is what the emitted code calls; `--porcelain` prefixes a state and a tab.
+and is what the emitted code calls. `--porcelain` puts a state, the project and the
+command that enters it before the message, with tabs between them.
 `bailey hook list-wrapped` names the programs `--wrap` shadows.
+
+With `BAILEY_HOOK=off` in the environment it says nothing.
 
 A shell with no integration is refused rather than given untested code. See
 [shell integration](/guide/hook).

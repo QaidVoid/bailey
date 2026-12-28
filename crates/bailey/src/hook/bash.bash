@@ -4,43 +4,51 @@
 #
 # This cannot confine the shell you are in. Landlock restricts a process for its
 # lifetime, and this one already exists with the authority it was given. What it
-# does is say when a directory has a policy, and start a confined shell when you
-# ask for one.
+# does is say when a project has a policy or an environment, and start a confined
+# shell in it.
 
 if [[ $- == *i* ]]; then
     __bailey_hook() {
-        # PROMPT_COMMAND runs for every prompt; the notice is about arriving
-        # somewhere, not about pressing return.
-        [[ "$PWD" == "${__bailey_hook_last-}" ]] && return
+        local code=$?
+        __bailey_hook_arrive
+        return "$code"
+    }
+
+    __bailey_hook_arrive() {
+        # This runs for every prompt; the notice is about arriving somewhere.
+        [[ "${BAILEY_HOOK-}" == off || "$PWD" == "${__bailey_hook_last-}" ]] && return
         __bailey_hook_last="$PWD"
 
-        local line state message reply
-        line="$(command bailey hook status --porcelain 2>/dev/null)"
-        [[ -n "$line" ]] || return
-
-        state="${line%%$'\t'*}"
-        message="${line#*$'\t'}"
+        local state project words message reply
+        IFS=$'\t' read -r state project words message \
+            < <(command bailey hook status --porcelain 2>/dev/null)
+        [[ "$project" == "${__bailey_hook_project-}" ]] && return
+        __bailey_hook_project="$project"
         [[ -n "$message" ]] || return
 
-        if [[ "$state" != ready || -z "${__bailey_hook_ask-}" || ! -t 0 ]]; then
-            printf '%s\n' "$message" >&2
-            return
-        fi
-
-        # Asked once per directory: a question re-asked every time you walk past
-        # it is answered without being read.
-        case " ${__bailey_hook_declined-} " in
-            *" $PWD "*) return ;;
-        esac
-
         printf '%s\n' "$message" >&2
-        read -r -n 1 -p "bailey: enter a confined shell here? [y/N] " reply </dev/tty
-        printf '\n' >&2
-        if [[ "$reply" == [yY] ]]; then
-            command bailey shell
-        else
-            __bailey_hook_declined="${__bailey_hook_declined-} $PWD"
-        fi
+        [[ "$state" == ready && -t 0 && -t 1 ]] || return
+
+        case "${__bailey_hook_mode-}" in
+            ask)
+                # Asked once per project: a question re-asked every time you walk
+                # past it is answered without being read.
+                case "${__bailey_hook_declined-}" in
+                    *$'\t'"$project"$'\t'*) return ;;
+                esac
+                read -r -n 1 -p "bailey: enter a confined shell here? [y/N] " reply </dev/tty
+                printf '\n' >&2
+                if [[ "$reply" != [yY] ]]; then
+                    __bailey_hook_declined+=$'\t'"$project"$'\t'
+                    return
+                fi
+                ;;
+            enter) printf '%s\n' "bailey: entering it; \`exit\` leads back here" >&2 ;;
+            *) return ;;
+        esac
+        # The command is one or more plain words, which bailey chose.
+        # shellcheck disable=SC2086
+        command bailey $words
     }
 
     case "${PROMPT_COMMAND-}" in

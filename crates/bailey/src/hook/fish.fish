@@ -4,35 +4,52 @@
 #
 # This cannot confine the shell you are in. Landlock restricts a process for its
 # lifetime, and this one already exists with the authority it was given. What it
-# does is say when a directory has a policy, and start a confined shell when you
-# ask for one.
+# does is say when a project has a policy or an environment, and start a confined
+# shell in it.
 
 if status is-interactive
-    function __bailey_hook --on-variable PWD -d "notice a directory's bailey policy"
-        set -l line (command bailey hook status --porcelain 2>/dev/null)
-        test -n "$line"; or return
+    function __bailey_hook --on-event fish_prompt -d "notice a project's bailey policy"
+        # This runs for every prompt; the notice is about arriving somewhere.
+        if test "$BAILEY_HOOK" = off; or test "$PWD" = "$__bailey_hook_last"
+            return
+        end
+        set -g __bailey_hook_last $PWD
 
-        set -l state (string split -f1 -m1 \t -- $line)
-        set -l message (string split -f2 -m1 \t -- $line)
+        set -l fields (command bailey hook status --porcelain 2>/dev/null | string split \t)
+        set -l project "$fields[2]"
+        if test "$project" = "$__bailey_hook_project"
+            return
+        end
+        set -g __bailey_hook_project $project
+        set -l message "$fields[4]"
         test -n "$message"; or return
 
-        if test "$state" != ready; or not set -q __bailey_hook_ask
-            echo $message >&2
+        printf '%s\n' $message >&2
+        if test "$fields[1]" != ready; or not isatty stdin; or not isatty stdout
             return
         end
 
-        # Asked once per directory: a question re-asked every time you walk past
-        # it is answered without being read.
-        if contains -- $PWD $__bailey_hook_declined
-            return
+        switch "$__bailey_hook_mode"
+            case ask
+                # Asked once per project: a question re-asked every time you walk
+                # past it is answered without being read.
+                if contains -- $project $__bailey_hook_declined
+                    return
+                end
+                read -P "bailey: enter a confined shell here? [y/N] " -l reply
+                if test "$reply" != y -a "$reply" != Y
+                    set -g __bailey_hook_declined $__bailey_hook_declined $project
+                    return
+                end
+            case enter
+                printf '%s\n' "bailey: entering it; `exit` leads back here" >&2
+            case '*'
+                return
         end
-
-        echo $message >&2
-        read -P "bailey: enter a confined shell here? [y/N] " -l reply
-        if test "$reply" = y -o "$reply" = Y
-            command bailey shell
-        else
-            set -g __bailey_hook_declined $__bailey_hook_declined $PWD
-        end
+        # Around a prompt the terminal has the modes that fish edits a line in.
+        set -l modes (stty -g)
+        stty sane
+        command bailey (string split ' ' -- $fields[3])
+        stty $modes
     end
 end

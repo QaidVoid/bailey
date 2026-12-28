@@ -19,32 +19,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use common::environments;
 use serde_json::Value;
 
 use terminal::Terminal;
-
-/// Whether this host can hold an environment, recording a skip where it
-/// cannot.
-fn environments() -> bool {
-    if !bailey::backend::isolation::available() {
-        common::skip("needs user namespaces");
-        return false;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let probed = Command::new(env!("CARGO_BIN_EXE_bailey"))
-        .arg("doctor")
-        .env("XDG_STATE_HOME", dir.path())
-        .output()
-        .unwrap();
-    let said = String::from_utf8_lossy(&probed.stdout);
-    match said.lines().find(|line| line.contains("environments: ")) {
-        Some(line) if line.contains("environments: available") => true,
-        line => {
-            common::skip(&format!("no environments here: {line:?}"));
-            false
-        }
-    }
-}
 
 /// A user with a home, a store and a project, and one environment, `work`.
 struct User {

@@ -4,10 +4,15 @@
 //! string-matched: a shell integration that does not parse is the failure mode
 //! worth catching, and it cannot be caught from Rust.
 mod common;
+#[path = "common/terminal.rs"]
+mod terminal;
 
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+
+use terminal::Terminal;
 
 fn bailey() -> &'static str {
     env!("CARGO_BIN_EXE_bailey")
@@ -162,12 +167,8 @@ fn the_snippets_parse_in_the_shells_they_are_for() {
     let store = tempfile::tempdir().unwrap();
     let dir = tempfile::tempdir().unwrap();
 
-    for (shell, check) in [("fish", vec!["-n"]), ("bash", vec!["-n"])] {
-        if Command::new(shell).arg("--version").output().is_err() {
-            common::skip(&format!("no {shell} on this host"));
-            continue;
-        }
-        for flags in [vec![], vec!["--ask"], vec!["--wrap"]] {
+    for shell in shells() {
+        for flags in [vec![], vec!["--ask"], vec!["--enter"], vec!["--wrap"]] {
             let mut args = vec![shell];
             args.extend(flags.iter().copied());
             let snippet = stdout(&hook(store.path(), dir.path(), &args, &[]));
@@ -175,11 +176,7 @@ fn the_snippets_parse_in_the_shells_they_are_for() {
 
             let path = dir.path().join(format!("hook-{shell}"));
             fs::write(&path, &snippet).unwrap();
-            let parsed = Command::new(shell)
-                .args(&check)
-                .arg(&path)
-                .output()
-                .unwrap();
+            let parsed = Command::new(shell).arg("-n").arg(&path).output().unwrap();
             assert!(
                 parsed.status.success(),
                 "{shell} cannot parse its own hook with {flags:?}: {}",
@@ -198,10 +195,10 @@ fn asking_is_opt_in() {
     let asking = stdout(&hook(store.path(), dir.path(), &["fish", "--ask"], &[]));
 
     assert!(
-        !plain.contains("__bailey_hook_ask 1"),
+        !plain.contains("__bailey_hook_mode ask"),
         "a cd is not a decision point: {plain}"
     );
-    assert!(asking.contains("set -g __bailey_hook_ask 1"));
+    assert!(asking.contains("set -g __bailey_hook_mode ask"));
 }
 
 #[test]
@@ -252,13 +249,279 @@ fn wrappers_come_from_a_user_profiles_claims() {
 #[test]
 fn an_unsupported_shell_names_the_supported_ones() {
     let output = Command::new(bailey())
-        .args(["hook", "zsh"])
+        .args(["hook", "tcsh"])
         .output()
         .unwrap();
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("fish") && stderr.contains("bash"),
+        ["fish", "bash", "zsh"]
+            .iter()
+            .all(|shell| stderr.contains(shell)),
         "{stderr}"
     );
+}
+
+/// The shells with a hook that are installed.
+fn shells() -> Vec<&'static str> {
+    let (here, missing): (Vec<_>, Vec<_>) = ["bash", "zsh", "fish"]
+        .into_iter()
+        .partition(|shell| Command::new(shell).arg("--version").output().is_ok());
+    if !missing.is_empty() {
+        common::skip(&format!("no {} on this host", missing.join(" and no ")));
+    }
+    here
+}
+
+/// A home with a project in it, and shells that have the hook.
+struct User {
+    dir: tempfile::TempDir,
+}
+
+impl User {
+    fn new() -> Self {
+        let user = Self {
+            dir: tempfile::tempdir().unwrap(),
+        };
+        fs::create_dir_all(user.path("proj/deep/er")).unwrap();
+        fs::create_dir(user.path("bin")).unwrap();
+        std::os::unix::fs::symlink(bailey(), user.path("bin/bailey")).unwrap();
+        user
+    }
+
+    /// One whose project has a config, which is trusted.
+    fn trusting() -> Self {
+        let user = Self::new();
+        let config = user.path("proj/bailey.toml");
+        fs::write(&config, "[filesystem]\nread = [\".\"]\n").unwrap();
+        let trusted = user.command(bailey()).arg("trust").arg(&config).output();
+        assert!(trusted.unwrap().status.success());
+        user
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().canonicalize().unwrap().join(name)
+    }
+
+    fn command(&self, program: &str) -> Command {
+        let mut command = Command::new(program);
+        let path = std::env::var("PATH").unwrap();
+        command
+            .current_dir(self.path(""))
+            .env("HOME", self.path(""))
+            .env("ZDOTDIR", self.path(""))
+            .env("XDG_CONFIG_HOME", self.path("config"))
+            .env("XDG_DATA_HOME", self.path("data"))
+            .env("XDG_STATE_HOME", self.path("state"))
+            .env("PATH", format!("{}:{path}", self.path("bin").display()))
+            .env("SHELL", "/bin/sh")
+            .env("TERM", "dumb")
+            .env_remove("BAILEY_HOOK");
+        command
+    }
+
+    /// `shell` as a user has it who installed the hook with `flags`.
+    fn shell(&self, shell: &str, flags: &str) -> Command {
+        let install = format!("eval \"$(bailey hook {shell} {flags})\"\n");
+        let mut command = self.command(shell);
+        match shell {
+            "bash" => {
+                fs::write(self.path("rc"), install).unwrap();
+                command.args(["--noprofile", "--rcfile"]);
+                command.arg(self.path("rc"));
+            }
+            "zsh" => {
+                fs::write(self.path(".zshrc"), install).unwrap();
+                command.arg("-d");
+            }
+            _ => {
+                let install = format!("bailey hook fish {flags} | source");
+                command.args(["--no-config", "-C", &install]);
+            }
+        }
+        command.arg("-i");
+        command
+    }
+}
+
+/// Type `line`, and wait until it printed `text` on a line of its own.
+fn says(terminal: &mut Terminal, line: &str, text: &str) {
+    terminal.seen.clear();
+    terminal.send(&format!("{line}\n")).expect(text);
+}
+
+/// Prints whether a sandbox is around the shell that runs it, in a way that the
+/// echo of the typed line does not.
+const WHERE: &str = "echo \"[$BAILEY_SANDBOX]\"";
+
+#[test]
+fn a_shell_enters_on_arrival_and_once() {
+    for shell in shells() {
+        let user = User::trusting();
+        let command = user.shell(shell, "--enter");
+        let mut terminal = Terminal::start(command);
+        says(&mut terminal, WHERE, "[]");
+        says(&mut terminal, "cd proj/deep", "`exit` leads back");
+        assert!(terminal.seen.contains("has a policy"), "{}", terminal.seen);
+        says(&mut terminal, WHERE, "[1]");
+        says(&mut terminal, "true typed", "true typed");
+        terminal.send("exit\n");
+        says(&mut terminal, WHERE, "[]");
+        says(&mut terminal, "cd er", "");
+        says(&mut terminal, WHERE, "[]");
+        says(&mut terminal, "cd ../..", "");
+        says(&mut terminal, WHERE, "[]");
+        assert!(!terminal.seen.contains("policy"), "{}", terminal.seen);
+        says(&mut terminal, "cd ..", "");
+        says(&mut terminal, WHERE, "[]");
+        says(&mut terminal, "cd proj", "`exit` leads back");
+        says(&mut terminal, WHERE, "[1]");
+        terminal.send("exit\n");
+        says(&mut terminal, WHERE, "[]");
+        terminal.send("exit\n");
+        terminal.finish();
+    }
+}
+
+#[test]
+fn a_shell_asks_once_for_a_project() {
+    for shell in shells() {
+        let user = User::trusting();
+        let command = user.shell(shell, "--ask");
+        let mut terminal = Terminal::start(command);
+        says(&mut terminal, WHERE, "[]");
+        says(&mut terminal, "cd proj", "[y/N]");
+        terminal.send(if shell == "fish" { "n\n" } else { "n" });
+        says(&mut terminal, WHERE, "[]");
+        says(&mut terminal, "cd ..", "");
+        says(&mut terminal, "cd proj/deep", "has a policy");
+        says(&mut terminal, WHERE, "[]");
+        terminal.send("exit\n");
+        terminal.finish();
+    }
+}
+
+#[test]
+fn a_shell_that_only_tells_stays_outside() {
+    for shell in shells() {
+        let user = User::trusting();
+        let command = user.shell(shell, "");
+        let mut terminal = Terminal::start(command);
+        says(&mut terminal, "cd proj/deep", "has a policy");
+        says(&mut terminal, WHERE, "[]");
+        terminal.send("exit\n");
+        terminal.finish();
+    }
+}
+
+#[test]
+fn the_hook_keeps_the_status_of_the_last_command() {
+    for shell in shells() {
+        let user = User::trusting();
+        let command = user.shell(shell, "");
+        let mut terminal = Terminal::start(command);
+        let fails = "cd proj; sh -c 'exit 41'";
+        says(&mut terminal, fails, "has a policy");
+        let status = if shell == "fish" { "$status" } else { "$?" };
+        says(&mut terminal, &format!("echo \"[{status}]\""), "[41]");
+        terminal.send("exit\n");
+        terminal.finish();
+    }
+}
+
+#[test]
+fn a_shell_that_runs_a_command_enters_nothing() {
+    for shell in shells() {
+        let user = User::trusting();
+        let mut command = user.shell(shell, "--enter");
+        command
+            .current_dir(user.path("proj"))
+            .args(["-c", "cd deep; env"])
+            .stdin(Stdio::null());
+        let (code, seen) = Terminal::start(command).finish();
+        assert_eq!(code, Some(0), "{shell}: {seen}");
+        assert!(seen.contains("proj/deep"), "{shell}: {seen}");
+        assert!(!seen.contains("BAILEY_SANDBOX="), "{shell}: {seen}");
+        assert!(!seen.contains("has a policy"), "{shell}: {seen}");
+    }
+}
+
+#[test]
+fn a_hook_that_is_off_does_nothing() {
+    for shell in shells() {
+        let user = User::trusting();
+        let mut command = user.shell(shell, "--enter");
+        command.env("BAILEY_HOOK", "off");
+        let mut terminal = Terminal::start(command);
+        says(&mut terminal, "cd proj", "");
+        says(&mut terminal, WHERE, "[]");
+        terminal.send("exit\n");
+        let (_, seen) = terminal.finish();
+        assert!(!seen.contains("policy"), "{shell}: {seen}");
+    }
+    let user = User::trusting();
+    let mut status = user.command(bailey());
+    status.args(["hook", "status"]).env("BAILEY_HOOK", "off");
+    let status = status.current_dir(user.path("proj")).output().unwrap();
+    assert!(status.stdout.is_empty());
+}
+
+#[test]
+fn an_environment_comes_before_a_config() {
+    let user = User::trusting();
+    let bailey = |dir: &str, args: &[&str]| {
+        let mut command = user.command(bailey());
+        let output = command.current_dir(user.path(dir)).args(args).output();
+        stdout(&output.unwrap())
+    };
+    let status = |dir: &str| bailey(dir, &["hook", "status", "--porcelain"]);
+    let project = user.path("proj").display().to_string();
+    assert!(status("proj/deep/er").starts_with(&format!("ready\t{project}\tshell\t")));
+
+    bailey("proj", &["env", "create", "one"]);
+    let ready =
+        format!("ready\t{project}\tenv enter --quiet one\tbailey: {project} has the environment");
+    assert!(
+        status("proj/deep").starts_with(&ready),
+        "{}",
+        status("proj/deep")
+    );
+
+    if common::environments() {
+        for shell in shells() {
+            let command = user.shell(shell, "--enter");
+            let mut terminal = Terminal::start(command);
+            says(&mut terminal, "cd proj/deep", "`exit` leads back");
+            says(&mut terminal, WHERE, "[1]");
+            says(&mut terminal, "pwd", &format!("{project}/deep"));
+            terminal.send("exit\n");
+            says(&mut terminal, WHERE, "[]");
+            terminal.send("exit\n");
+            terminal.finish();
+        }
+        bailey("proj", &["env", "stop", "one"]);
+    }
+
+    bailey("proj", &["env", "create", "two"]);
+    let several = status("proj/deep");
+    assert!(
+        several.starts_with(&format!("info\t{project}\t-\t")),
+        "{several}"
+    );
+    assert!(several.trim_end().ends_with("one, two"), "{several}");
+}
+
+#[test]
+fn a_config_of_a_parent_is_named_as_it_is_typed() {
+    let user = User::new();
+    fs::write(user.path("proj/bailey.toml"), "").unwrap();
+    fs::write(user.path("bailey.toml"), "").unwrap();
+    let status = |dir: &str| {
+        let mut command = user.command(bailey());
+        let output = command.current_dir(user.path(dir)).args(["hook", "status"]);
+        stdout(&output.output().unwrap())
+    };
+    assert!(status("proj/deep/er").ends_with("bailey trust ../../bailey.toml\n"));
+    assert!(status("").ends_with("bailey trust ./bailey.toml\n"));
+    assert_eq!(status("bin"), "", "a config of the home is not a project's");
 }

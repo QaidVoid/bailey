@@ -6,14 +6,16 @@
 //! a policy, say so, and start a confined shell when asked.
 //!
 //! The logic lives here rather than in the emitted snippets, which are shims
-//! that print what [`notice`] returns. Discovery, trust, and wording would
+//! that act on what [`notice`] returns. Discovery, trust, and wording would
 //! otherwise be written once per shell dialect and drift apart.
 
 use std::path::{Path, PathBuf};
 
 use crate::backend::world;
+use crate::environment;
 use crate::profiles;
 use crate::trust::{Rejected, Store};
+use crate::workspace::layer::shown;
 
 /// Filename the hook looks for in the directory just entered.
 const CONFIG_NAME: &str = "bailey.toml";
@@ -25,45 +27,70 @@ pub enum Shell {
     Fish,
     /// bash.
     Bash,
+    /// zsh.
+    Zsh,
 }
 
-/// What the hook should say, if anything.
+/// A confined shell that works in a project.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Notice {
-    /// Nothing to report.
-    Silent,
-    /// A policy here is ready to be used, so entering a shell would apply it.
-    /// This is the only state an asking hook offers to act on.
-    Ready(String),
-    /// Something worth saying, with nothing to offer.
-    Info(String),
+pub enum Entry {
+    /// `bailey shell`, under a config the user trusted.
+    Shell,
+    /// A session of the environment of this name.
+    Environment(String),
+}
+
+impl Entry {
+    /// The words after `bailey` that start it.
+    pub fn command(&self) -> String {
+        match self {
+            Entry::Shell => "shell".into(),
+            Entry::Environment(name) => format!("env enter --quiet {name}"),
+        }
+    }
+}
+
+/// What the hook has to say about a project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    /// The directory it is about. The hook says it once for all beneath.
+    pub project: PathBuf,
+    /// What a hook may start there, unless something keeps it from applying.
+    pub entry: Option<Entry>,
+    /// The line to print.
+    pub message: String,
 }
 
 impl Notice {
-    /// The machine-readable form the snippets consume: a state, a tab, and the
-    /// message.
+    /// The machine-readable form the snippets consume: a state, the project, the
+    /// command that enters it and the message, with a tab between them.
     pub fn porcelain(&self) -> String {
-        match self {
-            Notice::Silent => String::new(),
-            Notice::Ready(message) => format!("ready\t{message}"),
-            Notice::Info(message) => format!("info\t{message}"),
-        }
-    }
-
-    /// The message on its own.
-    pub fn message(&self) -> Option<&str> {
-        match self {
-            Notice::Silent => None,
-            Notice::Ready(message) | Notice::Info(message) => Some(message),
-        }
+        let state = if self.entry.is_some() {
+            "ready"
+        } else {
+            "info"
+        };
+        let project = self.project.to_string_lossy();
+        let command = self.entry.as_ref().map(Entry::command);
+        format!(
+            "{state}\t{}\t{}\t{}",
+            project.escape_debug(),
+            command.unwrap_or_else(|| "-".into()),
+            self.message
+        )
     }
 }
 
-/// What to say about the directory the shell has just entered.
-pub fn notice() -> Notice {
-    let Ok(cwd) = std::env::current_dir() else {
-        return Notice::Silent;
-    };
+/// What to say about the project the shell is in.
+///
+/// That is the nearest directory, up to the home, that has an environment or a
+/// config. The environment is preferred, because the changes made in it are held
+/// back.
+pub fn notice() -> Option<Notice> {
+    if std::env::var_os("BAILEY_HOOK").is_some_and(|hook| hook == "off") {
+        return None;
+    }
+    let cwd = std::env::current_dir().ok()?;
 
     // Inside a confined shell there is nothing to offer: the policy was fixed
     // when the shell started and a second one could only narrow it. The one
@@ -72,89 +99,165 @@ pub fn notice() -> Notice {
         return left_the_policy_directory(&cwd);
     }
 
-    let config = cwd.join(CONFIG_NAME);
-    if !config.is_file() {
-        return Notice::Silent;
-    }
+    let home = world::real_home().and_then(|home| home.canonicalize().ok());
+    let environments = environment::projects().unwrap_or_default();
+    let above = cwd
+        .ancestors()
+        .skip(1)
+        .take_while(|dir| home.as_deref() != Some(dir));
+    std::iter::once(cwd.as_path())
+        .chain(above)
+        .enumerate()
+        .find_map(|(depth, dir)| {
+            about_environments(&environments, dir, depth).or_else(|| about_config(dir, depth))
+        })
+}
 
-    match Store::load().check(&config) {
-        None => Notice::Ready(
-            "bailey: this directory has a policy; `bailey shell` works under it".into(),
-        ),
-        Some(Rejected::Untrusted) => Notice::Info(format!(
-            "bailey: this directory has a policy you have not accepted; review it, \
-             then: bailey trust {}",
-            display_relative(&config, &cwd)
-        )),
-        Some(Rejected::Changed) => Notice::Info(format!(
-            "bailey: this directory's policy changed since you accepted it; review \
-             it, then: bailey trust {}",
-            display_relative(&config, &cwd)
-        )),
-        Some(other) => Notice::Info(format!(
-            "bailey: this directory has a policy that will not apply: {}",
-            other.reason()
-        )),
+/// How a message calls the project that is `depth` directories up.
+fn called(project: &Path, depth: usize) -> String {
+    if depth == 0 {
+        "this directory".into()
+    } else {
+        shown(project).to_string()
     }
+}
+
+fn about_environments(
+    environments: &[(String, PathBuf)],
+    project: &Path,
+    depth: usize,
+) -> Option<Notice> {
+    let names: Vec<&str> = environments
+        .iter()
+        .filter(|(_, dir)| dir == project)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    let here = called(project, depth);
+    let (entry, message) = match names.as_slice() {
+        [] => return None,
+        [name] => (
+            Some(Entry::Environment((*name).to_owned())),
+            format!("bailey: {here} has the environment `{name}`; `bailey env enter` works in it"),
+        ),
+        several => (
+            None,
+            format!(
+                "bailey: {here} has several environments; enter one of them with \
+                 `bailey env enter NAME`: {}",
+                several.join(", ")
+            ),
+        ),
+    };
+    Some(Notice {
+        project: project.to_path_buf(),
+        entry,
+        message,
+    })
+}
+
+fn about_config(project: &Path, depth: usize) -> Option<Notice> {
+    let config = project.join(CONFIG_NAME);
+    if !config.is_file() {
+        return None;
+    }
+    let here = called(project, depth);
+    let typed = if depth == 0 {
+        format!("./{CONFIG_NAME}")
+    } else {
+        format!("{}{CONFIG_NAME}", "../".repeat(depth))
+    };
+    let (entry, message) = match Store::load().check(&config) {
+        None => (
+            Some(Entry::Shell),
+            format!("bailey: {here} has a policy; `bailey shell` works under it"),
+        ),
+        Some(Rejected::Untrusted) => (
+            None,
+            format!(
+                "bailey: {here} has a policy you have not accepted; review it, \
+                 then: bailey trust {typed}"
+            ),
+        ),
+        Some(Rejected::Changed) => (
+            None,
+            format!(
+                "bailey: the policy of {here} changed since you accepted it; review \
+                 it, then: bailey trust {typed}"
+            ),
+        ),
+        Some(other) => (
+            None,
+            format!(
+                "bailey: {here} has a policy that will not apply: {}",
+                other.reason()
+            ),
+        ),
+    };
+    Some(Notice {
+        project: project.to_path_buf(),
+        entry,
+        message,
+    })
 }
 
 /// Report a working directory that has left the one the policy was resolved for.
 ///
 /// The policy does not follow a `cd`. Without this, moving to another project
 /// inside a confined shell produces failures that look like a broken tool.
-fn left_the_policy_directory(cwd: &Path) -> Notice {
-    let Some(dir) = std::env::var_os("BAILEY_SANDBOX_DIR") else {
-        return Notice::Silent;
-    };
-    let dir = PathBuf::from(dir);
+fn left_the_policy_directory(cwd: &Path) -> Option<Notice> {
+    let dir = PathBuf::from(std::env::var_os("BAILEY_SANDBOX_DIR")?);
     if cwd.starts_with(&dir) {
-        return Notice::Silent;
+        return None;
     }
-    Notice::Info(format!(
+    let message = format!(
         "bailey: this shell is confined to {}, so the policy does not cover the \
          directory you are now in",
-        dir.display()
-    ))
+        shown(&dir)
+    );
+    Some(Notice {
+        project: dir,
+        entry: None,
+        message,
+    })
 }
 
-/// A config path written the way the user would type it from here.
-fn display_relative(config: &Path, cwd: &Path) -> String {
-    match config.strip_prefix(cwd) {
-        Ok(relative) => format!("./{}", relative.display()),
-        Err(_) => config.display().to_string(),
-    }
+/// What the hook does on arriving in a project.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Arrival {
+    /// Say what is there.
+    #[default]
+    Tell,
+    /// Ask whether to enter a confined shell.
+    Ask,
+    /// Enter it.
+    Enter,
 }
 
 /// The integration code for `shell`.
 ///
-/// `ask` turns the notice into an offer to enter a confined shell, and `wrap`
-/// adds a function per program a user profile claims. Both are opt-in: a shell
-/// that interrogates you for moving around, or that quietly shadows commands,
-/// is a shell integration people uninstall.
-pub fn snippet(shell: Shell, ask: bool, wrap: bool) -> String {
-    let mut out = String::new();
-
-    match shell {
-        Shell::Fish => {
-            if ask {
-                out.push_str("set -g __bailey_hook_ask 1\n");
-            }
-            out.push_str(include_str!("hook/fish.fish"));
-            if wrap {
-                out.push_str(&fish_wrappers());
-            }
-        }
-        Shell::Bash => {
-            if ask {
-                out.push_str("__bailey_hook_ask=1\n");
-            }
-            out.push_str(include_str!("hook/bash.bash"));
-            if wrap {
-                out.push_str(&bash_wrappers());
-            }
-        }
+/// Anything but [`Arrival::Tell`] is opt-in, and so is `wrap`, which adds a
+/// function per program a user profile claims: a shell that acts when you move
+/// around, or that quietly shadows commands, is a shell integration people
+/// uninstall unless they chose it.
+pub fn snippet(shell: Shell, arrival: Arrival, wrap: bool) -> String {
+    let mode = match arrival {
+        Arrival::Tell => None,
+        Arrival::Ask => Some("ask"),
+        Arrival::Enter => Some("enter"),
+    };
+    let (set, code) = match shell {
+        Shell::Fish => ("set -g __bailey_hook_mode ", include_str!("hook/fish.fish")),
+        Shell::Bash => ("__bailey_hook_mode=", include_str!("hook/bash.bash")),
+        Shell::Zsh => ("__bailey_hook_mode=", include_str!("hook/zsh.zsh")),
+    };
+    let mut out = mode.map_or_else(String::new, |mode| format!("{set}{mode}\n"));
+    out.push_str(code);
+    if wrap {
+        out.push_str(&match shell {
+            Shell::Fish => fish_wrappers(),
+            Shell::Bash | Shell::Zsh => posix_wrappers(),
+        });
     }
-
     out
 }
 
@@ -189,7 +292,7 @@ fn fish_wrappers() -> String {
     out
 }
 
-fn bash_wrappers() -> String {
+fn posix_wrappers() -> String {
     let mut out = String::from(
         "\n# Programs your own profiles claim with `applies_to`. `command <name>`\n\
          # still reaches the program itself.\n",
@@ -211,38 +314,30 @@ mod tests {
 
     #[test]
     fn the_snippets_carry_what_the_flags_asked_for() {
-        let plain = snippet(Shell::Fish, false, false);
-        assert!(plain.contains("__bailey_hook"));
-        assert!(
-            !plain.contains("__bailey_hook_ask 1"),
-            "asking is opt-in: {plain}"
-        );
-
-        let asking = snippet(Shell::Fish, true, false);
-        assert!(asking.contains("set -g __bailey_hook_ask 1"));
-
-        let bash = snippet(Shell::Bash, true, false);
-        assert!(bash.contains("__bailey_hook_ask=1"));
-        assert!(bash.contains("PROMPT_COMMAND"));
+        for shell in [Shell::Fish, Shell::Bash, Shell::Zsh] {
+            let first = |arrival| {
+                let snippet = snippet(shell, arrival, false);
+                snippet.lines().next().unwrap().to_owned()
+            };
+            assert!(first(Arrival::Tell).starts_with("# bailey"), "{shell:?}");
+            assert!(first(Arrival::Ask).ends_with("ask"), "{shell:?}");
+            assert!(first(Arrival::Enter).ends_with("enter"), "{shell:?}");
+        }
     }
 
     #[test]
-    fn porcelain_carries_the_state_and_the_message() {
-        assert_eq!(Notice::Silent.porcelain(), "");
-        assert_eq!(Notice::Ready("hi".into()).porcelain(), "ready\thi");
-        assert_eq!(Notice::Info("hi".into()).porcelain(), "info\thi");
-    }
-
-    #[test]
-    fn a_config_path_is_shown_the_way_it_would_be_typed() {
+    fn porcelain_is_one_line_whatever_the_project_is_called() {
+        let notice = |entry| Notice {
+            project: "/work/a\tb\nc".into(),
+            entry,
+            message: "hi".into(),
+        };
+        let named = Entry::Environment("thing".into());
         assert_eq!(
-            display_relative(Path::new("/work/bailey.toml"), Path::new("/work")),
-            "./bailey.toml"
+            notice(Some(named)).porcelain(),
+            "ready\t/work/a\\tb\\nc\tenv enter --quiet thing\thi"
         );
-        assert_eq!(
-            display_relative(Path::new("/other/bailey.toml"), Path::new("/work")),
-            "/other/bailey.toml"
-        );
+        assert_eq!(notice(None).porcelain(), "info\t/work/a\\tb\\nc\t-\thi");
     }
 }
 

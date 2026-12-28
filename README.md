@@ -106,7 +106,7 @@ bailey kill build
 bailey run --overlay . ./my-program
 
 # Have a directory's policy announce itself when you enter it.
-bailey hook fish | source     # or: eval "$(bailey hook bash)"
+bailey hook fish | source     # or: eval "$(bailey hook bash)", or zsh
 
 # Start from a profile shaped for native Linux games.
 bailey run --profile native-game ./game

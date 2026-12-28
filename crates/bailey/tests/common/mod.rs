@@ -45,6 +45,29 @@ pub fn skip_variant(variant: &str, reason: &str) {
     record(Some(&named), reason);
 }
 
+/// Whether this host can hold an environment, recording a skip where it
+/// cannot.
+pub fn environments() -> bool {
+    if !bailey::backend::isolation::available() {
+        skip("needs user namespaces");
+        return false;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let probed = std::process::Command::new(env!("CARGO_BIN_EXE_bailey"))
+        .arg("doctor")
+        .env("XDG_STATE_HOME", dir.path())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&probed.stdout);
+    match said.lines().find(|line| line.contains("environments: ")) {
+        Some(line) if line.contains("environments: available") => true,
+        line => {
+            skip(&format!("no environments here: {line:?}"));
+            false
+        }
+    }
+}
+
 /// The current thread's name, `None` when there is none to report.
 ///
 /// A missing name means the check has no test to attribute the skip to, so

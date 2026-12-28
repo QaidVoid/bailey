@@ -19,6 +19,13 @@ cgroup::the_scope_is_gone_after_the_run # the session already has a delegated cg
 enforce::a_process_limit_holds_without_a_cgroup # a delegated cgroup takes the limit here
 env::only_a_named_port_is_reached # the host has no address of its own
 generate::a_recorded_run_produces_a_policy_that_run_accepts # no audit helper with capabilities on this host
+? hook::a_hook_that_is_off_does_nothing # a shell the snippets target is not installed
+? hook::a_shell_asks_once_for_a_project # a shell the snippets target is not installed
+? hook::a_shell_enters_on_arrival_and_once # a shell the snippets target is not installed
+? hook::a_shell_that_only_tells_stays_outside # a shell the snippets target is not installed
+? hook::a_shell_that_runs_a_command_enters_nothing # a shell the snippets target is not installed
+? hook::an_environment_comes_before_a_config # a shell the snippets target is not installed
+? hook::the_hook_keeps_the_status_of_the_last_command # a shell the snippets target is not installed
 ? hook::the_snippets_parse_in_the_shells_they_are_for # a shell the snippets target is not installed
 isolation::a_connect_entry_binds_its_socket_and_nothing_else # socket connect control needs Landlock ABI 9
 nesting::an_inner_run_needs_its_own_connect_entry_for_an_outer_socket # this kernel cannot restrict connecting to a unix socket
