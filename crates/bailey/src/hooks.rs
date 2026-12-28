@@ -13,7 +13,7 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use crate::backend::fuse::{self, FuseGuard, Mounted};
-use crate::launch::signals::Signals;
+use crate::launch::signals::{self, Signals};
 use crate::policy::FuseMount;
 
 /// Commands run at defined points in a sandbox run.
@@ -156,11 +156,13 @@ impl<'a> Lifecycle<'a> {
     pub(crate) fn begin(&self) -> anyhow::Result<()> {
         self.leave_signals()?;
         self.hooks.run_pre_launch()?;
+        signals::none_arrived()?;
         self.owner.set(Some(std::process::id()));
         if !self.mounts.is_empty() {
             fuse::sweep_stale();
             let mounted = FuseGuard::mount(&self.mounts, self.run_dir.clone())?;
             self.mounted.replace(mounted);
+            signals::none_arrived()?;
         }
         Ok(())
     }
@@ -186,6 +188,7 @@ impl Drop for Lifecycle<'_> {
         if self.owner.get() == Some(std::process::id()) {
             drop(self.mounted.take());
             let code = self.code.get().load(Ordering::SeqCst);
+            signals::forget();
             if let Err(error) = self.hooks.run_post_exit(code) {
                 tell!("bailey: post-exit hook failed: {error}");
             }
@@ -205,7 +208,7 @@ fn run_all(commands: &[String], env: &[(&str, String)]) -> Result<(), HookError>
         for (key, value) in env {
             cmd.env(key, value);
         }
-        let status = cmd.status().map_err(|source| HookError::Spawn {
+        let status = signals::finish(&mut cmd).map_err(|source| HookError::Spawn {
             command: command.clone(),
             source,
         })?;

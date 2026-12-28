@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::BackendError;
+use crate::launch::signals;
 use crate::policy::{Access, FsRule, FuseMount};
 
 /// The prefix of the per-run directories holding mountpoints.
@@ -165,18 +166,18 @@ fn shell_quote(path: &Path) -> String {
 
 /// Run the command of one mount, for the mountpoint `host`.
 fn run_mount(mount: &FuseMount, host: &Path) -> Result<(), BackendError> {
-    let status = Command::new("sh")
+    let mut command = Command::new("sh");
+    command
         .arg("-c")
         .arg(&mount.command)
         .env(MOUNTPOINT_VAR, host)
-        .env("BAILEY_AT", &mount.at)
-        .status()
-        .map_err(|source| {
-            BackendError::Command(format!(
-                "the fuse mount command `{}` could not be run: {source}",
-                mount.command
-            ))
-        })?;
+        .env("BAILEY_AT", &mount.at);
+    let status = signals::finish(&mut command).map_err(|source| {
+        BackendError::Command(format!(
+            "the fuse mount command `{}` could not be run: {source}",
+            mount.command
+        ))
+    })?;
     if !status.success() {
         return Err(BackendError::Command(format!(
             "the fuse mount command `{}` exited with status {}; the run is \

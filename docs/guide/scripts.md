@@ -56,8 +56,9 @@ bailey run --quiet --report fd:3 ./build.sh 3> run.json
 | `kept`, `workspace` | What became of a [copy-on-write workspace](/guide/workspace), if there was one |
 
 The report is written when the run is refused as well. Two cases leave no report: options
-that are not valid, because `--report` is one of them, and a bailey that was killed with
-SIGKILL.
+that are not valid, because `--report` is one of them, and a bailey that was ended by
+SIGKILL, or by another signal before it began to set up the run. An empty file means that
+bailey itself was ended.
 
 Name a file that the program may not write. A program that can write it can change what
 your script reads.
@@ -68,6 +69,9 @@ Ctrl-C in a terminal reaches the program directly, as it would without bailey. A
 SIGINT, SIGQUIT or SIGHUP sent to the bailey process is passed on to the program. In both
 cases bailey stays until the program has ended. It then removes the mounts, settles the
 workspace, runs the `post_exit` hooks, and exits with the program's status.
+
+While a `pre_launch` hook or a mount command runs, the signal goes to that command. The
+run is then refused, and the program is not started.
 
 A program may ignore these signals, and bailey then keeps waiting. Use `--timeout`, or
 [`bailey kill`](/reference/cli#bailey-kill) with the name of the run, to end it for

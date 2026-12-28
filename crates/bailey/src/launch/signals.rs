@@ -6,6 +6,7 @@
 use std::io;
 use std::marker::PhantomData;
 use std::os::fd::{AsFd, AsRawFd};
+use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use crate::backend::pidfd::PidFd;
@@ -16,12 +17,16 @@ static FOLLOWED: AtomicI32 = AtomicI32::new(-1);
 /// A signal that arrived before there was such a process, or 0.
 static EARLY: AtomicI32 = AtomicI32::new(0);
 
+/// The last signal that arrived since they are held, or 0.
+static LAST: AtomicI32 = AtomicI32::new(0);
+
 /// Pass `signal` on, unless a terminal sent it to every process at once.
 extern "C" fn arrived(
     signal: libc::c_int,
     info: *mut libc::siginfo_t,
     _context: *mut libc::c_void,
 ) {
+    LAST.store(signal, Ordering::SeqCst);
     let typed = matches!(signal, libc::SIGINT | libc::SIGQUIT)
         && !info.is_null()
         && unsafe { (*info).si_code } > 0;
@@ -93,6 +98,32 @@ impl Drop for Following<'_> {
     }
 }
 
+/// Pass on none of the signals that arrived until now.
+pub(crate) fn forget() {
+    EARLY.store(0, Ordering::SeqCst);
+}
+
+/// Refuse to go on if a signal arrived since they are held.
+pub(crate) fn none_arrived() -> anyhow::Result<()> {
+    use nix::sys::signal::Signal;
+
+    match LAST.load(Ordering::SeqCst) {
+        0 => Ok(()),
+        signal => {
+            let name = Signal::try_from(signal).map_or("a signal", Signal::as_str);
+            anyhow::bail!("{name} ended the run before its program was started")
+        }
+    }
+}
+
+/// Run `command` to its end, passing signals on to it meanwhile.
+pub(crate) fn finish(command: &mut Command) -> io::Result<ExitStatus> {
+    let mut child = command.spawn()?;
+    let process = PidFd::of_child(&mut child)?;
+    let _following = follow(&process);
+    child.wait()
+}
+
 /// What this process did with the signals that end a run, before it left them
 /// to the target.
 #[derive(Clone)]
@@ -102,6 +133,7 @@ impl Signals {
     /// Leave the signals to the process that is followed. One the caller
     /// chose to ignore stays ignored, for the target as well.
     pub(crate) fn hold() -> io::Result<Self> {
+        LAST.store(0, Ordering::SeqCst);
         let mut before = Self(Vec::new());
         for signal in [libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGHUP] {
             let mut old: libc::sigaction = unsafe { std::mem::zeroed() };

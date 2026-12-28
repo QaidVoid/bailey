@@ -62,7 +62,8 @@ pub(crate) fn wrap_builtin_broker(
                 eprintln!("bailey: could not create the private namespace: {error}");
                 std::process::exit(1);
             }
-            if ready.send().is_err() {
+            if let Err(error) = hooks.leave_signals().and_then(|()| ready.send()) {
+                eprintln!("bailey: could not hand over the private namespace: {error}");
                 std::process::exit(1);
             }
             drop(ready);

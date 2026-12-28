@@ -203,6 +203,39 @@ fn a_signal_is_left_to_the_target() {
 }
 
 #[test]
+fn a_signal_around_the_start_is_always_reported() {
+    if !isolation() {
+        return;
+    }
+    for network in networks() {
+        for delay in ["0", "0.01", "0.03", "0.1"] {
+            let run = Fixture::new(network, "");
+            let config = fs::read_to_string(run.path("bailey.toml")).unwrap();
+            let late = format!("mount = '(sleep {delay}; kill -TERM $PPID) & ");
+            fs::write(run.path("bailey.toml"), config.replace("mount = '", &late)).unwrap();
+            let output = run.run(&["--report", "report.json", "/bin/sleep", "20"]);
+            let said = String::from_utf8_lossy(&output.stderr);
+            let code = output.status.code().unwrap_or(-1);
+            assert!(
+                [125, 143].contains(&code),
+                "{network} {delay}: {code} {said}"
+            );
+            let log = fs::read_to_string(run.path("log")).unwrap();
+            assert!(
+                log.ends_with(&format!("after {code}\n")),
+                "{network} {delay}: {log} {said}"
+            );
+            let report = fs::read_to_string(run.path("report.json")).unwrap();
+            let status = format!("\"status\":{code}");
+            assert!(
+                report.contains(&status),
+                "{network} {delay}: {report} {said}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_mount_is_undone_when_the_target_cannot_be_executed() {
     if !isolation() {
         return;
@@ -234,4 +267,33 @@ fn a_mount_is_undone_when_a_later_one_fails() {
         assert!(said.contains("exited with status 9"), "{said}");
         fixture.undone(125, &output);
     }
+}
+
+#[test]
+fn a_signal_during_a_hook_keeps_the_target_from_starting() {
+    if !isolation() {
+        return;
+    }
+    let hanging = Fixture::new("", "");
+    let config = fs::read_to_string(hanging.path("bailey.toml")).unwrap();
+    let hook = "pre_launch = [\"kill -TERM $PPID; exec sleep 20\", ";
+    let config = config.replace("pre_launch = [", hook);
+    fs::write(hanging.path("bailey.toml"), config).unwrap();
+    let began = Instant::now();
+    assert_eq!(hanging.run(&["/bin/true"]).status.code(), Some(125));
+    assert!(began.elapsed() < Duration::from_secs(15));
+
+    let run = Fixture::new("", "");
+    let config = fs::read_to_string(run.path("bailey.toml")).unwrap();
+    let hook = "pre_launch = [\"trap : TERM; kill -TERM $PPID; sleep 0.1\", ";
+    fs::write(
+        run.path("bailey.toml"),
+        config.replace("pre_launch = [", hook),
+    )
+    .unwrap();
+    let output = run.run(&["/bin/echo", "started"]);
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(125), "{said}");
+    assert!(output.stdout.is_empty(), "{said}");
+    assert!(said.contains("SIGTERM"), "{said}");
 }

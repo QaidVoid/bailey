@@ -417,6 +417,15 @@ fn unconfined_opt_in() {
         stderr.contains("without confinement"),
         "running unconfined must be reported: {stderr}"
     );
+
+    let script = "trap 'exit 7' TERM; kill -TERM $PPID; sleep 20 & wait";
+    let output = audit(&["audit", "--unconfined", "/bin/sh", "-c", script]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(7),
+        "the signal was not passed on: {stderr}"
+    );
 }
 
 #[test]

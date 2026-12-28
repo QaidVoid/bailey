@@ -19,6 +19,9 @@ target is never started, and bailey reports which hook failed.
 Use it for setup the sandbox cannot do itself: decrypting a data directory,
 mounting something, checking that a dependency is present.
 
+Ctrl-C, or a SIGTERM to bailey, ends the hook that is running, and the run is then
+aborted too.
+
 ## `post_exit`
 
 Runs after the target terminates, whether it exited normally or was killed. The
@@ -29,6 +32,9 @@ it also runs when the target could not be started, and the code is then the
 It runs after Ctrl-C and after a SIGTERM to bailey too. Bailey leaves both to the
 target, waits for it to end, and then runs the hooks. See
 [signals](/guide/scripts#signals).
+
+A signal that arrives while a `post_exit` hook runs is passed on to that hook, so one
+that hangs can be ended.
 
 A failing `post_exit` hook does not change the run's exit status; the failure is
 reported and the target's status is still propagated.

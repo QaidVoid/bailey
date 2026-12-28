@@ -37,6 +37,7 @@ use crate::backend::pidfd::{Bounded, PidFd};
 use crate::backend::probe::{HELPER_INSTALL_PATH, HelperCandidate};
 use crate::backend::{BackendError, Target};
 use crate::event::{AccessEvent, AccessKind, Resolution, Resource, Trace, Usage};
+use crate::launch::signals;
 
 /// Maximum number of events retained, to bound memory for chatty targets.
 pub(crate) const MAX_EVENTS: usize = 200_000;
@@ -477,7 +478,10 @@ pub fn run_unconfined(target: &Target) -> Result<(Exit, Trace), BackendError> {
         let _ = child.wait();
         return Err(error);
     }
-    let status = child.wait().map_err(BackendError::Io)?;
+    let status = {
+        let _following = signals::follow(&handle);
+        child.wait().map_err(BackendError::Io)?
+    };
     let mut trace = recorder.finish();
     // An unconfined run has no cgroup of its own, so there are no peaks to
     // read, and the trace says so rather than leaving them absent silently.
