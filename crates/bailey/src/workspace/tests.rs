@@ -1153,7 +1153,7 @@ fn a_directory_in_the_place_of_a_symlink_goes_with_the_directory_around_it() {
     assert_eq!(fixture.read("d/b/f"), "x");
 }
 
-/// The second name of a file that a commit replaces is not in conflict with it,
+/// Another name of a file that a commit replaces is not in conflict with it,
 /// unless someone wrote to it meanwhile.
 #[test]
 fn an_edit_during_a_partial_commit_is_not_taken_for_the_commit() {
@@ -1162,10 +1162,8 @@ fn an_edit_during_a_partial_commit_is_not_taken_for_the_commit() {
             fs::write(project.join(name), "old").unwrap();
             fs::hard_link(project.join(name), project.join(other)).unwrap();
         }
-        fs::write(project.join("e"), "old").unwrap();
-        fs::hard_link(project.join("e"), project.join("apart")).unwrap();
     });
-    for name in ["a", "b", "c", "d", "e"] {
+    for name in ["a", "b", "c", "d"] {
         fixture.write(name, "new");
     }
     let pending = fixture.changes(&[]);

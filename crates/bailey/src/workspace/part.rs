@@ -72,7 +72,7 @@ pub(crate) fn within_project(project: &Path, here: &Path, path: &Path) -> Result
 }
 
 /// Whether applying `entry` changes everything beneath it at once.
-fn is_whole(entry: &Entry) -> bool {
+pub(super) fn is_whole(entry: &Entry) -> bool {
     entry.removes()
         && matches!(entry.difference, Some(difference) if difference != Difference::Added)
 }
@@ -232,18 +232,38 @@ struct Known {
 }
 
 impl Known {
-    /// Since when `entry`, seen now, is based on the project. A directory that
-    /// stopped showing the project's in `period` hides what that had until then.
-    fn since(&self, entry: &Entry, period: (i64, i64)) -> (i64, i64) {
-        match self.merged && !is_merged(entry) {
+    /// Since when what is at the path now is based on the project. A directory
+    /// that stopped showing the project's in `period`, so that it is not
+    /// `merged` now, hides what that had until then.
+    fn since(&self, merged: bool, period: (i64, i64)) -> (i64, i64) {
+        match self.merged && !merged {
             true => period,
             false => self.since,
         }
     }
 }
 
+/// Whether `entry` shows what the project has in it, when nothing above it hides
+/// that.
 fn is_merged(entry: &Entry) -> bool {
     entry.kind == Kind::Directory { replaces: false }
+}
+
+/// The directories of `changes` that show what the project has in them.
+fn merged(changes: &ChangeSet) -> HashSet<PathBuf> {
+    let mut hiding: Option<&Path> = None;
+    let mut merged = HashSet::new();
+    for entry in &changes.entries {
+        if hiding.is_some_and(|hiding| entry.path.starts_with(hiding)) {
+            continue;
+        }
+        if is_merged(entry) {
+            merged.insert(entry.path.clone());
+        } else {
+            hiding = Some(&entry.path);
+        }
+    }
+    merged
 }
 
 impl Moments {
@@ -273,13 +293,15 @@ impl Moments {
     /// in `period`.
     pub(super) fn tell(&self, changes: &mut ChangeSet, period: (i64, i64)) {
         let mut known = self.by_path();
+        let merged = merged(changes);
         for entry in &mut changes.entries {
             let moment = known.remove(entry.path.as_path());
             if entry.path.as_os_str().is_empty() {
                 entry.since = moment.map(|known| known.since);
                 continue;
             }
-            let since = moment.as_ref().map(|known| known.since(entry, period));
+            let is_merged = merged.contains(&entry.path);
+            let since = moment.as_ref().map(|known| known.since(is_merged, period));
             entry.since = Some(since.unwrap_or(period));
             entry.copied &= !moment.is_some_and(|known| known.new);
         }
@@ -295,12 +317,13 @@ impl Moments {
     /// The moments of the entries of `changes`, after they were compared with
     /// the project.
     pub(crate) fn of(changes: &ChangeSet) -> Self {
+        let merged = merged(changes);
         let entries = changes.entries.iter().filter_map(|entry| {
             Some(Known {
                 path: RawPath(entry.path.clone()),
                 since: entry.since?,
                 new: entry.difference == Some(Difference::Added) && !entry.copied,
-                merged: is_merged(entry),
+                merged: merged.contains(&entry.path),
             })
         });
         let hidden = changes.hidden.iter().map(|(path, hidden)| Known {
@@ -348,14 +371,16 @@ impl Renewal {
                 Found::Entry(node) => {
                     let entry = entry(place.path.to_path_buf(), node);
                     let known = self.known.remove(place.path);
-                    if !is_merged(&entry) {
+                    let mut above = place.path.ancestors().skip(1);
+                    let merged = is_merged(&entry) && !above.any(|it| self.hiding.contains(it));
+                    if !merged {
                         self.hiding.insert(entry.path.clone());
                     }
-                    let since = known.as_ref().map(|known| known.since(&entry, self.period));
+                    let since = known.as_ref().map(|known| known.since(merged, self.period));
                     self.renewed.push(Known {
                         since: since.unwrap_or(self.period),
                         new: known.is_some_and(|known| known.new),
-                        merged: is_merged(&entry),
+                        merged,
                         path: RawPath(entry.path),
                     });
                 }

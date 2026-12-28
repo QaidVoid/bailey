@@ -1049,9 +1049,10 @@ fn a_layer_on_the_disk_outlives_its_bailey() {
     let mut stdin = child.stdin.take().unwrap();
     let mut ready = [0; 6];
     stdout.read_exact(&mut ready).unwrap();
-    wait_for("the run to be listed", || {
+    wait_for("the run to have started", || {
         let listed = user.command(&["ps"]).output().unwrap().stdout;
-        String::from_utf8(listed).unwrap().contains("sh")
+        let listed = String::from_utf8(listed).unwrap();
+        listed.contains("sh") && !listed.contains(" starting ")
     });
     child.kill().unwrap();
     child.wait().unwrap();
@@ -1061,7 +1062,9 @@ fn a_layer_on_the_disk_outlives_its_bailey() {
     stdout.read_exact(&mut ready).unwrap();
     drop((stdin, stdout));
     wait_for("the target to end", || {
-        user.changes(&["list"]).stdout.contains("interrupted")
+        let listed = user.changes(&["list"]);
+        assert!(!listed.stderr.contains("warning"), "{}", listed.stderr);
+        listed.stdout.contains("interrupted")
     });
     assert_eq!(user.read("a"), "a\n");
     let shown = user.changes(&["show"]).succeeded().stdout;
@@ -1103,9 +1106,10 @@ fn what_cannot_be_committed_stays_in_the_layer() {
     assert_eq!(user.layers(), [""; 0]);
 }
 
-/// What a bailey that was killed was deleting is no layer any more.
+/// What a bailey that was killed was deleting is no layer any more, and the next
+/// run deletes the rest.
 #[test]
-fn a_dropped_layer_on_the_disk_stays_dropped() {
+fn a_layer_that_was_being_deleted_is_swept() {
     if !common::environments() {
         return;
     }
@@ -1131,7 +1135,8 @@ fn a_layer_on_the_disk_outlives_a_bailey_that_was_keeping_it() {
     }
     let user = User::new();
     user.configure(&format!("{ON_DISK}on_exit = \"keep\"\n"));
-    user.run(&[], "echo x > a").succeeded();
+    let kept = user.run(&[], "echo x > a").succeeded();
+    assert!(!kept.stderr.contains("warning"), "{}", kept.stderr);
     let layer = user.layers().pop().unwrap();
     let store = user.path("state/bailey/changes");
     let (kept, live) = (store.join(&layer), store.join(format!(".live-{layer}")));

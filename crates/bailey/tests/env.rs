@@ -2067,6 +2067,12 @@ fn what_an_apply_wrote_itself_is_no_conflict() {
     assert_eq!(user.read("e/x") + &user.read("e/y"), "1\n2\n");
     assert_eq!(user.read("a") + &user.read("linked"), "3\n4\n");
     assert!(!user.project("d").exists());
+
+    fs::hard_link(user.project("a"), user.project("e/a")).unwrap();
+    user.enter("echo 5 > a; rm -r e").succeeded();
+    user.env(&["apply", "work", "--", "e"]).succeeded();
+    user.env(&["apply", "work"]).succeeded();
+    assert_eq!(user.read("a"), "5\n");
 }
 
 #[test]
@@ -2085,18 +2091,21 @@ fn an_edit_seen_before_its_directory_was_deleted_is_no_conflict() {
         .succeeded();
     user.write("d/in/new", "user\n");
     user.write("e/y", "user\n");
-    user.enter("cat d/in/new; rm -r d e")
+    user.enter("cat d/in/new; rm -r d e; mkdir e; echo agent > e/y")
         .succeeded()
         .prints("user\n");
-    user.enter("true").succeeded();
+    user.enter("mkdir -p d/in; echo again > d/in/z; chmod 700 d/in")
+        .succeeded();
     let refused = user
         .env(&["apply", "work"])
         .exited(1)
         .says("e/y: changed in the project too")
         .says("`--except e` to leave all of that for later");
     assert!(!refused.stderr.contains("d/"), "{}", refused.stderr);
+    assert_eq!(refused.stderr.matches("e/y: ").count(), 1);
     user.env(&["apply", "work", "--", "d"]).succeeded();
-    assert!(!user.project("d").exists());
+    assert_eq!(user.read("d/in/z"), "again\n");
+    assert!(!user.project("d/in/new").exists());
     assert_eq!(user.read("e/y"), "user\n");
 }
 

@@ -164,10 +164,13 @@ impl Layer {
 
 /// Delete the directory at `path`, which holds the layer called `id`. It is no
 /// layer from the start, and one that this could not finish with is swept later.
+/// There may be nothing to delete.
 pub(super) fn drop_whole(path: &Path, id: &str) -> io::Result<()> {
     let leaving = incoming(path.parent().unwrap_or(path), &format!("{id}-dropped"));
-    fs::rename(path, &leaving)?;
-    usage::erase(&leaving)
+    match fs::rename(path, &leaving) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        renamed => renamed.and_then(|()| usage::erase(&leaving)),
+    }
 }
 
 /// Rename a complete `incoming` into place, so that a power loss leaves it

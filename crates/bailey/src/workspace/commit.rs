@@ -18,6 +18,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use super::layer::{
     ChangeSet, Counterparts, DIRECTORY_PERMISSIONS, Entry, Kind, data_from, hole_from, same, shown,
 };
+use super::part::is_whole;
 use super::tree::{Found, Node, names, open_within, walk};
 use super::{Baseline, open_directory};
 use crate::backend::random_suffix;
@@ -72,10 +73,10 @@ pub(super) fn conflicts(
     files: &File,
 ) -> io::Result<Vec<Conflict>> {
     let mut found = BTreeSet::new();
-    let mut conflict = |entry: &Entry, path: &Path, reason: &str, stake: Stake| {
+    let mut conflict = |change: &Path, path: &Path, reason: &str, stake: Stake| {
         found.insert(Conflict {
             path: path.to_path_buf(),
-            change: entry.path.clone(),
+            change: change.to_path_buf(),
             reason: reason.to_owned(),
             stake,
         });
@@ -83,14 +84,20 @@ pub(super) fn conflicts(
     const CHANGED: &str = "changed in the project too";
 
     let mut counterparts = Counterparts::of(project);
+    let mut change = Path::new("");
+    let mut is_all = false;
     for (entry, differs) in changes.applied() {
+        if !is_all || !entry.path.starts_with(change) {
+            change = &entry.path;
+            is_all = is_whole(entry);
+        }
         let changed = |node: &Node| node.changed_since(entry.since(baseline));
         let real = match counterparts.find(entry) {
             Ok(Some(real)) => real,
             Ok(None) => {
                 if entry.copied {
                     conflict(
-                        entry,
+                        change,
                         &entry.path,
                         "not in the project, which may have had it",
                         Stake::Nothing,
@@ -100,7 +107,7 @@ pub(super) fn conflicts(
             }
             Err(_) => {
                 conflict(
-                    entry,
+                    change,
                     &entry.path,
                     "cannot be reached without following a symlink or crossing a mount",
                     Stake::Blocked,
@@ -110,7 +117,7 @@ pub(super) fn conflicts(
         };
         if !differs {
             if !real.is_dir() {
-                conflict(entry, &entry.path, CHANGED, Stake::Blocked);
+                conflict(change, &entry.path, CHANGED, Stake::Blocked);
             }
             continue;
         }
@@ -122,7 +129,7 @@ pub(super) fn conflicts(
                 true => Stake::Nothing,
                 false => Stake::Replaced,
             };
-            conflict(entry, &entry.path, CHANGED, stake);
+            conflict(change, &entry.path, CHANGED, stake);
         }
         if !real.is_dir() || !entry.removes() {
             continue;
@@ -131,7 +138,7 @@ pub(super) fn conflicts(
             Ok(inner) => inner,
             Err(error) => {
                 conflict(
-                    entry,
+                    change,
                     &entry.path,
                     &format!("cannot be removed: {error}"),
                     Stake::Blocked,
@@ -147,11 +154,11 @@ pub(super) fn conflicts(
             };
             match found {
                 Found::Entry(node) if node.changed_since(since) => {
-                    conflict(entry, place.path, CHANGED, Stake::Replaced)
+                    conflict(change, place.path, CHANGED, Stake::Replaced)
                 }
                 Found::Unreadable(error) => {
                     conflict(
-                        entry,
+                        change,
                         place.path,
                         &format!("cannot be removed: {error}"),
                         Stake::Blocked,
@@ -162,7 +169,9 @@ pub(super) fn conflicts(
             Ok(())
         })?;
     }
-    Ok(found.into_iter().collect())
+    let mut found: Vec<_> = found.into_iter().collect();
+    found.dedup_by(|next, kept| next.path == kept.path);
+    Ok(found)
 }
 
 /// Something in the project that a commit touches and does not settle.
@@ -191,9 +200,9 @@ impl Seen {
     }
 }
 
-/// What a commit of `chosen` touches of the rest of `pending`, where nothing
-/// else changed it: the directories above what it writes, and other names of
-/// the files it replaces.
+/// What a commit of `chosen` may touch of the rest of `pending`, where nothing
+/// else changed it: the directories above what it writes, and files with more
+/// than one name.
 pub(super) fn bystanders(
     project: &File,
     baseline: &Baseline,
@@ -202,22 +211,16 @@ pub(super) fn bystanders(
 ) -> Vec<Bystander> {
     let written = chosen.written_paths();
     let above: HashSet<&Path> = written.iter().flat_map(|path| path.ancestors()).collect();
-    let seen = |path: &Path| Some(Seen::of(&Node::find(project, path).ok()??));
-    let replaced: HashSet<(u64, u64)> = written
-        .iter()
-        .filter_map(|path| Some(seen(path)?.inode))
-        .collect();
     let touched = pending.entries.iter().filter_map(|entry| {
         let real = Node::find(project, &entry.path).ok()??;
-        let seen = Seen::of(&real);
         let is_touched = match real.is_dir() {
             true => above.contains(entry.path.as_path()),
-            false => !written.contains(&entry.path) && replaced.contains(&seen.inode),
+            false => !written.contains(&entry.path) && real.meta.nlink() > 1,
         };
         let is_known = !real.changed_since(entry.since(baseline));
         (is_touched && is_known).then(|| Bystander {
             path: entry.path.clone(),
-            seen,
+            seen: Seen::of(&real),
         })
     });
     touched.collect()
