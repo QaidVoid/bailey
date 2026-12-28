@@ -8,7 +8,9 @@ use std::time::Instant;
 use crate::backend::network;
 use crate::backend::pidfd::{Bounded, PidFd, SETUP_LIMIT, wait_readable};
 use crate::hooks::Lifecycle;
-use crate::launch::firewall::{DNS_FORWARDER_V4, PROXY_ADDRESS_V4, PROXY_ADDRESS_V6};
+use crate::launch::firewall::{
+    DNS_FORWARDER_V4, PROXY_ADDRESS_V4, PROXY_ADDRESS_V6, PROXY_PREFIX_V4,
+};
 use crate::launch::helpers::resolve_helper;
 use crate::launch::network::host_has_ipv6;
 use crate::launch::pipes::{Reader, Relay, Writer};
@@ -84,6 +86,8 @@ fn pasta_arguments(
     }
     pasta_args.push("-a".to_owned());
     pasta_args.push(PROXY_ADDRESS_V4.to_owned());
+    pasta_args.push("-n".to_owned());
+    pasta_args.push(PROXY_PREFIX_V4.to_string());
     if host_has_ipv6 {
         pasta_args.push("-a".to_owned());
         pasta_args.push(PROXY_ADDRESS_V6.to_owned());

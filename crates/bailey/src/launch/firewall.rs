@@ -14,6 +14,10 @@ use crate::policy::{Destination, PortForward};
 /// second interface on one.
 pub(crate) const PROXY_ADDRESS_V4: &str = "10.0.2.15";
 
+/// The length of its network's prefix. A shorter one would take the addresses
+/// that container engines give to networks of their own.
+pub(crate) const PROXY_PREFIX_V4: u8 = 24;
+
 /// The private IPv6 address a proxied session is given, a ULA that routes
 /// nowhere on its own; pasta translates it to the host's real source address.
 pub(crate) const PROXY_ADDRESS_V6: &str = "fd00::2";
