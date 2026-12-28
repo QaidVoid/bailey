@@ -12,6 +12,7 @@
 //! therefore act on what the kernel says about the lock and the processes. A
 //! record only tells them where to look.
 
+use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -231,16 +232,16 @@ fn derived_name(program: &Path) -> String {
 }
 
 /// The arguments of `command` that fit in a record.
-fn abridged(command: &[String]) -> Vec<String> {
+fn abridged(command: &[OsString]) -> Vec<String> {
     let mut room = COMMAND_LIMIT;
     let mut kept: Vec<String> = command
         .iter()
+        .map(|argument| argument.to_string_lossy().into_owned())
         .take_while(|argument| {
             let left = room.checked_sub(argument.len() + 1);
             room = left.unwrap_or(0);
             left.is_some()
         })
-        .cloned()
         .collect();
     if kept.len() < command.len() {
         kept.push("...".into());
@@ -262,7 +263,7 @@ pub struct Claim {
 impl Claim {
     /// Claim `name` in `dir` for a run of `command`, or return `None` when a
     /// live run holds it there or in another registry of this user.
-    pub fn named(dir: &Path, name: &str, command: &[String]) -> io::Result<Option<Self>> {
+    pub fn named(dir: &Path, name: &str, command: &[OsString]) -> io::Result<Option<Self>> {
         check_name(name).map_err(io::Error::other)?;
         if existing().any(|other| other != dir && live(&other, name).is_some()) {
             return Ok(None);
@@ -292,7 +293,7 @@ impl Claim {
 
     /// Claim the first free name derived from `program`, or return `None`
     /// when every one is held by a live run.
-    pub fn derived(dir: &Path, program: &Path, command: &[String]) -> io::Result<Option<Self>> {
+    pub fn derived(dir: &Path, program: &Path, command: &[OsString]) -> io::Result<Option<Self>> {
         let base = derived_name(program);
         for suffix in 1..=SUFFIX_LIMIT {
             let name = match suffix {
@@ -1050,15 +1051,16 @@ mod tests {
     #[test]
     fn a_command_line_too_long_to_keep_is_cut_and_the_run_stays_listed() {
         let dir = registry();
-        let short = ["sh".to_owned(), "-c".to_owned(), "true".to_owned()];
-        assert_eq!(abridged(&short), short);
+        let words = ["sh", "-c", "true"];
+        let short = words.map(OsString::from);
+        assert_eq!(abridged(&short), words);
         for command in [
-            [&short[..], &vec!["\u{1}".repeat(100_000); 50]].concat(),
-            [&short[..], &vec![String::new(); 2_000_000]].concat(),
+            [&short[..], &vec!["\u{1}".repeat(100_000).into(); 50]].concat(),
+            [&short[..], &vec![OsString::new(); 2_000_000]].concat(),
         ] {
             let _claimed = Claim::named(dir.path(), "one", &command).unwrap().unwrap();
             let kept = live(dir.path(), "one").unwrap().record.command;
-            assert_eq!(kept[..3], short);
+            assert_eq!(kept[..3], words);
             assert_eq!(kept.last().unwrap(), "...");
         }
     }

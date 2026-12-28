@@ -136,14 +136,16 @@ For scripts:
 ```sh
 bailey run --quiet ./program     # no summary
 bailey run --json ./program      # one line of JSON on stdout
+bailey run --report run.json ./program
 ```
 
 ```json
-{"applied":["landlock","seccomp","network namespace"],"skipped":[],"exit_code":0,"signal":null,"timed_out":false}
+{"applied":["landlock","seccomp","network namespace"],"skipped":[],"exit_code":0,"signal":null,"timed_out":false,"status":0,"status_from":"target"}
 ```
 
 `signal` is the number of the signal that ended the program, and `timed_out` says
-whether `--timeout` did.
+whether `--timeout` did. [Using bailey from scripts](/guide/scripts) describes the
+other fields.
 
 When a program fails on a terminal, bailey names the `bailey audit` command that shows
 what the policy did not grant it. `--quiet` leaves that out.

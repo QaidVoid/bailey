@@ -13,6 +13,7 @@ mod session;
 mod store;
 mod usage;
 
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
@@ -112,7 +113,7 @@ pub(crate) fn update(name: &str, profile: Option<String>, flags: Flags) -> anyho
 }
 
 /// Run `command` in the environment called `name`.
-pub(crate) fn enter(name: &str, command: &[String], quiet: bool) -> anyhow::Result<i32> {
+pub(crate) fn enter(name: &str, command: &[OsString], quiet: bool) -> anyhow::Result<i32> {
     session::enter(&Environment::find(name)?, command, quiet)
 }
 

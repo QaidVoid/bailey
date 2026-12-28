@@ -1,5 +1,6 @@
 //! `bailey shell`.
 
+use std::ffi::OsString;
 use std::path::Path;
 
 use crate::backend::enforce::Summary;
@@ -21,7 +22,7 @@ pub(crate) struct ShellArgs {
     pub(crate) policy: PolicyArgs,
     /// The shell to run. Defaults to `$SHELL`, then `/bin/sh`.
     #[arg(long)]
-    shell: Option<String>,
+    shell: Option<OsString>,
     /// Run without namespace isolation, leaving only Landlock and seccomp.
     #[arg(long)]
     no_isolate: bool,
@@ -67,7 +68,7 @@ pub(crate) fn cmd_shell(args: ShellArgs) -> anyhow::Result<i32> {
         .insert("BAILEY_SANDBOX_DIR".into(), dir.display().to_string());
 
     let program = &launch.target.program;
-    let command = [program.display().to_string()];
+    let command = [program.as_os_str().to_owned()];
     let options = Options {
         no_isolate: args.no_isolate,
         // Before the shell takes the terminal, rather than as the user leaves.

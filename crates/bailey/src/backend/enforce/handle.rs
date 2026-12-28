@@ -1,5 +1,6 @@
 //! A started run: its processes, how it is waited on, and what it ended with.
 
+use crate::backend::enforce::child::{SETTING_UP, STARTING};
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
@@ -212,9 +213,9 @@ pub(super) fn start_isolated(
 pub(super) fn start_plain(
     mut command: Command,
     confine: impl FnMut() -> io::Result<()> + Send + Sync + 'static,
-) -> io::Result<Started> {
+) -> Result<Started, BackendError> {
     unsafe { command.pre_exec(confine) };
-    let mut child = command.spawn()?;
+    let mut child = command.spawn().map_err(BackendError::starting)?;
     let pid = child.id();
     Ok(Started {
         target: PidFd::of_child(&mut child)?,
@@ -270,15 +271,22 @@ pub(crate) fn reap(pid: u32) -> io::Result<std::process::ExitStatus> {
 
 /// The error a failed start reports: what the child sent, or `fallback` when
 /// it sent nothing.
-pub(crate) fn setup_failure(sent: OwnedFd, fallback: io::Error) -> BackendError {
+pub(crate) fn setup_failure(sent: OwnedFd, fallback: BackendError) -> BackendError {
     let mut bytes = Vec::new();
     let _ = io::Read::read_to_end(&mut std::fs::File::from(sent), &mut bytes);
     match bytes.as_slice() {
-        [] => BackendError::Io(fallback),
-        [0, errno @ ..] => BackendError::Io(match errno.try_into() {
-            Ok(errno) => io::Error::from_raw_os_error(i32::from_ne_bytes(errno)),
-            Err(_) => fallback,
-        }),
+        [] => fallback,
+        [step @ (SETTING_UP | STARTING), errno @ ..] => {
+            let Ok(errno) = errno.try_into() else {
+                return fallback;
+            };
+            let error = io::Error::from_raw_os_error(i32::from_ne_bytes(errno));
+            if *step == STARTING {
+                BackendError::starting(error)
+            } else {
+                BackendError::Io(error)
+            }
+        }
         message => BackendError::Command(String::from_utf8_lossy(message).into_owned()),
     }
 }
@@ -524,11 +532,7 @@ impl RunHandle {
             exit,
             usage,
             timeout_reach,
-            unsettled: self
-                .report
-                .workspace
-                .as_ref()
-                .is_some_and(|outcome| !outcome.fulfilled),
+            unsettled: self.report.unsettled(),
         };
         Ok(self.outcome.insert(outcome).clone())
     }

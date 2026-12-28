@@ -104,13 +104,14 @@ at = "/mnt/project"
 
 Bailey runs the mount command as you, before the target starts, with
 `BAILEY_MOUNTPOINT` naming the host directory to mount onto, and it unmounts
-when the run ends. The target sees the filesystem at `at` and can read and
+when the run ends, however it ends. The target sees the filesystem at `at` and can read and
 write it; the seccomp filter still denies the mount syscalls and the capability
 drop still leaves nothing to mount with, so the target can use a FUSE
 filesystem without ever holding the power to create one.
 
 A mount command runs exactly where a `pre_launch` hook runs: as you, before any
-confinement exists. A config carrying one is trusted the way a config carrying
+confinement exists. It has the host's network, so it reaches its server even when the
+policy gives the target no network at all. A config carrying one is trusted the way a config carrying
 hooks is, and for the same reason.
 
 Existing FUSE mounts need none of this: a grant of the mountpoint binds it in

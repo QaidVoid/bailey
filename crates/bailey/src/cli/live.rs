@@ -1,5 +1,6 @@
 //! Runs that are alive: their registration, `bailey ps` and `bailey kill`.
 
+use std::ffi::OsString;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -19,7 +20,7 @@ use crate::{environment, workspace};
 pub(crate) fn register(
     name: Option<&str>,
     program: &Path,
-    command: &[String],
+    command: &[OsString],
 ) -> anyhow::Result<Option<Arc<Claim>>> {
     let reason = if world::inside_sandbox() {
         "it runs inside a sandbox".to_owned()

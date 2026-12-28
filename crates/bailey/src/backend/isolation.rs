@@ -539,7 +539,7 @@ pub fn enter(plan: &IsolationPlan, guard: Option<u32>, handoff: RawFd) -> io::Re
 /// process never returns: it exits from inside.
 pub fn run_as_init(
     program: &Path,
-    args: &[String],
+    args: &[OsString],
     env: &[(OsString, OsString)],
     cwd: Option<&Path>,
     open_files: Option<u64>,

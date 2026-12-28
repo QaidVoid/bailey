@@ -1,5 +1,6 @@
 //! `bailey audit`, and what it says of its findings.
 
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -52,7 +53,7 @@ pub(crate) struct AuditArgs {
     timeout: Option<Duration>,
     /// The target executable, followed by its own arguments.
     #[arg(required = true, num_args = 1.., trailing_var_arg = true, allow_hyphen_values = true)]
-    command: Vec<String>,
+    command: Vec<OsString>,
 }
 
 pub(crate) fn cmd_audit(args: AuditArgs) -> anyhow::Result<i32> {

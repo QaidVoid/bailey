@@ -977,7 +977,7 @@ fn a_nested_fallback_audit_is_refused() {
     );
     assert_eq!(
         output.status.code(),
-        Some(1),
+        Some(125),
         "the outer audit reports the inner one's failure as its own exit code"
     );
 }

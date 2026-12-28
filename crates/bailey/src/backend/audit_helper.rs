@@ -465,7 +465,7 @@ pub fn run_unconfined(target: &Target) -> Result<(Exit, Trace), BackendError> {
         });
     }
 
-    let mut child = command.spawn().map_err(BackendError::Io)?;
+    let mut child = command.spawn().map_err(BackendError::starting)?;
     let handle = PidFd::of_child(&mut child).map_err(BackendError::Io)?;
     let pid = child.id();
     // An unconfined run has no cgroup of its own to scope to.

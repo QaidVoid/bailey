@@ -69,6 +69,17 @@ impl Child {
         if let Err(error) = &result {
             send_setup_error(self.errors, error);
         }
+        if let (Ok(()), Some(handoff)) = (&result, self.handoff) {
+            return isolation::run_as_init(
+                &self.target.program,
+                &self.target.args,
+                &self.env,
+                self.target.cwd.as_deref(),
+                self.open_files,
+                handoff,
+            )
+            .inspect_err(|error| send_error(self.errors, STARTING, error));
+        }
         result
     }
 
@@ -93,16 +104,6 @@ impl Child {
         self.restrict()?;
         if let Some(handover) = self.audit_listener {
             observe(handover)?;
-        }
-        if let Some(handoff) = self.handoff {
-            isolation::run_as_init(
-                &self.target.program,
-                &self.target.args,
-                &self.env,
-                self.target.cwd.as_deref(),
-                self.open_files,
-                handoff,
-            )?;
         }
         Ok(())
     }
@@ -249,8 +250,16 @@ pub(super) fn close_on_exec_now(kept: &[RawFd]) -> io::Result<()> {
 /// Tell the supervising process why the setup failed: a zero byte and the
 /// error number for a system error, the message for any other.
 pub(crate) fn send_setup_error(fd: RawFd, error: &io::Error) {
+    send_error(fd, SETTING_UP, error);
+}
+
+/// What an error number that is sent to the parent is about.
+pub(super) const SETTING_UP: u8 = 0;
+pub(super) const STARTING: u8 = 1;
+
+fn send_error(fd: RawFd, step: u8, error: &io::Error) {
     let bytes = match error.raw_os_error() {
-        Some(errno) => [&[0], errno.to_ne_bytes().as_slice()].concat(),
+        Some(errno) => [&[step], errno.to_ne_bytes().as_slice()].concat(),
         None => error.to_string().into_bytes(),
     };
     unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };

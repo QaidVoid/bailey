@@ -4,11 +4,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::backend::Target;
 use crate::backend::enforce::{EnforceBackend, Outcome, Summary};
 use crate::backend::isolation;
+use crate::backend::report::RunReport;
 use crate::hooks::Lifecycle;
 use crate::launch::Launch;
 use crate::launch::network::{Prepared, prepare_network, proxy_guard_limit};
+use crate::launch::status;
+use crate::policy::Policy;
 use crate::registry::Claim;
 
 /// How a run is started, beside what its policy says.
@@ -28,7 +32,10 @@ pub(crate) enum Ended {
     /// The process that made the network of the run saw it end, and reports it.
     /// This one only passes the status on.
     Elsewhere(i32),
-    Here(Outcome),
+    Here {
+        outcome: Outcome,
+        report: Box<RunReport>,
+    },
 }
 
 impl Ended {
@@ -36,14 +43,13 @@ impl Ended {
     pub(crate) fn code(&self) -> i32 {
         match self {
             Self::Elsewhere(code) => *code,
-            Self::Here(outcome) => outcome.code(),
+            Self::Here { outcome, .. } => outcome.code(),
         }
     }
 }
 
 /// Start `launch` as `options` say, and wait for it to end.
 pub(crate) fn start(launch: &mut Launch, options: Options) -> anyhow::Result<Ended> {
-    let announce = matches!(options.summary, Summary::Text | Summary::Established);
     let mounts = std::mem::take(&mut launch.policy.fuse);
     if !mounts.is_empty() && (options.no_isolate || !isolation::available()) {
         anyhow::bail!(
@@ -52,11 +58,28 @@ pub(crate) fn start(launch: &mut Launch, options: Options) -> anyhow::Result<End
         );
     }
     let hooks = Lifecycle::of(&launch.hooks)?.mounting(mounts);
+    let ended = within(&hooks, &mut launch.policy, &launch.target, options);
+    match &ended {
+        Ok(Ended::Here { outcome, .. }) => hooks.exited(outcome.exit.code),
+        Ok(Ended::Elsewhere(_)) => {}
+        Err(error) => hooks.exited(status::of(error)),
+    }
+    ended
+}
+
+/// Start `target` between the hooks that belong to the run.
+fn within(
+    hooks: &Lifecycle,
+    policy: &mut Policy,
+    target: &Target,
+    options: Options,
+) -> anyhow::Result<Ended> {
+    let announce = matches!(options.summary, Summary::Text | Summary::Established);
     let prepared = prepare_network(
-        &mut launch.policy,
+        policy,
         proxy_guard_limit(options.no_isolate),
         announce,
-        &hooks,
+        hooks,
     )?;
     let ground = match prepared {
         Prepared::Elsewhere(code) => return Ok(Ended::Elsewhere(code)),
@@ -73,7 +96,9 @@ pub(crate) fn start(launch: &mut Launch, options: Options) -> anyhow::Result<End
         claim: options.claim,
         ..ground.backend
     };
-    let outcome = backend.spawn(&launch.policy, &launch.target)?.wait()?;
-    hooks.exited(outcome.exit.code);
-    Ok(Ended::Here(outcome))
+    let mut run = backend.spawn(policy, target)?;
+    Ok(Ended::Here {
+        outcome: run.wait()?,
+        report: Box::new(run.report().clone()),
+    })
 }

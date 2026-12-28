@@ -574,7 +574,7 @@ fn a_store_that_cannot_be_made_refuses_the_run() {
     fs::write(user.path("state"), "").unwrap();
     user.on_exit("keep");
     user.run(&[], "echo x > marker")
-        .exited(1)
+        .exited(125)
         .says("nowhere to keep its changes");
     user.on_exit("discard");
     user.run(&[], "echo x > marker").succeeded();

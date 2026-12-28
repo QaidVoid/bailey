@@ -39,6 +39,7 @@ use crate::cli::shell::{ShellArgs, cmd_shell};
 use crate::cli::show::{ShowArgs, cmd_show};
 use crate::cli::trust::{TrustArgs, cmd_trust, cmd_untrust};
 use crate::environment;
+use crate::launch::status;
 
 /// Layered, deny-by-default sandbox for running untrusted programs on Linux.
 #[derive(Debug, Parser)]
@@ -109,18 +110,46 @@ pub(crate) fn end_with_the_reader() {
 pub fn run() -> ExitCode {
     environment::holder::run_if_asked();
     keep_exited_children();
-    let cli = Cli::parse();
+    let starts_a_target = starts_a_target();
+    let cli = Cli::try_parse().unwrap_or_else(|error| {
+        if starts_a_target && error.use_stderr() {
+            let _ = error.print();
+            std::process::exit(status::FAILED);
+        }
+        error.exit()
+    });
     match dispatch(cli.command) {
         Ok(code) => ExitCode::from(code as u8),
         Err(err) => {
             eprintln!("bailey: {}", explained(&err));
-            ExitCode::FAILURE
+            if starts_a_target {
+                ExitCode::from(status::of(&err) as u8)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }
 
+/// Whether the command line names a command that exits as a target does, so that
+/// the failures of bailey need a status of their own. A command line that does
+/// not parse is one of them.
+fn starts_a_target() -> bool {
+    let mut words = std::env::args_os().skip(1);
+    let mut next_is = |names: &[&str]| {
+        words
+            .next()
+            .and_then(|word| word.into_string().ok())
+            .filter(|word| names.contains(&word.as_str()))
+    };
+    match next_is(&["run", "shell", "audit", "env"]).as_deref() {
+        Some("env") => next_is(&["enter", "exec"]).is_some(),
+        command => command.is_some(),
+    }
+}
+
 /// An error with its causes, leaving out any the text before it already says.
-fn explained(error: &anyhow::Error) -> String {
+pub(crate) fn explained(error: &anyhow::Error) -> String {
     let mut text = String::new();
     for cause in error.chain().map(ToString::to_string) {
         if !text.contains(cause.trim_end()) {

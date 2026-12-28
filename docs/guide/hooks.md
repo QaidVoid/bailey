@@ -23,7 +23,12 @@ mounting something, checking that a dependency is present.
 
 Runs after the target terminates, whether it exited normally or was killed. The
 target's exit code is available as `BAILEY_EXIT_CODE`. Once `pre_launch` succeeded,
-it also runs when the target could not be started, and the code is then 1.
+it also runs when the target could not be started, and the code is then the
+[status of that failure](/reference/cli#exit-status), such as 125.
+
+It runs after Ctrl-C and after a SIGTERM to bailey too. Bailey leaves both to the
+target, waits for it to end, and then runs the hooks. See
+[signals](/guide/scripts#signals).
 
 A failing `post_exit` hook does not change the run's exit status; the failure is
 reported and the target's status is still propagated.
@@ -61,9 +66,9 @@ today.
 bailey run ./build.sh || echo "build failed"
 ```
 
-The one exception is bailey's own failures, such as a policy that cannot be
-resolved or a sandbox that cannot be established, which exit non-zero with a
-message on stderr prefixed `bailey:`.
+The exceptions are a run that its `--timeout` ended and bailey's own failures, such as
+a policy that cannot be resolved or a sandbox that cannot be established. They have
+[statuses of their own](/reference/cli#exit-status).
 
 ## Hooks are not sandboxed
 

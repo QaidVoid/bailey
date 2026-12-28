@@ -23,6 +23,8 @@ pub mod relay;
 pub mod report;
 pub mod world;
 
+use std::ffi::OsString;
+use std::io;
 use std::path::PathBuf;
 
 use crate::policy::Policy;
@@ -33,7 +35,7 @@ pub struct Target {
     /// Path to the executable.
     pub program: PathBuf,
     /// Arguments passed to the executable.
-    pub args: Vec<String>,
+    pub args: Vec<OsString>,
     /// Working directory, or `None` to inherit the current one.
     pub cwd: Option<PathBuf>,
 }
@@ -68,6 +70,20 @@ pub enum BackendError {
     /// carries the command and cause.
     #[error("{0}")]
     Command(String),
+    /// The sandbox was ready, and the target could not be executed in it.
+    #[error("the target could not be executed: {0}")]
+    NotExecuted(io::Error),
+}
+
+impl BackendError {
+    /// What it means that the process of a target could not be started. The
+    /// kernel refused the program, unless it had no process left to give.
+    pub(crate) fn starting(error: io::Error) -> Self {
+        match error.raw_os_error() {
+            Some(libc::EAGAIN | libc::ENOMEM) => Self::Io(error),
+            _ => Self::NotExecuted(error),
+        }
+    }
 }
 
 /// A sandbox execution backend.

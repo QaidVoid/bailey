@@ -4,6 +4,7 @@
 //! run. A failing `pre-launch` hook aborts the run; a `post-exit` hook is
 //! best-effort and does not.
 
+use crate::launch::status;
 use std::cell::{Cell, RefCell};
 use std::io;
 use std::path::PathBuf;
@@ -136,7 +137,7 @@ impl<'a> Lifecycle<'a> {
             mounted: RefCell::default(),
             signals: RefCell::default(),
             owner: Cell::new(None),
-            code: SharedCode::new(1)?,
+            code: SharedCode::new(status::FAILED)?,
         })
     }
 
@@ -173,7 +174,7 @@ impl<'a> Lifecycle<'a> {
         Ok(())
     }
 
-    /// Note the exit code the `post_exit` commands are to be told. It is 1 for
+    /// Note the exit code the `post_exit` commands are to be told. It is 125 for
     /// a run that never got that far.
     pub(crate) fn exited(&self, code: i32) {
         self.code.get().store(code, Ordering::SeqCst);

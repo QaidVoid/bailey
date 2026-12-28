@@ -450,6 +450,7 @@ impl EnforceBackend {
         let started = match handoff {
             Some((ours, childs)) => {
                 start_isolated(ours, childs, session.is_some(), move || child.confine())
+                    .map_err(BackendError::Io)
             }
             None => start_plain(command, move || child.confine()),
         };

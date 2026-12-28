@@ -125,8 +125,7 @@ fn cmd_profile_generate(args: GenerateArgs) -> anyhow::Result<i32> {
         );
     }
 
-    let named = args.target.to_string_lossy();
-    let target = resolve_target(&named).unwrap_or_else(|_| absolute(&args.target));
+    let target = resolve_target(args.target.as_os_str()).unwrap_or_else(|_| absolute(&args.target));
     let target_dir = target_dir(&target);
     let Launch { target, policy, .. } = Launch::of(bare(target), &args.policy, None)?;
 

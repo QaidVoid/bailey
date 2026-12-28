@@ -287,7 +287,7 @@ fn of_two_runs_started_together_one_gets_the_name() {
     let runs = [(); 2].map(|()| user.start(&["--no-isolate", "--name", "one", "sleep", "3"]));
     let codes = runs.map(|run| run.wait_with_output().unwrap().status.code());
     assert!(codes.contains(&Some(0)), "{codes:?}");
-    assert!(codes.contains(&Some(1)), "{codes:?}");
+    assert!(codes.contains(&Some(125)), "{codes:?}");
     user.assert_registry_empty();
 }
 
@@ -617,7 +617,7 @@ fn a_run_inside_a_sandbox_is_not_registered() {
     assert!(message.contains("not registered"), "{message}");
     assert!(message.contains("runs inside a sandbox"), "{message}");
     let refused = inner(&["--name", "one", "sh", "-c", "exit 5"]);
-    assert_eq!(refused.status.code(), Some(1));
+    assert_eq!(refused.status.code(), Some(125));
     assert!(stderr(&refused).contains("runs inside a sandbox"));
     assert!(!user.registry().exists());
 }
@@ -658,7 +658,7 @@ fn a_run_goes_on_where_no_registry_directory_is_private() {
         message.contains("no private registry directory could be used"),
         "{message}"
     );
-    assert_eq!(refused.status.code(), Some(1), "{}", stderr(&refused));
+    assert_eq!(refused.status.code(), Some(125), "{}", stderr(&refused));
     assert!(stderr(&refused).contains("cannot be named `one`"));
 }
 

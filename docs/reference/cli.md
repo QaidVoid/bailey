@@ -56,10 +56,11 @@ exit status.
 | `--dry-run` | List what the target would change and drop it. Uses the overlay the policy names, or the working directory |
 | `--quiet` | Do not print what the run enforced |
 | `-v, --verbose` | Also print how each layer is set up: what chose the network mode, what egress it admits, and what refuses nested namespaces |
-| `--json` | Print what the run enforced as JSON |
+| `--json` | Print what the run enforced as JSON to standard output, after what the target printed there |
+| `--report <FILE\|fd:N>` | Write the same JSON to a file, or to a descriptor the caller opened. It is also written, with the reason, for a run that is refused. See [using bailey from scripts](/guide/scripts#the-report) |
 | `--timeout <DURATION>` | End the run once this long has passed since the target was executed, and exit with 124. Seconds, or a number followed by `s`, `m` or `h`. See [timeouts](/guide/enforcement#timeouts) |
 
-`ARGS` are passed to the target untouched. Bailey stops interpreting options at
+`ARGS` are passed to the target untouched, as the bytes they are. Bailey stops interpreting options at
 the target, so `bailey run ./tool -c ./tool.conf` gives `-c ./tool.conf` to
 `./tool`. Bailey's own options go before the target.
 
@@ -183,7 +184,7 @@ accesses the current policy does not grant, split into high-risk and routine.
 | `--name <NAME>` | Name the run, for [`bailey ps`](#bailey-ps) and [`bailey kill`](#bailey-kill). Refused when a live run holds the name. Defaults to one derived from the target. Not available with `--unconfined` |
 | `-c, --config <FILE>` | Explicit config file |
 | `-p, --profile <NAME>` | Profile used as the base, as for `run` |
-| `--allow-read`, `--allow-write`, `--allow-exec`, `--allow-net`, `--allow-connect`, `--read-only`, `--deny` | The grant flags of [`bailey run`](#bailey-run), so that an audit sees the policy of a run that was given them |
+| `--allow-*`, `--read-only`, `--deny`, `--http-*`, `--proxy-net`, `--no-proxy-net`, `--publish-port`, `--egress-proxy` | The grant and network flags of [`bailey run`](#bailey-run), so that an audit sees the policy of a run that was given them |
 | `--save-trace <FILE>` | Write the recorded trace as JSON |
 | `--unconfined` | Run with no confinement at all, reported when used |
 | `--observer <AUTO\|EBPF\|SECCOMP>` | Who records. `auto` (the default) starts the privileged helper and falls back to the unprivileged seccomp observer, loudly, when it cannot run. `ebpf` fails without the helper. `seccomp` never uses the helper; it needs Linux 5.5+ and records less: no kernel-internal opens, and every observed open, exec and connect waits for bailey |
@@ -206,7 +207,9 @@ Unlike `run`, audit does not isolate. The recorder needs the target held at
 `exec`, and that stop is not inherited across the fork that puts it in a PID
 namespace, so `--isolate` is rejected with an explanation rather than ignored.
 
-Port publication is not available in audit, including entries from config.
+An audit runs in the host's network, so a private network or a broker is reported as
+not applied, and a port to publish is one the target may bind. A policy with a
+workspace overlay is refused, because the target would write the real directory.
 
 Audit needs one of its two observers: the privileged helper for eBPF, or just
 Linux 5.5+ for the seccomp fallback. See [installation](/guide/installation)
@@ -338,8 +341,10 @@ letters, digits, dots, dashes and underscores.
 
 `create` and `update` take the grant and network flags of [`bailey run`](#bailey-run),
 such as `--allow-read`, `--allow-net` and `--publish-port`. They are kept with the
-environment and apply above every config file each time it starts. Flags that no
-start could use are refused.
+environment and apply above every config file each time it starts. A file named with
+`--config` is kept as it was at that moment, because it applies without being trusted
+and an agent may be able to change it. Run `update` to take over a later version.
+Flags that no start could use are refused.
 
 `enter` says what holds in the environment and what does not. `--quiet` leaves that
 out. The session starts in the directory you are in when that is within the
@@ -355,15 +360,13 @@ Prints the profile base, every config file that was found in precedence order,
 and the merged policy, including the workspace overlay with what set each part of
 it, the hooks it will run outside the sandbox and
 the network decision a run with the same invocation would make, refusal
-included. The network flags are accepted so the decision shown is the one a
-run would make. Exits 0.
+included. Exits 0.
 
 | Option | Description |
 | --- | --- |
 | `-c, --config <FILE>` | Explicit config file |
 | `-p, --profile <NAME>` | Bundled profile used as the base |
-| `--proxy-net`, `--no-proxy-net`, `--egress-proxy <ADDR:PORT>`, `--publish-port <PORT>` | The network flags, so the decision shown is the one a run with the same invocation would make |
-| `--allow-net <PORT>` | Allow outbound TCP to this port, on any host. Repeatable |
+| `--allow-*`, `--read-only`, `--deny`, `--http-*`, `--proxy-net`, `--no-proxy-net`, `--publish-port`, `--egress-proxy` | The grant and network flags of [`bailey run`](#bailey-run), so that what is shown is what a run with the same invocation gets |
 
 A discovered file that did not apply is listed with the reason, followed by the
 command that would accept it, so the policy explains its own gaps.
@@ -499,17 +502,24 @@ Set for hook commands:
 
 ## Exit status
 
-`bailey run`, `bailey shell` and `bailey audit` exit with the target's status.
-A target killed by a signal reports `128 + signal`, as a shell does, so SIGKILL
-reads as 137.
+`bailey run`, `bailey shell`, `bailey audit` and `bailey env enter` exit with the
+target's status. A target killed by a signal reports `128 + signal`, as a shell does,
+so SIGKILL reads as 137. When the target did not decide the status, these commands
+use one of the following:
 
-A run ended by `--timeout` exits with 124, as `timeout(1)` does. A target can
-exit with 124 on its own, so the summary says which of the two it was, and the
-JSON summary carries `timed_out`.
+| Status | Meaning |
+| --- | --- |
+| 124 | `--timeout` ended the run |
+| 125 | Bailey failed. The options or the policy were not valid, or the sandbox could not be made |
+| 126 | The target was found and could not be executed |
+| 127 | The target was not found |
+
+A target can exit with any of these on its own. The [report](/guide/scripts#the-report)
+says which of the two it was, in `status_from`.
 
 A run whose workspace changes could not be committed, or not be kept, exits with
 1 when the target's own status was 0. The `exit_code` in the JSON summary stays
 the target's.
 
-Bailey's own failures exit non-zero with a message on stderr prefixed
-`bailey:`.
+The other commands exit with 1 when they fail, and with 2 when their options are not
+valid. A failure of bailey comes with a message on stderr prefixed `bailey:`.

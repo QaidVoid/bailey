@@ -1,11 +1,13 @@
 //! `bailey run`.
 
+use std::ffi::OsString;
 use std::time::Duration;
 
 use crate::backend::enforce::Summary;
 use crate::cli::flags::{PolicyArgs, WorkspaceArgs, parse_name, parse_timeout};
 use crate::cli::live::register;
 use crate::launch::Launch;
+use crate::launch::report::{Destination, reported};
 use crate::launch::root::refuse_root;
 use crate::launch::start::{Ended, Options, start};
 use crate::launch::target::split_command;
@@ -38,6 +40,11 @@ pub(crate) struct RunArgs {
     /// Print what the run enforced as JSON.
     #[arg(long)]
     json: bool,
+    /// Write what the run enforced and how it ended as JSON to this file, or
+    /// with `fd:N` to an open descriptor. It is written for a run that is
+    /// refused too, and says whether its status is the target's or bailey's.
+    #[arg(long, value_name = "FILE|fd:N", value_parser = Destination::parse)]
+    report: Option<Destination>,
     /// End the run once this long has passed since the target was executed,
     /// and exit with 124. A number of seconds, or a number followed by `s`,
     /// `m` or `h`.
@@ -47,10 +54,14 @@ pub(crate) struct RunArgs {
     workspace: WorkspaceArgs,
     /// The target executable, followed by its own arguments.
     #[arg(required = true, num_args = 1.., trailing_var_arg = true, allow_hyphen_values = true)]
-    command: Vec<String>,
+    command: Vec<OsString>,
 }
 
 pub(crate) fn cmd_run(args: RunArgs) -> anyhow::Result<i32> {
+    Ok(reported(args.report.as_ref(), || run(&args))?.code())
+}
+
+fn run(args: &RunArgs) -> anyhow::Result<Ended> {
     refuse_root()?;
     let target = split_command(args.command.clone())?;
     let mut launch = Launch::of(target, &args.policy, None)?;
@@ -73,7 +84,7 @@ pub(crate) fn cmd_run(args: RunArgs) -> anyhow::Result<i32> {
     };
     let ended = start(&mut launch, options)?;
     let code = ended.code();
-    if let Ended::Here(outcome) = &ended
+    if let Ended::Here { outcome, .. } = &ended
         && outcome.exit.signal.is_none()
         && outcome.exit.timed_out.is_none()
         && code != 0
@@ -81,18 +92,27 @@ pub(crate) fn cmd_run(args: RunArgs) -> anyhow::Result<i32> {
         && launch.policy.workspace.overlay.is_none()
         && std::io::IsTerminal::is_terminal(&std::io::stderr())
     {
-        suggest_audit(&args, code);
+        suggest_audit(args, code);
     }
-    Ok(code)
+    Ok(ended)
 }
 
-/// Name the command that says what a failed program was refused.
+/// Name the command that says what a failed program was refused, where it can be
+/// written as text.
 fn suggest_audit(args: &RunArgs, code: i32) {
+    let Some(target) = args
+        .command
+        .iter()
+        .map(|word| word.to_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return;
+    };
     let command: Vec<_> = ["bailey", "audit"]
         .map(str::to_owned)
         .into_iter()
         .chain(args.policy.words())
-        .chain(args.command.iter().cloned())
+        .chain(target)
         .map(|word| crate::strings::shell_quoted(&word))
         .collect();
     eprintln!(

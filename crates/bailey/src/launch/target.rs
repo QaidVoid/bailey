@@ -1,19 +1,21 @@
 //! The program to start, and the policy it is started under.
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use crate::backend::Target;
+use crate::launch::status::{NOT_EXECUTED, NOT_FOUND, Unusable};
 use crate::profiles;
 
 /// The shell to confine: the one the user asked for, the one they chose for
 /// themselves, or the one that exists everywhere.
-pub(crate) fn resolve_shell(requested: Option<&str>) -> anyhow::Result<PathBuf> {
+pub(crate) fn resolve_shell(requested: Option<&OsStr>) -> anyhow::Result<PathBuf> {
     if let Some(name) = requested {
         return resolve_target(name);
     }
-    match std::env::var("SHELL") {
-        Ok(shell) if !shell.is_empty() => resolve_target(&shell),
-        _ => resolve_target("/bin/sh"),
+    match std::env::var_os("SHELL") {
+        Some(shell) if !shell.is_empty() => resolve_target(&shell),
+        _ => resolve_target(OsStr::new("/bin/sh")),
     }
 }
 
@@ -46,8 +48,15 @@ pub(crate) fn select_profile(requested: Option<&str>, target: &Path) -> anyhow::
 ///
 /// Everything after the target is opaque to bailey, so a target's own flags are
 /// never mistaken for bailey's.
-pub(crate) fn split_command(mut command: Vec<String>) -> anyhow::Result<Target> {
-    let program = resolve_target(&command.remove(0))?;
+pub(crate) fn split_command(mut command: Vec<OsString>) -> anyhow::Result<Target> {
+    let name = command.remove(0);
+    if name.as_encoded_bytes().starts_with(b"-") {
+        anyhow::bail!(
+            "`{0}` is not an option of this command; to run a program of that name, write `./{0}`",
+            name.display()
+        );
+    }
+    let program = resolve_target(&name)?;
     Ok(Target {
         program,
         args: command,
@@ -55,20 +64,37 @@ pub(crate) fn split_command(mut command: Vec<String>) -> anyhow::Result<Target> 
     })
 }
 
-pub(crate) fn resolve_target(name: &str) -> anyhow::Result<PathBuf> {
-    if name.contains('/') {
-        let path = PathBuf::from(name);
-        if !path.is_file() {
-            anyhow::bail!("`{name}` does not exist");
+/// Find the program a command names, on `PATH` unless it is a path.
+///
+/// A policy is text, so it cannot grant a program whose path is not.
+pub(crate) fn resolve_target(name: &OsStr) -> anyhow::Result<PathBuf> {
+    let shown = name.display();
+    let unusable = |status, reason| Unusable { reason, status };
+    let found = if name.as_encoded_bytes().contains(&b'/') {
+        let path = Path::new(name);
+        if path.is_dir() {
+            let reason = format!("`{shown}` is a directory");
+            return Err(unusable(NOT_EXECUTED, reason).into());
         }
-        return Ok(absolute(&path));
+        path.is_file()
+            .then(|| absolute(path))
+            .ok_or_else(|| unusable(NOT_FOUND, format!("`{shown}` does not exist")))?
+    } else {
+        on_path(name)
+            .ok_or_else(|| unusable(NOT_FOUND, format!("`{shown}` was not found on PATH")))?
+    };
+    if found.to_str().is_none() {
+        let reason = format!("the path `{}` is not valid UTF-8", found.display());
+        return Err(unusable(NOT_EXECUTED, reason).into());
     }
+    Ok(found)
+}
 
+fn on_path(name: &OsStr) -> Option<PathBuf> {
     let paths = std::env::var_os("PATH").unwrap_or_default();
     std::env::split_paths(&paths)
         .map(|dir| dir.join(name))
         .find(|candidate| is_executable(candidate))
-        .ok_or_else(|| anyhow::anyhow!("`{name}` was not found on PATH"))
 }
 
 fn is_executable(path: &Path) -> bool {

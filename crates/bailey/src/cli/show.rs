@@ -1,5 +1,6 @@
 //! `bailey show`, which prints a resolved policy.
 
+use std::ffi::OsString;
 use std::io;
 use std::path::Path;
 
@@ -22,7 +23,7 @@ pub(crate) struct ShowArgs {
     #[command(flatten)]
     workspace: WorkspaceArgs,
     /// The target executable, by path or by name on `PATH`.
-    target: String,
+    target: OsString,
 }
 
 pub(crate) fn cmd_show(args: ShowArgs) -> anyhow::Result<i32> {

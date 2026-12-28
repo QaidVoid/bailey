@@ -1,6 +1,7 @@
 //! `bailey env`.
 
 use clap::Subcommand;
+use std::ffi::OsString;
 
 use crate::cli::end_with_the_reader;
 use crate::cli::flags::PolicyArgs;
@@ -42,7 +43,7 @@ enum EnvCommand {
         quiet: bool,
         /// The command and its arguments. Defaults to your shell.
         #[arg(trailing_var_arg = true)]
-        command: Vec<String>,
+        command: Vec<OsString>,
     },
     /// List the environments, with what they use and whether they run.
     #[command(visible_alias = "ls")]

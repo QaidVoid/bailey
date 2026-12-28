@@ -215,8 +215,21 @@ impl RunReport {
         }
     }
 
+    /// Whether changes to a copy-on-write workspace were asked to be committed
+    /// or kept, and that was not completed.
+    pub(crate) fn unsettled(&self) -> bool {
+        self.workspace
+            .as_ref()
+            .is_some_and(|outcome| !outcome.fulfilled)
+    }
+
     /// Render the summary as JSON, for a caller that is not a person.
     pub fn to_json(&self, exit: Exit) -> String {
+        let (status, status_from) = match exit {
+            _ if exit.timed_out.is_some() => (exit.code, "bailey"),
+            _ if exit.code == 0 && self.unsettled() => (1, "bailey"),
+            _ => (exit.code, "target"),
+        };
         let applied: Vec<String> = self
             .enforced_layers()
             .chain(self.details().map(str::to_owned))
@@ -246,7 +259,7 @@ impl RunReport {
             )
         });
         format!(
-            "{{\"applied\":[{}],\"skipped\":[{}],\"exit_code\":{},\"signal\":{signal},\"timed_out\":{}{workspace}}}",
+            "{{\"applied\":[{}],\"skipped\":[{}],\"exit_code\":{},\"signal\":{signal},\"timed_out\":{},\"status\":{status},\"status_from\":\"{status_from}\"{workspace}}}",
             applied.join(","),
             skipped.join(","),
             exit.code,

@@ -1,6 +1,7 @@
 //! Entering an environment.
 
-use std::ffi::OsStr;
+use crate::launch::status::{FAILED, NOT_EXECUTED, NOT_FOUND, Unusable};
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::{AsFd, AsRawFd};
@@ -42,7 +43,7 @@ const CLEARING: Duration = Duration::from_secs(2);
 /// the environment when it is stopped. Returns the exit code.
 pub(super) fn enter(
     environment: &Environment,
-    command: &[String],
+    command: &[OsString],
     quiet: bool,
 ) -> anyhow::Result<i32> {
     let caller = std::env::current_dir()?;
@@ -291,7 +292,7 @@ struct Joining {
 fn run(
     project: &Path,
     caller: &Path,
-    command: &[String],
+    command: &[OsString],
     launch: &Launch,
     holder: &Holder,
     init: &PidFd,
@@ -300,7 +301,7 @@ fn run(
     let policy = &launch.policy;
     let shell = launch.shell.as_os_str();
     let (program, arguments) = match command.split_first() {
-        Some((program, arguments)) => (OsStr::new(program), arguments),
+        Some((program, arguments)) => (program.as_os_str(), arguments),
         None => (shell, command),
     };
     let mut world = World::derive(&launch.shell, policy, true);
@@ -344,11 +345,17 @@ fn run(
         Ok(joiner) => joiner,
         Err(error) => {
             before.restore();
-            let failure = match setup_failure(sent.into(), error) {
-                BackendError::Io(error) => error.to_string(),
-                other => other.to_string(),
+            let (failure, status) = match setup_failure(sent.into(), BackendError::starting(error))
+            {
+                BackendError::NotExecuted(error) if error.kind() == io::ErrorKind::NotFound => {
+                    (error.to_string(), NOT_FOUND)
+                }
+                BackendError::NotExecuted(error) => (error.to_string(), NOT_EXECUTED),
+                BackendError::Io(error) => (error.to_string(), FAILED),
+                other => (other.to_string(), FAILED),
             };
-            anyhow::bail!("`{}`: {failure}", program.display());
+            let reason = format!("`{}`: {failure}", program.display());
+            return Err(Unusable { reason, status }.into());
         }
     };
     let process = PidFd::open(joiner.id());

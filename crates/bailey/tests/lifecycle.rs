@@ -203,8 +203,8 @@ fn a_mount_is_undone_when_the_target_cannot_be_executed() {
         fs::write(&broken, "\x7fELF, but not really").unwrap();
         fs::set_permissions(&broken, fs::Permissions::from_mode(0o755)).unwrap();
         let output = fixture.run(&["--allow-read", ".", "./broken"]);
-        assert!(!output.status.success());
-        fixture.undone(1, &output);
+        assert_eq!(output.status.code(), Some(126));
+        fixture.undone(126, &output);
     }
 }
 
@@ -220,8 +220,8 @@ fn a_mount_is_undone_when_a_later_one_fails() {
         );
         let output = fixture.run(&["/bin/true"]);
         let said = String::from_utf8_lossy(&output.stderr);
-        assert!(!output.status.success(), "{said}");
+        assert_eq!(output.status.code(), Some(125), "{said}");
         assert!(said.contains("exited with status 9"), "{said}");
-        fixture.undone(1, &output);
+        fixture.undone(125, &output);
     }
 }

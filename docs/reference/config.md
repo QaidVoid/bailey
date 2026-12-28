@@ -364,7 +364,7 @@ filesystem grants.
 ## `[[fuse]]`
 
 An array of tables, one per FUSE filesystem bailey mounts itself. Bailey runs
-the mount command as the caller before the target starts, with
+the mount command as the caller, on the host, before the target starts, with
 `BAILEY_MOUNTPOINT` naming the host directory to mount onto, and unmounts when
 the run ends. The target sees the filesystem at `at` and never holds the mount
 syscalls. See [desktop services and mounts](/guide/desktop).

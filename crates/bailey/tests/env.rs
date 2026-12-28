@@ -6,10 +6,12 @@ mod common;
 #[path = "common/terminal.rs"]
 mod terminal;
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
 use std::net::{TcpListener, UdpSocket};
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
@@ -411,7 +413,7 @@ fn an_unknown_environment_is_named() {
         "update", "enter", "diff", "apply", "reset", "stop", "remove",
     ] {
         user.env(&[command, "other"])
-            .exited(1)
+            .exited(if command == "enter" { 125 } else { 1 })
             .says("no environment is called `other`");
     }
     user.env(&["list"])
@@ -427,12 +429,13 @@ fn a_caller_inside_a_sandbox_is_refused() {
     ];
     let named = named.map(|command| vec!["env", command, "work"]);
     for command in named.iter().chain([&vec!["env", "list"]]) {
+        let status = if command[1] == "enter" { 125 } else { 1 };
         let output = user
             .command(command)
             .env("BAILEY_SANDBOX", "1")
             .output()
             .unwrap();
-        Outcome::of(output).exited(1).says("inside a sandbox");
+        Outcome::of(output).exited(status).says("inside a sandbox");
     }
 }
 
@@ -478,8 +481,13 @@ fn a_session_starts_in_the_project_and_ends_as_its_command_does() {
     user.enter("exit 3").exited(3);
     user.enter("kill -9 $$").exited(137);
     user.env(&["enter", "work", "--quiet", "--", "no-such-program"])
-        .exited(1)
+        .exited(127)
         .says("`no-such-program`: No such file or directory");
+    user.env(&["enter", "work", "--quiet", "--", "./a"])
+        .exited(126);
+    let mut odd = user.session("printf %s \"$1\"");
+    let odd = odd.arg("sh").arg(OsStr::from_bytes(b"a\xffb"));
+    assert_eq!(odd.output().unwrap().stdout, b"a\xffb");
     assert!(user.holder().is_none());
 }
 
@@ -661,7 +669,7 @@ fn a_failed_start_says_why() {
     user.enter("echo changed > a").succeeded();
     let work = user.store("work");
     fs::rename(&work, user.store("aside")).unwrap();
-    user.enter("true").exited(1).says("could not be started");
+    user.enter("true").exited(125).says("could not be started");
     fs::rename(user.store("aside"), &work).unwrap();
     assert!(user.listed().contains("it could not be started"));
     user.enter("true").succeeded();
@@ -1065,7 +1073,7 @@ fn a_policy_that_would_reach_the_host_is_refused() {
         ),
     ] {
         user.configure(&config);
-        user.enter("true").exited(1).says(said);
+        user.enter("true").exited(125).says(said);
     }
     let project = user.project("");
     user.configure(&format!(
@@ -1093,7 +1101,7 @@ fn hooks_run_on_the_host() {
     let marked = fs::read_to_string(&mark).unwrap();
     assert!(marked.starts_with("before\nafter"), "{marked}");
     user.configure("[hooks]\npre_launch = [\"false\"]\n");
-    user.enter("echo ran").exited(1).prints("");
+    user.enter("echo ran").exited(125).prints("");
     let deadline = Instant::now() + Duration::from_secs(10);
     while user.holder().is_some() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
@@ -1235,7 +1243,7 @@ fn a_network_that_falls_back_to_the_hosts_is_refused() {
         .output()
         .unwrap();
     Outcome::of(output)
-        .exited(1)
+        .exited(125)
         .says("its network would be the host's");
 }
 
@@ -1280,7 +1288,7 @@ fn a_session_that_cannot_be_limited_is_refused() {
     user.set_record(|record| {
         record["run"]["running"]["cgroup"] = "/proc/1/cgroup".into();
     });
-    user.enter("true").exited(1).says("cgroup, `/proc/1`");
+    user.enter("true").exited(125).says("cgroup, `/proc/1`");
     session.leave();
 }
 
@@ -1300,7 +1308,7 @@ fn a_full_environment_is_stopped_and_not_started() {
     assert!(listed.contains("it was over its disk cap"), "{listed}");
     assert!(listed.contains("of 64 MiB"), "{listed}");
     user.enter("true")
-        .exited(1)
+        .exited(125)
         .says("over its disk cap of 64 MiB");
     let differs = user.env(&["diff", "work"]).succeeded();
     assert!(differs.stdout.contains("big"));
@@ -1653,7 +1661,7 @@ fn a_hook_may_stop_its_environment() {
     ));
     let mut session = user.session("true").spawn().unwrap();
     wait_for("the refusal", || session.try_wait().unwrap().is_some());
-    assert_eq!(session.wait().unwrap().code(), Some(1));
+    assert_eq!(session.wait().unwrap().code(), Some(125));
     assert_eq!(user.holder(), None);
 }
 

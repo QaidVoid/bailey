@@ -7,9 +7,11 @@ pub(crate) mod helpers;
 pub(crate) mod namespace;
 pub(crate) mod network;
 pub(crate) mod pipes;
+pub(crate) mod report;
 pub(crate) mod root;
 pub(crate) mod signals;
 pub(crate) mod start;
+pub(crate) mod status;
 pub(crate) mod target;
 
 use std::path::{Path, PathBuf};
