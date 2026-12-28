@@ -542,3 +542,51 @@ fn the_project_is_the_one_a_link_leads_to() {
     assert!(output.status.success(), "{said}");
     assert!(user.path("work/made").exists(), "{said}");
 }
+
+#[test]
+fn a_denied_link_leaves_what_is_granted_elsewhere_alone() {
+    if !bailey::backend::isolation::available() {
+        common::skip("needs user namespaces");
+        return;
+    }
+    let user = User::new("", &[]);
+    fs::create_dir(user.path("work/real")).unwrap();
+    fs::write(user.path("work/real/file"), "text\n").unwrap();
+    for (to, link) in [
+        ("/dev/null", "work/history"),
+        ("/usr/bin", "work/programs"),
+        ("loop", "work/loop"),
+        ("real/file", "work/file"),
+        ("real", "work/same"),
+    ] {
+        std::os::unix::fs::symlink(to, user.path(link)).unwrap();
+    }
+    for (grant, denial, script, expected) in [
+        (".", "history", "echo x > /dev/null && echo fine", "fine\n"),
+        (".", "programs", "ls -d /usr/bin", "/usr/bin\n"),
+        (".", "loop", "cat real/file", "text\n"),
+        ("real/file", "file", "cat \"$1\"; echo fine", "text\nfine\n"),
+        ("real/file", "same/file", "cat \"$1\"; echo fine", "fine\n"),
+    ] {
+        let flags = ["run", "--allow-read", grant, "--deny", denial];
+        let file = user.path("work/real/file");
+        let mut command = user.command(&flags);
+        command.args(["/bin/sh", "-c", script, "sh"]).arg(file);
+        let output = command.output().unwrap();
+        let said = String::from_utf8_lossy(&output.stderr);
+        let shown = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(shown, expected, "{denial}: {said}");
+    }
+}
+
+#[test]
+fn a_grant_of_the_home_is_told_where_the_home_is_a_link() {
+    let user = User::new("", &[]);
+    std::os::unix::fs::symlink(".", user.path("home")).unwrap();
+    let mut command = user.command(&["run", "-p", "project", "/bin/true"]);
+    let command = command
+        .current_dir(user.path(""))
+        .env("HOME", user.path("home"));
+    let said = String::from_utf8(command.output().unwrap().stderr).unwrap();
+    assert!(said.contains("your whole home directory"), "{said}");
+}

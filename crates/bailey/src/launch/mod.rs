@@ -168,7 +168,8 @@ pub(crate) fn warn_if_home_granted(dir: &Path) {
     let Some(home) = std::env::var_os("HOME") else {
         return;
     };
-    if Path::new(&home).starts_with(dir) {
+    let really = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if really(Path::new(&home)).starts_with(really(dir)) {
         eprintln!(
             "bailey: warning: this was started from `{}`, so the grant on that \
              directory covers your whole home directory. Start it from the \

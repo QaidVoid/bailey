@@ -142,7 +142,15 @@ pub(super) fn build_isolation_plan(
         .iter()
         .map(|path| to_host_path(policy, path))
         .collect();
-    let denied = |path: &Path| denied_paths.iter().any(|deny| path.starts_with(deny));
+    let denied_places: Vec<PathBuf> = denied_paths
+        .iter()
+        .filter_map(|path| behind_links(path).ok())
+        .collect();
+    let denied = |path: &Path| {
+        let within = |path: &Path, all: &[PathBuf]| all.iter().any(|deny| path.starts_with(deny));
+        let real = path.canonicalize();
+        within(path, &denied_paths) || real.is_ok_and(|real| within(&real, &denied_places))
+    };
 
     let relocation: BTreeMap<PathBuf, PathBuf> = policy
         .filesystem
@@ -243,6 +251,17 @@ pub(super) fn build_isolation_plan(
     // covered by its destination's directory.
     binds.sort_by(|a, b| a.at.cmp(&b.at));
 
+    let resolved = |bind| {
+        let bind: &BindMount = bind;
+        let source = bind.source.canonicalize();
+        (source.unwrap_or_else(|_| bind.source.clone()), bind)
+    };
+    let sources: Vec<(PathBuf, &BindMount)> = binds.iter().map(resolved).collect();
+    let project = overlay.as_ref().map(resolved);
+    let shown = |path: &Path| {
+        let mut all = binds.iter().chain(&overlay);
+        all.any(|bind| path.starts_with(&bind.source))
+    };
     let mut conceal = Vec::new();
     for path in &denied_paths {
         // Concealment covers a denied path where it ends up, which is not
@@ -254,30 +273,38 @@ pub(super) fn build_isolation_plan(
         // that carries it gets a cover.
         //
         // A cover does not follow a link, so it goes where the path really is.
-        let places = behind_links(path);
-        let source_of = |bind: &BindMount| {
-            let source = places
-                .as_ref()
-                .and_then(|_| bind.source.canonicalize().ok());
-            source.unwrap_or_else(|| bind.source.clone())
+        // What a denied link leads to is covered as well where it arrives through
+        // the same grant. Elsewhere it is there on its own account.
+        let place = match behind_links(path) {
+            Ok(place) => place,
+            Err(error) if is_absent(&error) => continue,
+            Err(error) if shown(path) => return Err(unreadable_denial(path, &error)),
+            Err(_) => continue,
         };
-        for place in places.as_deref().unwrap_or(std::slice::from_ref(path)) {
-            let beneath = |bind: &BindMount| {
-                let relative = place.strip_prefix(source_of(bind)).ok()?;
-                Some(bind.at.join(relative))
-            };
-            let carriers: Vec<PathBuf> = match overlay.as_ref().and_then(beneath) {
-                Some(covered) => vec![covered],
-                None => binds.iter().filter_map(beneath).collect(),
-            };
-            // A denied path that does not exist needs no cover: there is
-            // nothing on the host, so nothing can arrive inside the bind.
-            if carriers.is_empty() || matches!(probe_grant(path)?, GrantState::Missing) {
-                continue;
-            }
-            let is_dir = place.symlink_metadata().is_ok_and(|meta| meta.is_dir());
-            for path in carriers {
+        // A denied path that does not exist needs no cover: there is nothing on
+        // the host, so nothing can arrive inside the bind.
+        let meta = match place.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(error) if is_absent(&error) => continue,
+            Err(error) => return Err(unreadable_denial(path, &error)),
+        };
+        let leads_to = meta.is_symlink().then(|| place.canonicalize().ok());
+        let leads_to = leads_to.flatten().filter(|to| to.is_file() || to.is_dir());
+        let carriers: Vec<&(PathBuf, &BindMount)> = match &project {
+            Some(project) if place.starts_with(&project.0) => vec![project],
+            _ => sources
+                .iter()
+                .filter(|(source, _)| place.starts_with(source))
+                .collect(),
+        };
+        for (source, bind) in carriers {
+            for hidden in [Some(&place), leads_to.as_ref()].into_iter().flatten() {
+                let Ok(relative) = hidden.strip_prefix(source) else {
+                    continue;
+                };
+                let path = bind.at.join(relative).components().collect();
                 if !conceal.iter().any(|cover: &Conceal| cover.path == path) {
+                    let is_dir = !hidden.is_symlink() && hidden.is_dir();
                     conceal.push(Conceal { path, is_dir });
                 }
             }
@@ -620,12 +647,25 @@ enum GrantState {
     Live(std::fs::Metadata),
 }
 
-/// Where `path` really is, and where it leads if it is a link itself. `None`
-/// when that cannot be told.
-fn behind_links(path: &Path) -> Option<Vec<PathBuf>> {
-    let place = path.parent()?.canonicalize().ok()?.join(path.file_name()?);
-    let leads_to = place.is_symlink().then(|| place.canonicalize().ok());
-    Some([place].into_iter().chain(leads_to.flatten()).collect())
+/// `path` with the links resolved that lead to it, and itself left as it is.
+fn behind_links(path: &Path) -> std::io::Result<PathBuf> {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => Ok(parent.canonicalize()?.join(name)),
+        _ => Ok(path.to_path_buf()),
+    }
+}
+
+fn is_absent(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    matches!(error.kind(), NotFound | NotADirectory)
+}
+
+fn unreadable_denial(path: &Path, error: &std::io::Error) -> BackendError {
+    BackendError::UnreadablePath(format!(
+        "the policy denies `{}`, but it could not be read: {error}. The run is refused, \
+         because it cannot be withheld.",
+        path.display()
+    ))
 }
 
 /// Read the state of a path the policy names.
