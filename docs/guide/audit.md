@@ -51,7 +51,8 @@ An ungranted access is high risk when it is:
 - **Network egress.** Every outbound destination, always.
 - **A credential path.** Anything containing `.ssh`, `.gnupg`, `.aws`,
   `.config/gcloud`, `.password-store`, or `.mozilla`, and files named `.netrc`,
-  `.git-credentials`, `id_rsa`, or `id_ed25519`.
+  `.git-credentials`, `.npmrc`, `.pypirc`, `credentials.toml`, `id_rsa`, or
+  `id_ed25519`.
 - **Outside the target's own directory**, unless it is a system path such as
   `/usr`, `/etc`, `/lib`, or `/dev`.
 
