@@ -649,3 +649,33 @@ fn show_takes_the_command_of_a_run() {
         "{said}"
     );
 }
+
+#[test]
+fn a_read_only_path_through_a_denied_link_stays_read_only() {
+    if !bailey::backend::isolation::available() {
+        common::skip("needs user namespaces");
+        return;
+    }
+    let user = User::new("", &[]);
+    for place in ["elsewhere/kept", "work/real/kept"] {
+        fs::create_dir_all(user.path(place)).unwrap();
+    }
+    std::os::unix::fs::symlink("../elsewhere", user.path("work/out")).unwrap();
+    std::os::unix::fs::symlink("real", user.path("work/in")).unwrap();
+    for (kept, denied, place) in [
+        ("out/kept", "out", "elsewhere/kept"),
+        ("in/kept", "in", "work/real/kept"),
+        ("real/kept", "real", "work/real/kept"),
+        ("real", "real", "work/real/kept"),
+    ] {
+        let file = user.path(place).join("file");
+        let mut command = user.command(&["run", "--allow-write", ".", "--allow-write"]);
+        command.arg(user.path("elsewhere"));
+        command.args(["--read-only", kept, "--deny", denied, "/bin/sh", "-c"]);
+        command.args(["echo x > \"$1\"; echo ran", "sh"]).arg(&file);
+        let output = command.output().unwrap();
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.stdout, b"ran\n", "{kept} {denied}: {said}");
+        assert!(!file.exists(), "{kept} {denied}: {said}");
+    }
+}

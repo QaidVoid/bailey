@@ -329,17 +329,24 @@ pub(super) fn build_isolation_plan(
     // The remount happens inside the reconstructed root, so an island is named
     // where the target sees it. The host spelling travels with it, because the
     // question of whether the sandbox lost the path can only be asked there.
-    let mut read_only: Vec<ReadOnly> = policy
-        .read_only
-        .iter()
-        .map(|path| ReadOnly {
-            host: path.clone(),
-            visible: to_visible_path(policy, path),
-        })
-        .collect();
-    read_only.extend(unwritable_beneath_implicit(policy, world, implicit_write));
-    read_only.extend(metadata_read_only(policy));
-    read_only.retain(|entry| !denied(&entry.host));
+    //
+    // A denial covers the link that an entry may lead through, so the entry then
+    // goes where it really is, unless that is withheld as well.
+    let island = |path: &PathBuf| {
+        let host = match denied(path) {
+            true => path.canonicalize().ok().filter(|real| !denied(real))?,
+            false => path.clone(),
+        };
+        let visible = to_visible_path(policy, &host);
+        let covered = conceal.iter().any(|cover| visible.starts_with(&cover.path));
+        (!covered).then_some(ReadOnly { host, visible })
+    };
+    let islands = policy.read_only.iter().filter_map(island);
+    let grants = unwritable_beneath_implicit(policy, world, implicit_write)
+        .into_iter()
+        .chain(metadata_read_only(policy))
+        .filter(|entry| !denied(&entry.host));
+    let mut read_only: Vec<ReadOnly> = islands.chain(grants).collect();
     read_only.sort_by(|a, b| a.visible.cmp(&b.visible));
     read_only.dedup_by(|a, b| a.visible == b.visible);
     let writable = writable_beneath(policy, &read_only);
