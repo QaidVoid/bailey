@@ -18,6 +18,7 @@ use super::usage;
 use crate::backend::idmap::{GIVER, lend};
 use crate::workspace::automatic::Automatic;
 use crate::workspace::layer::shown;
+use crate::workspace::moment;
 use crate::workspace::open_directory;
 
 /// What the record of a live environment holds about its project.
@@ -58,6 +59,7 @@ pub(super) fn begin(environment: &Environment, record: &mut Record) -> anyhow::R
         return Ok(environment.write(record)?);
     }
     let _giving = lock_giving()?;
+    moment()?;
     let files = Automatic::of(&project_of(record)?);
     let project = &record.baseline.project;
     let mut foreign = match record.range {

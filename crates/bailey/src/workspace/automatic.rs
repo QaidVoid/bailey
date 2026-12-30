@@ -112,7 +112,8 @@ pub(crate) struct Automatic(BTreeMap<String, (String, Seen)>);
 type Seen = (u64, i64, i64);
 
 impl Automatic {
-    /// Those beneath `project` now.
+    /// Those beneath `project` now. A change right after another is seen only if a
+    /// [`moment`](super::moment) passed before this.
     pub(crate) fn of(project: &File) -> Self {
         let mut found = Self::default();
         found.search(project, Path::new(""));
@@ -313,6 +314,7 @@ mod tests {
     }
 
     fn now(project: &Path) -> Automatic {
+        crate::workspace::moment().unwrap();
         Automatic::of(&File::open(project).unwrap())
     }
 

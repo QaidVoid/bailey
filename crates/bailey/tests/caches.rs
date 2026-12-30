@@ -200,7 +200,9 @@ fn a_cache_needs_a_place_of_its_own() {
     let program = "cp /bin/true ~/.tool/program; ls ~/.tool; ~/.tool/program && echo ran";
     user.configure(&format!("{TOOL}[filesystem]\nread = [\"~/.tool\"]\n"));
     let said = user.run("one", program);
-    assert_eq!(said.stdout, "program\n", "{}", said.stderr);
+    let enforced = bailey::backend::probe::landlock_abi().is_some();
+    let ran = if enforced { "" } else { "ran\n" };
+    assert_eq!(said.stdout, format!("program\n{ran}"), "{}", said.stderr);
     user.configure(&format!("{TOOL}[filesystem]\nexecute = [\"~/.tool\"]\n"));
     let said = user.run("one", program).succeeded();
     assert_eq!(said.stdout, "program\nran\n", "{}", said.stderr);
