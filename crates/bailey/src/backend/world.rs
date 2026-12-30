@@ -8,9 +8,10 @@
 //! back.
 
 use std::collections::BTreeMap;
-use std::ffi::{CStr, OsStr, OsString};
-use std::os::unix::ffi::OsStrExt;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+
+use nix::unistd::{Uid, User};
 
 use crate::backend::report::RunReport;
 use crate::policy::Policy;
@@ -516,14 +517,8 @@ fn home_from(value: Option<&OsStr>) -> Option<PathBuf> {
 }
 
 fn passwd_home() -> Option<PathBuf> {
-    // SAFETY: getpwuid returns a pointer to storage owned by libc, read and
-    // copied here before anything else can call into it.
-    let entry = unsafe { libc::getpwuid(libc::geteuid()) };
-    if entry.is_null() || unsafe { (*entry).pw_dir }.is_null() {
-        return None;
-    }
-    let dir = unsafe { CStr::from_ptr((*entry).pw_dir) };
-    home_from(Some(OsStr::from_bytes(dir.to_bytes())))
+    let user = User::from_uid(Uid::effective()).ok()??;
+    home_from(Some(user.dir.as_os_str()))
 }
 
 /// Create a directory and its parents, readable only by its owner.

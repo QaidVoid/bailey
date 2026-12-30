@@ -15,6 +15,7 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+use nix::unistd::{Gid, Group, Uid, User};
 use sha2::{Digest, Sha256};
 
 use crate::workspace::store::state_dir;
@@ -447,29 +448,16 @@ fn exposure(meta: &fs::Metadata) -> Option<Rejected> {
 }
 
 fn owner(uid: u32) -> String {
-    // SAFETY: `getpwuid` returns a pointer to storage owned by libc, which is
-    // read and copied here before anything else can call into it.
-    unsafe {
-        let entry = libc::getpwuid(uid);
-        if entry.is_null() {
-            return format!("uid {uid}");
-        }
-        std::ffi::CStr::from_ptr((*entry).pw_name)
-            .to_string_lossy()
-            .into_owned()
+    match User::from_uid(Uid::from_raw(uid)) {
+        Ok(Some(user)) => user.name,
+        _ => format!("uid {uid}"),
     }
 }
 
 fn group(gid: u32) -> String {
-    // SAFETY: as `owner`, for the group database.
-    unsafe {
-        let entry = libc::getgrgid(gid);
-        if entry.is_null() {
-            return format!("gid {gid}");
-        }
-        std::ffi::CStr::from_ptr((*entry).gr_name)
-            .to_string_lossy()
-            .into_owned()
+    match Group::from_gid(Gid::from_raw(gid)) {
+        Ok(Some(group)) => group.name,
+        _ => format!("gid {gid}"),
     }
 }
 
@@ -508,6 +496,20 @@ mod tests {
         let path = dir.join("bailey.toml");
         fs::write(&path, text).unwrap();
         path
+    }
+
+    #[test]
+    fn names_are_looked_up_from_several_threads() {
+        let (user, name) = (owner(0), group(0));
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..200 {
+                        assert_eq!((owner(0), group(0)), (user.clone(), name.clone()));
+                    }
+                });
+            }
+        });
     }
 
     #[test]
