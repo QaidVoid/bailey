@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::RawPath;
 use super::commit::set_permissions;
+use super::ignored::Ignored;
 use super::layer::{
     ChangeSet, DIRECTORY_PERMISSIONS, Difference, Entry, Hidden, Kind, Refusal, entry, shown,
 };
@@ -25,12 +26,27 @@ pub(crate) struct Parts {
     pub except: Vec<PathBuf>,
     /// Where the layer's version is taken although the project changed too.
     pub theirs: Vec<PathBuf>,
+    /// Nothing of this either, unless `only` names it.
+    pub ignored: Ignored,
 }
 
 impl Parts {
+    /// Every change but the `ignored` ones.
+    pub(crate) fn without(ignored: Ignored) -> Self {
+        Self {
+            ignored,
+            ..Self::default()
+        }
+    }
+
     /// Whether every change is meant.
     pub(crate) fn is_everything(&self) -> bool {
-        self.only.is_empty() && self.except.is_empty()
+        !self.names_some() && self.ignored.paths.is_empty()
+    }
+
+    /// Whether the user said which changes are meant.
+    pub(crate) fn names_some(&self) -> bool {
+        !self.only.is_empty() || !self.except.is_empty()
     }
 
     /// Whether the layer's version of `path` was asked for.
@@ -38,9 +54,26 @@ impl Parts {
         at_or_beneath(path, &self.theirs)
     }
 
-    fn has(&self, path: &Path) -> bool {
+    /// Whether `path` is one of these.
+    pub(crate) fn has(&self, path: &Path) -> bool {
+        self.names(path) && !self.leaves_out(path) && !self.ignored.leading.contains(path)
+    }
+
+    /// Whether `path` would be one of these if it were not ignored.
+    pub(crate) fn leaves_out(&self, path: &Path) -> bool {
+        self.names(path) && self.ignored.covers(path) && !self.names_ignored(path)
+    }
+
+    fn names(&self, path: &Path) -> bool {
         (self.only.is_empty() || at_or_beneath(path, &self.only))
             && !at_or_beneath(path, &self.except)
+    }
+
+    /// Whether `only` names `path` or something above it that is ignored too.
+    fn names_ignored(&self, path: &Path) -> bool {
+        self.only
+            .iter()
+            .any(|named| path.starts_with(named) && self.ignored.covers(named))
     }
 }
 
@@ -104,6 +137,18 @@ impl ChangeSet {
         })
     }
 
+    /// These without what is `ignored`.
+    pub(crate) fn leaving_out(&self, ignored: &Ignored) -> Self {
+        let is_left =
+            |entry: &&Entry| ignored.covers(&entry.path) || ignored.leading.contains(&entry.path);
+        let entries = self.entries.iter().filter(|entry| !is_left(entry));
+        Self {
+            entries: entries.cloned().collect(),
+            written: self.written,
+            hidden: self.hidden.clone(),
+        }
+    }
+
     fn check(&self, parts: &Parts) -> Result<(), String> {
         let differing = || self.differing();
         for path in parts.only.iter().chain(&parts.except) {
@@ -158,6 +203,19 @@ impl ChangeSet {
         let mut settled = self.written_paths();
         settled.extend(unsupported.map(|entry| entry.path.clone()));
         settled
+    }
+
+    /// The paths of `parts` that only hide what the project has: those that are
+    /// the same there, and directories of the layer's own that stay for what is
+    /// ignored in them.
+    pub(crate) fn hiding_paths(&self, parts: &Parts) -> HashSet<PathBuf> {
+        let hiding = self.entries.iter().filter(|entry| {
+            let is_same = entry.difference.is_none() && parts.has(&entry.path);
+            let is_leading =
+                parts.names(&entry.path) && parts.ignored.leading.contains(&entry.path);
+            entry.refusal.is_none() && entry.removes() && (is_same || is_leading)
+        });
+        hiding.map(|entry| entry.path.clone()).collect()
     }
 
     /// Note `moment` for the entries at `paths`.

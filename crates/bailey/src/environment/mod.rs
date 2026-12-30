@@ -33,10 +33,11 @@ use crate::cli::live::{Kind, Listed};
 use crate::launch::root::refuse_root;
 use crate::policy::Policy;
 use crate::profiles;
+use crate::workspace::ignored::Ignored;
 use crate::workspace::layer::{ChangeSet, shown, size};
 use crate::workspace::part::{Moments, Parts};
 use crate::workspace::store::State;
-use crate::workspace::{self, Baseline, DeferredSignals, Host, RawPath, review, shrink};
+use crate::workspace::{self, Baseline, DeferredSignals, Host, RawPath, ignored, review, shrink};
 
 /// How many user namespaces may exist beneath an environment's guard. Its own
 /// spends one of them.
@@ -326,8 +327,9 @@ fn hold(name: &str) -> anyhow::Result<(Environment, File, Record)> {
 }
 
 /// Print what the environment called `name` would change in its project, with
-/// `program` as the `diff` to compare files with.
-pub(crate) fn diff(name: &str, program: &Path) -> anyhow::Result<()> {
+/// `program` as the `diff` to compare files with. What the project ignores is
+/// only counted unless it is `wanted`.
+pub(crate) fn diff(name: &str, program: &Path, wanted: bool) -> anyhow::Result<()> {
     let environment = Environment::find(name)?;
     let record = environment.read()?;
     if environment.is_dropped() {
@@ -336,9 +338,17 @@ pub(crate) fn diff(name: &str, program: &Path) -> anyhow::Result<()> {
     }
     lend(environment.borrowed(&record), &READER, || {
         let upper = usage::open_own(&environment.upper())?;
-        let changes = environment.pending(&record, &upper)?;
+        let pending = environment.pending(&record, &upper)?;
+        let parts = match wanted {
+            true => Parts::default(),
+            false => Parts::without(ignored(&record, &upper, &pending)),
+        };
+        let changes = pending.leaving_out(&parts.ignored);
         println!("{}: {}", shown(&record.baseline.project), changes.counts());
         print!("{}", changes.listing(LISTED));
+        if let Some(told) = ignored::told(&pending, &parts) {
+            println!("  left out: {told}; `--ignored` shows them");
+        }
         let project = review::open_project(&record.baseline)?;
         review::differences(&project, &changes, &upper, program)?;
         Ok(0)
@@ -351,8 +361,15 @@ pub(crate) fn project(name: &str) -> anyhow::Result<PathBuf> {
     Ok(Environment::find(name)?.read()?.baseline.project)
 }
 
+/// What of `changes` the project of `record` ignores.
+fn ignored(record: &Record, upper: &File, changes: &ChangeSet) -> Ignored {
+    let project = review::open_project(&record.baseline).ok();
+    Ignored::find(project.as_ref(), &record.baseline, upper, changes)
+}
+
 /// Write `parts` of the changes of the environment called `name` to its project.
-pub(crate) fn apply(name: &str, parts: &Parts) -> anyhow::Result<()> {
+/// What the project ignores stays in the layer unless it is `wanted` or named.
+pub(crate) fn apply(name: &str, mut parts: Parts, wanted: bool) -> anyhow::Result<()> {
     let (environment, _life, record) = hold(name)?;
     let _deferred = DeferredSignals::hold();
     let mut record = finish(&environment, record)?;
@@ -362,9 +379,25 @@ pub(crate) fn apply(name: &str, parts: &Parts) -> anyhow::Result<()> {
         let upper = usage::open_own(&environment.upper())?;
         let baseline = record.baseline.clone();
         let mut pending = environment.pending(&record, &upper)?;
-        let changes = workspace::select(&pending, parts)?;
+        if !wanted {
+            parts.ignored = ignored(&record, &upper, &pending);
+        }
+        let told = ignored::told(&pending, &parts);
+        let hiding = pending.hiding_paths(&parts);
+        if let Some(told) = &told
+            && !pending.differing().any(|entry| parts.has(&entry.path))
+        {
+            if !parts.only.is_empty() {
+                anyhow::bail!("nothing is selected but {told}; `--ignored` applies them");
+            }
+            eprintln!("bailey: nothing to apply but {told}; `--ignored` applies them");
+            record.apply = to_take_out(hiding);
+            environment.write(&record)?;
+            return Ok(0);
+        }
+        let changes = workspace::select(&pending, &parts)?;
         eprint!("{}", changes.automatic());
-        let chosen = (&changes, parts);
+        let chosen = (&changes, &parts);
         let begin = |begun, pending: &ChangeSet| {
             environment.write_moments(&Moments::of(pending))?;
             record.apply = begun;
@@ -378,27 +411,34 @@ pub(crate) fn apply(name: &str, parts: &Parts) -> anyhow::Result<()> {
             return Err(refused.explained());
         }
         environment.write_moments(&Moments::of(&pending))?;
-        let settled = changes.settled_paths();
-        let is_unchanged = settled.is_empty();
+        let mut settled = changes.settled_paths();
+        settled.extend(hiding);
+        let is_unchanged = settled.is_empty() && parts.is_everything();
         record.apply = to_take_out(settled);
         environment.write(&record)?;
         for entry in changes.refused() {
             eprintln!("bailey: left out: {entry}");
         }
-        let part = match parts.is_everything() {
-            true => "",
-            false => "a part of ",
+        let part = match parts.names_some() {
+            true => "a part of ",
+            false => "",
         };
         eprintln!(
             "bailey: applied {part}`{name}` to {}: {}",
             shown(&baseline.project),
             changes.written_counts()
         );
+        if let Some(told) = told {
+            eprintln!("bailey: left out: {told}; `--ignored` applies them");
+        }
         Ok(u64::from(is_unchanged))
     })?;
     let mut record = environment.read()?;
     if is_unchanged == 0 {
-        return settle(&environment, record).map(drop);
+        return match record.apply {
+            State::Kept => Ok(()),
+            _ => settle(&environment, record).map(drop),
+        };
     }
     lend(environment.borrowed(&record), &OWNER, || {
         environment.empty_layer(&mut record)?;
@@ -498,11 +538,14 @@ fn take_out(
     if left.differing().next().is_none() {
         return Ok(environment.empty_layer(record)?);
     }
-    eprintln!(
-        "bailey: still pending in `{}`: {}",
-        environment.name,
-        left.counts()
-    );
+    let left = left.leaving_out(&ignored(record, upper, &left));
+    if left.differing().next().is_some() {
+        eprintln!(
+            "bailey: still pending in `{}`: {}",
+            environment.name,
+            left.counts()
+        );
+    }
     Ok(environment.settled(record)?)
 }
 
@@ -603,10 +646,15 @@ pub(crate) fn remove(name: &str, force: bool) -> anyhow::Result<()> {
 
 fn remove_held(environment: Environment, record: &Record, force: bool) -> anyhow::Result<()> {
     let name = environment.name.clone();
+    let mut unasked = None;
     let changes = match environment.is_dropped() {
         true => Ok(ChangeSet::default()),
-        false => usage::open_own(&environment.upper())
-            .and_then(|upper| environment.pending(record, &upper)),
+        false => usage::open_own(&environment.upper()).and_then(|upper| {
+            let pending = environment.pending(record, &upper)?;
+            let parts = Parts::without(ignored(record, &upper, &pending));
+            unasked = ignored::told(&pending, &parts);
+            Ok(pending.leaving_out(&parts.ignored))
+        }),
     };
     let holds = match &changes {
         Ok(changes) if changes.differing().next().is_none() => None,
@@ -629,6 +677,9 @@ fn remove_held(environment: Environment, record: &Record, force: bool) -> anyhow
     eprintln!("bailey: removed `{name}`");
     if let Some(holds) = holds {
         eprintln!("bailey: it held {holds}");
+    }
+    if let Some(told) = unasked {
+        eprintln!("bailey: it held {told}");
     }
     Ok(())
 }

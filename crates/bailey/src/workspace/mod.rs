@@ -32,6 +32,7 @@ use store::{Layer, Record, State};
 
 mod automatic;
 mod commit;
+pub(crate) mod ignored;
 pub(crate) mod layer;
 mod live;
 pub(crate) mod part;

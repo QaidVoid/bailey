@@ -326,8 +326,8 @@ bailey env create [OPTIONS] [NAME]
 bailey env update [OPTIONS] [NAME]
 bailey env enter [--quiet] [NAME] [-- <COMMAND>...]
 bailey env list
-bailey env diff [NAME]
-bailey env apply [--except <PATH>] [--theirs <PATH>] [NAME] [-- <PATH>...]
+bailey env diff [--ignored] [NAME]
+bailey env apply [--ignored] [--except <PATH>] [--theirs <PATH>] [NAME] [-- <PATH>...]
 bailey env reset [--except <PATH>] [NAME] [-- <PATH>...]
 bailey env stop [NAME]
 bailey env remove [--force] <NAME>
@@ -346,7 +346,7 @@ which programs may build sandboxes of their own.
 | `apply` | Write the changes to the project. Refused, with nothing written, where a path it touches changed too |
 | `reset` | Drop the changes and keep the home |
 | `stop` | End every process in it |
-| `remove`, `rm` | Delete it with its home. Refused while it holds changes that were not applied, unless `--force` is given |
+| `remove`, `rm` | Delete it with its home. Refused while it holds changes that were not applied and are not ignored, unless `--force` is given |
 
 Without a name, `create` uses the name of the directory. The other commands use the
 environment of the current directory or of the nearest one above it, and fail with a
@@ -354,6 +354,10 @@ list if there are several. `remove` always needs a name.
 
 `apply` and `reset` take the paths and options of [`bailey changes`](#bailey-changes), and
 what is not selected stays pending.
+
+`diff` and `apply` leave out what the project's `.gitignore` files and `.git/info/exclude`
+ignore, and say how much that is. `--ignored` takes it along, and so does naming its path.
+`reset` drops it with the rest.
 
 `update`, `apply`, `reset` and `remove` need the environment stopped. A name holds
 letters, digits, dots, dashes and underscores.

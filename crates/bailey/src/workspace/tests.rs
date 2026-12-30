@@ -427,7 +427,7 @@ fn parts(only: &[&str], except: &[&str]) -> Parts {
     Parts {
         only: paths(only),
         except: paths(except),
-        theirs: Vec::new(),
+        ..Parts::default()
     }
 }
 
@@ -1304,4 +1304,243 @@ fn a_replaced_directory_left_aside_is_swept() {
     let project = open_project(&fixture.baseline).unwrap();
     commit::sweep(&project, &fixture.changes(&[]), "x");
     assert!(!aside.exists());
+}
+
+/// What of `changes` the rules of the fixture ignore.
+fn ignored_in(fixture: &Fixture, changes: &ChangeSet) -> ignored::Ignored {
+    let project = open_directory(&fixture.baseline.project).unwrap();
+    ignored::Ignored::find(Some(&project), &fixture.baseline, &fixture.files(), changes)
+}
+
+fn sorted(paths: &HashSet<PathBuf>) -> Vec<String> {
+    let mut paths: Vec<_> = paths
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
+    paths.sort();
+    paths
+}
+
+fn ignored_paths(fixture: &Fixture, changes: &ChangeSet) -> Vec<String> {
+    sorted(&ignored_in(fixture, changes).paths)
+}
+
+#[test]
+fn ignore_files_decide_from_the_nearest_directory() {
+    let fixture = Fixture::new(|project| {
+        fs::create_dir_all(project.join("sub")).unwrap();
+        fs::create_dir_all(project.join(".git/info")).unwrap();
+        fs::write(project.join(".gitignore"), "*.log\n/dist/\n!kept.tmp\n").unwrap();
+        fs::write(project.join("sub/.gitignore"), "!wanted.log\nout\n").unwrap();
+        fs::write(project.join(".git/info/exclude"), "*.tmp\n").unwrap();
+    });
+    for path in [
+        "a.log",
+        "a.tmp",
+        "dist/deep/x",
+        "kept.tmp",
+        "out",
+        "src/dist/x",
+        "sub/a.log",
+        "sub/out/x",
+        "sub/wanted.log",
+        ".git/a.log",
+    ] {
+        fixture.write(path, "agent");
+    }
+    let changes = fixture.changes(&[]);
+    assert_eq!(
+        ignored_paths(&fixture, &changes),
+        ["a.log", "a.tmp", "dist", "sub/a.log", "sub/out"]
+    );
+}
+
+#[test]
+fn ignore_files_of_the_layer_hide_those_of_the_project() {
+    let fixture = Fixture::new(|project| {
+        for dir in ["gone", "new"] {
+            fs::create_dir(project.join(dir)).unwrap();
+            fs::write(project.join(dir).join(".gitignore"), "x\n").unwrap();
+        }
+        fs::write(project.join(".gitignore"), "old\n").unwrap();
+    });
+    fixture.write(".gitignore", "made\n");
+    fixture.delete("gone/.gitignore");
+    for path in ["old", "made/x", "gone/x", "new/x"] {
+        fixture.write(path, "agent");
+    }
+    let changes = fixture.changes(&[]);
+    assert_eq!(ignored_paths(&fixture, &changes), ["made", "new/x"]);
+}
+
+#[test]
+fn an_ignore_file_that_cannot_be_trusted_ignores_nothing() {
+    let fixture = Fixture::new(|project| {
+        fs::write(project.join("rules"), "x\n").unwrap();
+    });
+    for dir in ["linked", "long", "broken"] {
+        fixture.write(&format!("{dir}/x"), "agent");
+    }
+    symlink("../rules", fixture.upper("linked/.gitignore")).unwrap();
+    fixture.write("long/.gitignore", &"x\n".repeat(200 * 1024));
+    fixture.write("broken/.gitignore", "a[\n\u{0}\nx\n");
+    let changes = fixture.changes(&[]);
+    assert_eq!(ignored_paths(&fixture, &changes), ["broken/x"]);
+}
+
+#[test]
+fn a_replaced_directory_takes_along_only_what_the_project_had_in_it() {
+    let fixture = Fixture::new(|project| {
+        fs::write(project.join(".gitignore"), "target/\n").unwrap();
+        for dir in ["one/target", "src/target", "two/target"] {
+            fs::create_dir_all(project.join(dir)).unwrap();
+            fs::write(project.join(dir).join("old"), "old").unwrap();
+        }
+    });
+    fixture.delete("one/target");
+    fixture.write("src/target/new", "agent");
+    fixture.write("src/target/deep/target/new", "agent");
+    fixture.write("src/lib/target/new", "agent");
+    fixture.write("two/target/new", "agent");
+    fixture.write("three/target/new", "agent");
+    let mut changes = fixture.changes(&[]);
+    replacing(&mut changes, "src");
+    replacing(&mut changes, "two/target");
+    fixture.compare(&mut changes);
+    assert_eq!(
+        ignored_paths(&fixture, &changes),
+        ["one/target", "src/lib/target", "three/target", "two/target"]
+    );
+    let ignored = ignored_in(&fixture, &changes);
+    assert_eq!(sorted(&ignored.leading), ["src/lib", "three"]);
+    let selected = changes.select(&Parts::without(ignored)).unwrap();
+    assert_eq!(
+        sorted(&selected.written_paths()),
+        [
+            "src",
+            "src/target",
+            "src/target/deep",
+            "src/target/deep/target",
+            "src/target/deep/target/new",
+            "src/target/new"
+        ]
+    );
+}
+
+#[test]
+fn a_directory_that_leads_to_ignored_paths_is_no_change() {
+    let fixture = Fixture::new(|project| {
+        fs::write(project.join(".gitignore"), "dist/\n").unwrap();
+        for dir in ["pkg", "web"] {
+            fs::create_dir(project.join(dir)).unwrap();
+        }
+    });
+    for path in [
+        "bin/web/dist/x",
+        "pkg/dist/x",
+        "web/dist/x",
+        "lib/dist/x",
+        "lib/a",
+    ] {
+        fixture.write(path, "agent");
+    }
+    fs::create_dir_all(fixture.upper("bare/empty")).unwrap();
+    mode(&fixture.project("pkg"), 0o700);
+    mode(&fixture.upper("web"), 0o700);
+    let changes = fixture.changes(&[]);
+    let ignored = ignored_in(&fixture, &changes);
+    assert_eq!(sorted(&ignored.leading), ["bin", "bin/web", "pkg"]);
+    let left = listed(&changes.leaving_out(&ignored));
+    let left: Vec<_> = left.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(left, ["bare", "bare/empty", "lib", "lib/a", "web"]);
+}
+
+#[test]
+fn what_is_the_same_in_the_project_only_hides_it() {
+    let fixture = Fixture::new(|project| {
+        fs::write(project.join(".gitignore"), "dist/\n").unwrap();
+        fs::create_dir(project.join("src")).unwrap();
+        fs::write(project.join("src/same"), "same").unwrap();
+    });
+    for (path, text) in [("src/same", "same"), ("src/new", "agent"), ("dist/x", "x")] {
+        fixture.write(path, text);
+    }
+    fixture.delete("gone");
+    let changes = fixture.changes(&[]);
+    let parts = Parts::without(ignored_in(&fixture, &changes));
+    assert_eq!(sorted(&changes.hiding_paths(&parts)), ["gone", "src/same"]);
+}
+
+#[test]
+fn rules_of_a_deleted_repository_are_gone() {
+    let fixture = Fixture::new(|project| {
+        fs::create_dir_all(project.join(".git/info")).unwrap();
+        fs::write(project.join(".git/info/exclude"), "foo\n").unwrap();
+    });
+    fixture.write("foo", "agent");
+    assert_eq!(ignored_paths(&fixture, &fixture.changes(&[])), ["foo"]);
+    fixture.delete(".git");
+    assert_eq!(ignored_paths(&fixture, &fixture.changes(&[])), [""; 0]);
+}
+
+#[test]
+fn braces_stand_for_themselves() {
+    let fixture = Fixture::new(|project| {
+        let rules = "*.{js,map}\n{app}\n[{x]y\n\\{z}\n[]{]w\n";
+        fs::write(project.join(".gitignore"), rules).unwrap();
+    });
+    for path in [
+        "m.js",
+        "m.{js,map}",
+        "app",
+        "{app}",
+        "{y",
+        "xy",
+        "{z}",
+        "{w",
+        "]w",
+    ] {
+        fixture.write(path, "agent");
+    }
+    assert_eq!(
+        ignored_paths(&fixture, &fixture.changes(&[])),
+        ["]w", "m.{js,map}", "xy", "{app}", "{w", "{y", "{z}"]
+    );
+}
+
+#[test]
+fn a_named_path_wins_over_the_rules() {
+    let fixture = Fixture::new(|project| {
+        fs::write(project.join(".gitignore"), "dist/\n").unwrap();
+    });
+    for path in ["a", "dist/x", "dist/y", "sub/b", "sub/dist/z"] {
+        fixture.write(path, "agent");
+    }
+    let changes = fixture.changes(&[]);
+    let ignored = ignored_in(&fixture, &changes);
+    let written = |only: &[&str], except: &[&str]| {
+        let parts = Parts {
+            ignored: ignored.clone(),
+            ..parts(only, except)
+        };
+        let selected = changes.select(&parts).unwrap();
+        let mut paths: Vec<_> = selected.written_paths().into_iter().collect();
+        paths.sort();
+        paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(written(&[], &[]), ["a", "sub", "sub/b"]);
+    assert_eq!(written(&["dist"], &[]), ["dist", "dist/x", "dist/y"]);
+    assert_eq!(written(&["dist/x"], &[]), ["dist", "dist/x"]);
+    assert_eq!(written(&["sub"], &[]), ["sub", "sub/b"]);
+    assert_eq!(
+        written(&["sub", "dist"], &["dist/y"]),
+        ["dist", "dist/x", "sub", "sub/b"]
+    );
+    assert_eq!(
+        ignored::told(&changes, &Parts::without(ignored.clone())).unwrap(),
+        "5 ignored paths, at dist/, sub/dist/"
+    );
 }

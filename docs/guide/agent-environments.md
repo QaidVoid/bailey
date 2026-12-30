@@ -101,12 +101,27 @@ to start instead, and names the rule:
 
 `bailey env diff` works at any time. `bailey env apply` needs the environment
 stopped. It checks everything first and writes nothing if you changed a path that
-the agent changed too. Afterwards the layer is empty, and the home is untouched.
+the agent changed too. Afterwards the layer holds nothing but ignored files, and the
+home is untouched.
 
 Only an edit that the agent did not see is a conflict. bailey notes for each path in which
 period, from a start of the environment to its stop, the agent first changed it. What you
 changed before that period is what the agent worked on, so your own commits between two
 sessions are no conflict.
+
+What the project's `.gitignore` files or its `.git/info/exclude` ignore stays in the
+environment, such as `node_modules` or `target`. The next session finds it there, and it does
+not reach the real project. `diff` and `apply` say how much they left out and where. To take
+it along, pass `--ignored` or name its path.
+
+The rules are those a session sees, so a `.gitignore` that the agent wrote counts too, and one
+in a directory above the project does not. bailey does not ask git, which makes a difference in
+three cases:
+
+- A file that is tracked although a rule ignores it is left out until you name it.
+- The project's rules also hold in a repository within it.
+- Where the agent deleted a directory and made it again, applying it deletes the ignored files
+  that the real one had, or replaces them with the agent's.
 
 Name paths after `--` to take a part, or leave some out. The rest stays pending:
 
@@ -130,7 +145,7 @@ written some of the changes to the project already, and a reset does not undo
 those.
 
 `bailey env remove` refuses while there are changes you did not apply. `--force` drops
-them.
+them. Ignored files do not count, and go away with the environment.
 
 ## Disk use
 

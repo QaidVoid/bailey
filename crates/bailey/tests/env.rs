@@ -1864,6 +1864,230 @@ fn a_part_of_the_changes_is_applied() {
 }
 
 #[test]
+fn what_the_project_ignores_stays_in_the_environment() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.enter(
+        "echo node_modules/ > .gitignore; mkdir -p node_modules/p sub/node_modules; \
+         echo p > node_modules/p/i; echo q > sub/node_modules/q; echo s > sub/s; echo agent > a",
+    )
+    .succeeded();
+    let differs = user.env(&["diff", "work"]).succeeded().stdout;
+    assert!(
+        differs.contains("3 added, 1 modified, 0 deleted"),
+        "{differs}"
+    );
+    assert!(differs.contains(".gitignore"), "{differs}");
+    assert!(!differs.contains("node_modules/p"), "{differs}");
+    let told = "left out: 5 ignored paths, at node_modules/, sub/node_modules/";
+    assert!(differs.contains(told), "{differs}");
+    let all = user.env(&["diff", "work", "--ignored"]).succeeded().stdout;
+    assert!(all.contains("node_modules/p/i"), "{all}");
+
+    let applied = user.env(&["apply", "work"]).succeeded().says(told);
+    assert!(
+        !applied.stderr.contains("still pending"),
+        "{}",
+        applied.stderr
+    );
+    assert_eq!(user.read("a"), "agent\n");
+    assert_eq!(user.read("sub/s"), "s\n");
+    assert!(!user.project("node_modules").exists());
+    assert!(!user.project("sub/node_modules").exists());
+    user.enter("cat node_modules/p/i sub/node_modules/q a")
+        .succeeded()
+        .prints("p\nq\nagent\n");
+
+    user.env(&["apply", "work"])
+        .succeeded()
+        .says("nothing to apply but 5 ignored paths");
+    user.write("a", "user\n");
+    user.enter("cat a; echo again >> a").prints("user\n");
+    user.env(&["apply", "work", "--", "node_modules/p"])
+        .succeeded()
+        .says("still pending in `work`: 0 added, 1 modified, 0 deleted");
+    assert_eq!(user.read("node_modules/p/i"), "p\n");
+    user.env(&["apply", "work", "--ignored"]).succeeded();
+    assert_eq!(user.read("sub/node_modules/q"), "q\n");
+    assert_eq!(user.read("a"), "user\nagain\n");
+}
+
+#[test]
+fn an_interrupted_apply_keeps_what_the_project_ignores() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.write(".gitignore", "out\n");
+    user.enter("mkdir out; echo o > out/o; echo agent > a; echo agent > b")
+        .succeeded();
+    user.write("a", "agent\n");
+    user.set_record(|record| {
+        record["apply"] = serde_json::json!({"partial": {"applied": ["a"], "failure": null}});
+    });
+    user.env(&["apply", "work"]).succeeded().says("interrupted");
+    assert_eq!(user.read("b"), "agent\n");
+    assert!(!user.project("out").exists());
+    user.enter("cat out/o").succeeded().prints("o\n");
+}
+
+#[test]
+fn an_environment_with_only_ignored_changes_is_removed() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.write(".gitignore", "out\n");
+    user.enter("mkdir out; echo o > out/o; echo agent > a")
+        .succeeded();
+    user.env(&["remove", "work"])
+        .exited(1)
+        .says("0 added, 1 modified, 0 deleted");
+    user.env(&["apply", "work"]).succeeded();
+    user.enter("mkdir -p tools/out; echo o > tools/out/o")
+        .succeeded();
+    user.env(&["remove", "work"])
+        .succeeded()
+        .says("it held 4 ignored paths, at out/, tools/out/");
+    assert!(!user.store("").exists());
+}
+
+#[test]
+fn what_leads_to_ignored_files_is_no_conflict() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.write(".gitignore", "dist/\n");
+    fs::create_dir(user.project("pkg")).unwrap();
+    user.write("pkg/s", "s\n");
+    user.enter("mkdir pkg/dist; echo x > pkg/dist/x; echo one > a")
+        .succeeded();
+    user.env(&["apply", "work"]).succeeded();
+    fs::remove_dir_all(user.project("pkg")).unwrap();
+    user.enter("echo two > a").succeeded();
+    user.env(&["apply", "work"]).succeeded();
+    assert_eq!(user.read("a"), "two\n");
+    assert!(!user.project("pkg").exists());
+}
+
+#[test]
+fn a_replaced_directory_leaves_new_ignored_files_behind() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.write(".gitignore", "dist/\n");
+    fs::create_dir(user.project("pkg")).unwrap();
+    user.write("pkg/old", "old\n");
+    user.enter("rm -r pkg; mkdir -p pkg/dist; echo x > pkg/dist/x; echo s > pkg/s")
+        .succeeded();
+    user.env(&["apply", "work"])
+        .succeeded()
+        .says("left out: 2 ignored paths, at pkg/dist/");
+    assert_eq!(user.read("pkg/s"), "s\n");
+    assert!(!user.project("pkg/old").exists() && !user.project("pkg/dist").exists());
+    user.write("pkg/later", "later\n");
+    user.enter("cat pkg/dist/x pkg/s pkg/later; test ! -e pkg/old")
+        .succeeded()
+        .prints("x\ns\nlater\n");
+}
+
+#[test]
+fn an_applied_environment_shows_later_edits_of_the_project() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.write(".gitignore", "dist/\n");
+    user.enter("mkdir dist; echo x > dist/x; echo b > b; echo c > c")
+        .succeeded();
+    user.env(&["apply", "work"]).succeeded();
+    user.write("b", "user\n");
+    user.write("c", "user\n");
+    user.enter("cat b c dist/x; echo a > a")
+        .succeeded()
+        .prints("user\nuser\nx\n");
+    user.env(&["apply", "work"])
+        .succeeded()
+        .says("nothing to apply but 2 ignored paths");
+    user.write("a", "user\n");
+    user.enter("cat a").succeeded().prints("user\n");
+}
+
+#[test]
+fn a_directory_made_for_ignored_files_shows_what_the_project_gets_there() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.write(".gitignore", "dist/\n");
+    fs::create_dir(user.project("tools")).unwrap();
+    user.write("tools/s", "s\n");
+    user.enter("rm -r tools; mkdir -p tools/web/dist new/dist; echo x > tools/web/dist/x; echo c > c; echo n > new/dist/n")
+        .succeeded();
+    fs::remove_dir_all(user.project("tools")).unwrap();
+    user.env(&["apply", "work"]).succeeded();
+    assert!(!user.project("tools").exists() && !user.project("new").exists());
+    for dir in ["tools", "new"] {
+        fs::create_dir(user.project(dir)).unwrap();
+        user.write(&format!("{dir}/later"), "later\n");
+    }
+    user.enter("cat tools/later new/later tools/web/dist/x new/dist/n; echo two > c")
+        .succeeded()
+        .prints("later\nlater\nx\nn\n");
+    user.env(&["apply", "work"])
+        .succeeded()
+        .says(": 0 added, 1 modified, 0 deleted");
+    user.env(&["apply", "work", "--", "tools/web/dist"])
+        .succeeded();
+    assert_eq!(user.read("tools/web/dist/x"), "x\n");
+    assert_eq!(user.read("tools/later"), "later\n");
+    let left = user.env(&["diff", "work"]).succeeded().stdout;
+    assert!(left.contains("0 added, 0 modified, 0 deleted"), "{left}");
+}
+
+#[test]
+fn packages_that_the_project_had_are_replaced_in_full() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.write(".gitignore", "node_modules/\ndist/\n");
+    fs::create_dir_all(user.project("pkg/node_modules/left")).unwrap();
+    user.enter(
+        "rm -r pkg; mkdir -p pkg/node_modules/right/dist; echo x > pkg/node_modules/right/dist/x",
+    )
+    .succeeded();
+    user.env(&["apply", "work"]).succeeded();
+    assert_eq!(user.read("pkg/node_modules/right/dist/x"), "x\n");
+    assert!(!user.project("pkg/node_modules/left").exists());
+}
+
+#[test]
+fn a_named_part_says_which_ignored_files_it_left_out() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.write(".gitignore", "dist/\n");
+    user.enter("mkdir -p sub/dist only/dist; echo 1 | tee sub/b sub/dist/x only/dist/x")
+        .succeeded();
+    user.env(&["apply", "work", "--", "sub"])
+        .succeeded()
+        .says("left out: 2 ignored paths, at sub/dist/; ");
+    assert_eq!(user.read("sub/b"), "1\n");
+    user.env(&["apply", "work", "--", "only"])
+        .exited(1)
+        .says("nothing is selected but 2 ignored paths, at only/dist/");
+    user.env(&["apply", "work", "--except", "sub/dist"])
+        .succeeded()
+        .says("nothing to apply but 2 ignored paths, at only/dist/");
+}
+
+#[test]
 fn a_conflict_is_left_for_later_or_settled() {
     if !environments() {
         return;

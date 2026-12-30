@@ -63,6 +63,8 @@ enum EnvCommand {
         /// The environment to look at, which may be running. Defaults to
         /// the one of the current directory.
         name: Option<String>,
+        #[command(flatten)]
+        ignored: IgnoredArg,
     },
     /// Write the project changes to the real directory, unless it changed too.
     Apply {
@@ -73,6 +75,8 @@ enum EnvCommand {
         parts: PartArgs,
         #[command(flatten)]
         theirs: TheirsArg,
+        #[command(flatten)]
+        ignored: IgnoredArg,
     },
     /// Drop the project changes and keep the home.
     Reset {
@@ -97,6 +101,14 @@ enum EnvCommand {
         #[arg(short, long)]
         force: bool,
     },
+}
+
+#[derive(Debug, clap::Args)]
+struct IgnoredArg {
+    /// Take along what the project's `.gitignore` files ignore. Without this, it
+    /// stays in the environment unless its path is named.
+    #[arg(long)]
+    ignored: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -146,15 +158,18 @@ pub(crate) fn cmd_env(args: EnvArgs) -> anyhow::Result<i32> {
             return environment::enter(&name, &command, quiet, !no_terminal);
         }
         EnvCommand::List => environment::list()?,
-        EnvCommand::Diff { name } => environment::diff(&named(name)?, &resolve_helper("diff")?)?,
+        EnvCommand::Diff { name, ignored } => {
+            environment::diff(&named(name)?, &resolve_helper("diff")?, ignored.ignored)?;
+        }
         EnvCommand::Apply {
             name,
             parts,
             theirs,
+            ignored,
         } => {
             let name = named(name)?;
             let parts = parts.within(&environment::project(&name)?, theirs.theirs)?;
-            environment::apply(&name, &parts)?;
+            environment::apply(&name, parts, ignored.ignored)?;
         }
         EnvCommand::Reset { name, parts } => {
             let name = named(name)?;

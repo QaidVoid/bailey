@@ -99,6 +99,7 @@ impl PartArgs {
             only: within(self.paths)?,
             except: within(self.except)?,
             theirs: within(theirs)?,
+            ..Parts::default()
         })
     }
 }
