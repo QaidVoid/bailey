@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.4.1](https://github.com/QaidVoid/bailey/compare/v0.4.0...v0.4.1) - 2026-12-30
+
+### 🐛 Bug Fixes
+
+- *(env)* Open a locked directory in the musl build - ([5139353](https://github.com/QaidVoid/bailey/commit/51393530f3cb562bdd570787c8b46708dca81fea))
+- *(isolation)* See relatime mounts in the musl build - ([1d511f8](https://github.com/QaidVoid/bailey/commit/1d511f8933b7942182ec0498b7e858436df64e49))
+- *(trust)* Look names up safely beside other threads - ([205f642](https://github.com/QaidVoid/bailey/commit/205f642a45401188a992172bcaf4808a292c6593))
+
+### 🧪 Testing
+
+- Do not depend on Docker or on how fast keys are typed - ([91f0939](https://github.com/QaidVoid/bailey/commit/91f0939936186e8f09c018630f63661e1b43a18f))
+- Do not fork beside a thread that holds a lock - ([f15d1a4](https://github.com/QaidVoid/bailey/commit/f15d1a49ee5f413ce6ae67738c4474551b39c98f))
+
 ## [0.4.0](https://github.com/QaidVoid/bailey/compare/v0.3.0...v0.4.0) - 2026-12-28
 
 ### ⛰️  Features

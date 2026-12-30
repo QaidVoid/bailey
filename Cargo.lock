@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "bailey"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "bailey-common",
@@ -188,7 +188,7 @@ dependencies = [
 
 [[package]]
 name = "bailey-broker"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bailey",
  "httparse",
