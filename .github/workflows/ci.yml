@@ -164,6 +164,8 @@ jobs:
       # seconds of a boot never reach the host, and the job log is the only
       # channel the guest's results travel by. Four vcpus match the four
       # test threads guest.sh pins.
+      # The build above is not incremental, since rust-cache turns that off. A
+      # guest that is not told so builds everything again, in its memory.
       # The matrix values travel by env, not by interpolation into the
       # script, so a kernels.json entry can only ever be data.
       - name: Boot ${{ matrix.kernel.version }} and run the suite
@@ -174,7 +176,7 @@ jobs:
         run: >-
           vng --network user --cpus 4 -m 8192 -r "$KERNEL_VERSION"
           --append "$KERNEL_APPEND" --
-          sh -c "sleep 3; ci/guest.sh $KERNEL_ID CARGO_HOME=$HOME/.cargo RUSTUP_HOME=$HOME/.rustup"
+          sh -c "sleep 3; ci/guest.sh $KERNEL_ID CARGO_HOME=$HOME/.cargo RUSTUP_HOME=$HOME/.rustup CARGO_INCREMENTAL=0"
 
   # The other shipped architecture, natively: the suite runs on arm's own
   # kernel rather than in a VM, since arm runners do not expose KVM and
