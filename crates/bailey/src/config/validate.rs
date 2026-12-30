@@ -1,11 +1,13 @@
 //! What a merged policy may not combine, checked once every layer has spoken.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use crate::backend::world::real_home;
 use crate::config::merge::Accumulator;
 use crate::config::values::beneath;
 use crate::config::{ConfigError, Resolved};
-use crate::policy::{Access, DeviceRule, Egress, FsRule, NetworkPolicy, Policy};
+use crate::policy::{Access, DeviceRule, Egress, FsRule, NetworkPolicy, Policy, SharedCache};
 
 pub(super) fn finalize(mut acc: Accumulator) -> Result<Resolved, ConfigError> {
     // The HTTP rule set is checked and assembled before the rest of the
@@ -151,6 +153,7 @@ pub(super) fn finalize(mut acc: Accumulator) -> Result<Resolved, ConfigError> {
             dns: acc.dns.map(|(dns, _)| dns).unwrap_or_default(),
         }
     };
+    let caches = place_caches(&acc.caches)?;
     let relocated = acc.relocated.clone();
     let filesystem = acc
         .filesystem
@@ -176,6 +179,7 @@ pub(super) fn finalize(mut acc: Accumulator) -> Result<Resolved, ConfigError> {
             resources: acc.resources,
             env: acc.env,
             home: acc.home,
+            caches,
             self_fuse: matches!(acc.self_fuse, Some((true, _))),
             fuse: acc.fuse,
             sockets: acc.sockets,
@@ -186,6 +190,32 @@ pub(super) fn finalize(mut acc: Accumulator) -> Result<Resolved, ConfigError> {
         hooks: acc.hooks,
         profiles: Vec::new(),
     })
+}
+
+/// The shared caches, unless one is outside the home or within another.
+fn place_caches(
+    named: &BTreeMap<String, (PathBuf, PathBuf)>,
+) -> Result<Vec<SharedCache>, ConfigError> {
+    let home = real_home();
+    for (name, (at, layer)) in named {
+        let invalid = |reason: String| ConfigError::Invalid {
+            path: layer.clone(),
+            reason: format!("the cache `{name}` at `{}` {reason}", at.display()),
+        };
+        let is_within = |home: &PathBuf| at.starts_with(home) && at != home;
+        if !home.as_ref().is_some_and(is_within) {
+            return Err(invalid("is not beneath your home".to_owned()));
+        }
+        let mut others = named.iter().filter(|(other, _)| *other != name);
+        if let Some((other, _)) = others.find(|(_, (above, _))| at.starts_with(above)) {
+            return Err(invalid(format!("is within the cache `{other}`")));
+        }
+    }
+    let caches = named.iter().map(|(name, (at, _))| SharedCache {
+        name: name.clone(),
+        at: at.clone(),
+    });
+    Ok(caches.collect())
 }
 
 /// Refuse network rules no mechanism can enforce.

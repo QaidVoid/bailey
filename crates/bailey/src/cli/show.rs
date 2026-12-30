@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use crate::backend::network;
 use crate::backend::world::{self, World};
+use crate::caches::beneath_home;
 use crate::cli::flags::{PolicyArgs, WorkspaceArgs};
 use crate::hooks::{self, Hooks};
 use crate::launch::Launch;
@@ -173,6 +174,14 @@ fn print_policy_to(out: &mut impl io::Write, policy: &Policy, hooks: &Hooks, tar
                 ""
             };
             writeln!(out, "  ---- {}{note}", path.display()).expect("writing the policy report");
+        }
+    }
+
+    if !policy.caches.is_empty() {
+        writeln!(out, "shared caches:").expect("writing the policy report");
+        for cache in &policy.caches {
+            writeln!(out, "  {} at {}", cache.name, beneath_home(&cache.at))
+                .expect("writing the policy report");
         }
     }
 
@@ -478,6 +487,7 @@ fn print_resources(out: &mut impl io::Write, policy: &Policy) {
         ("shm_size", bytes(limits.shm_bytes)),
         ("tmp_dir", dir.map(|dir| dir.display().to_string())),
         ("disk", bytes(disk)),
+        ("caches", bytes(limits.cache_bytes)),
     ];
     writeln!(out, "resources:").expect("writing the policy report");
     if set.iter().all(|(_, limit)| limit.is_none()) {

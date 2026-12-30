@@ -92,6 +92,9 @@ Take the default for an agent that works alone or for code you do not trust yet,
 
 Programs in `~/.local/bin` of its home are found by name.
 
+Downloads are its own too. To have several environments use the same, see
+[sharing caches](/guide/profiles#sharing-caches).
+
 Several sessions can be open at once. They share processes, files and network, so
 a server started in one is reachable from another. The environment starts with the
 first session and ends when its last process does. A server left in the background
@@ -206,6 +209,8 @@ The layer, the home and `/tmp` are on your disk, in `$XDG_STATE_HOME/bailey/envs
 default. The cap is soft: bailey measures at intervals, stops an environment that
 is over it, and refuses to start it again until you make room. `bailey env reset`
 frees the layer. `bailey env list` shows the last measurement.
+
+[Shared caches](/guide/profiles#sharing-caches) do not count. They have a cap of their own.
 
 The private `/dev/shm`, and a `/tmp` with a `tmp_size`, are in memory and do not count. Set
 `[resources] memory` beside `disk` to bound them.

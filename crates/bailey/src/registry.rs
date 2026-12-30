@@ -416,6 +416,15 @@ pub(crate) fn flock(file: &File, operation: i32) -> io::Result<()> {
     Ok(())
 }
 
+/// Apply `operation` to `file`, or return whether another holds it.
+pub(crate) fn try_flock(file: &File, operation: i32) -> io::Result<bool> {
+    match flock(file, operation | libc::LOCK_NB) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// Whether `path` still names the open `file`.
 pub(crate) fn names_inode(path: &Path, file: &File) -> io::Result<bool> {
     let held = file.metadata()?;

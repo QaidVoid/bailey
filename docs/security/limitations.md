@@ -384,6 +384,14 @@ store on a filesystem with a quota where the bound has to hold.
 Sessions of an environment can signal each other, trace each other where the host
 allows it, and share its home and its network. Use one environment for each agent you want to keep apart.
 
+### A shared cache joins the sandboxes that name it
+
+A program in one sandbox can change what is in a [shared cache](/guide/profiles#sharing-caches),
+and another sandbox that names it builds or runs that later. Tools check a download when it
+arrives and rarely after that. bailey checks nothing there. No cache is shared unless the policy
+names it, and two groups of projects stay apart if they use other names. The cap on their size
+is measured when a sandbox starts, so one that runs can go over it.
+
 ### Limits without a cgroup
 
 Where no cgroup is delegated, `memory` is not enforced, and `pids_max` holds as a

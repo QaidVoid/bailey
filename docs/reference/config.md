@@ -535,6 +535,7 @@ concurrent connections. See [desktop services and mounts](/guide/desktop).
 | `tmp_size` | string | Size of the private `/tmp`. Default 64MiB |
 | `shm_size` | string | Size of the private `/dev/shm`. Default 256MiB |
 | `disk` | string | The most a run may write to its [workspace overlay](#workspace). Default 1GiB. For an [environment](/guide/agent-environments), the most its storage may take before it is stopped, 20GiB by default |
+| `caches` | string | The most that all [shared caches](#caches) may take together before a run that names one is refused. Default 20GiB |
 
 Accepted size suffixes, case-insensitive: `b`, `k`/`kb` (1000), `kib` (1024),
 `m`/`mb`, `mib`, `g`/`gb`, `gib`, `t`/`tb`, `tib`.
@@ -676,6 +677,36 @@ home = "~/games/thegame/home"
 ```
 
 Granting your real home in `[filesystem]` turns the private home off entirely.
+
+## `[caches]`
+
+Caches that sandboxes share, each with the place in the home where it appears. A cache is a
+directory that bailey keeps in `$XDG_STATE_HOME/bailey/caches`, or
+`~/.local/state/bailey/caches`. Every run and environment that names it sees the same files
+and can write them. The bundled profile [`caches`](/guide/profiles#sharing-caches) names those
+of common tools.
+
+```toml
+[caches]
+uv = "~/.cache/uv"
+npm = false
+```
+
+The nearest layer that names a cache decides its place, and `false` drops it. A place outside
+your home, or within another cache, is an error.
+
+A cache covers what the private home has at that place. It stands in for a grant on that same
+path, so a program in it can run only where such a grant allows `execute`, or in an environment.
+
+A run is refused where the place lies within a granted directory, or where a grant, a
+`read_only` path, a socket or a FUSE mount lies beneath it, since another sandbox could remove
+what that is mounted on. Give the cache a place of its own then, and set the variable that tells
+its tool. A run is also refused where the policy grants your home, or with `--no-isolate`. An
+audit leaves the caches out.
+
+`[resources] caches` caps all of them together, at 20GiB by default. bailey measures them at
+most every ten minutes when a sandbox starts, and refuses one that names a cache while they are
+over the cap.
 
 ## `[hooks]`
 

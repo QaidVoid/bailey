@@ -23,6 +23,7 @@ macro_rules! tell {
 pub mod backend;
 /// The wire protocol between bailey and the `bailey-broker` helper.
 pub mod broker;
+pub(crate) mod caches;
 pub mod cli;
 pub mod config;
 pub mod embed;

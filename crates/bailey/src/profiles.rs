@@ -49,6 +49,9 @@ pub const MISE: &str = include_str!("profiles/mise.toml");
 /// Additive profile for a browser under automation.
 pub const BROWSER: &str = include_str!("profiles/browser.toml");
 
+/// Additive profile for download caches that several sandboxes share.
+pub const CACHES: &str = include_str!("profiles/caches.toml");
+
 /// A bundled profile with its name and description.
 pub struct Profile {
     /// The name used to select the profile.
@@ -123,6 +126,11 @@ pub const ALL: &[Profile] = &[
         name: "browser",
         description: "A browser that Playwright or Puppeteer controls; for `bailey env`",
         toml: BROWSER,
+    },
+    Profile {
+        name: "caches",
+        description: "Download caches shared by the projects that use this profile",
+        toml: CACHES,
     },
 ];
 
@@ -449,6 +457,18 @@ mod tests {
         match before {
             Some(home) => unsafe { std::env::set_var("HOME", home) },
             None => unsafe { std::env::remove_var("HOME") },
+        }
+    }
+
+    #[test]
+    fn only_the_profile_for_it_shares_caches() {
+        for profile in ALL {
+            let layer: toml::Table = profile.toml.parse().unwrap();
+            let shares = layer.contains_key("caches");
+            assert_eq!(shares, profile.name == "caches", "{}", profile.name);
+            if shares {
+                assert_eq!(layer.keys().collect::<Vec<_>>(), ["caches", "env"]);
+            }
         }
     }
 

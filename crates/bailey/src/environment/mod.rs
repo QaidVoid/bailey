@@ -254,6 +254,26 @@ pub(crate) fn name_here() -> anyhow::Result<String> {
     })
 }
 
+/// The environments that were started with the shared cache `name`, and whether
+/// each runs.
+pub(crate) fn using_cache(name: &str) -> anyhow::Result<Vec<(String, bool)>> {
+    let mut using = Vec::new();
+    for environment in Environment::all()? {
+        let Ok(record) = environment.read() else {
+            continue;
+        };
+        let caches = record
+            .launch
+            .iter()
+            .flat_map(|launch| &launch.policy.caches);
+        if caches.into_iter().any(|cache| cache.name == name) {
+            let runs = matches!(&record.run, Run::Running(holder) if holder.open().is_some());
+            using.push((environment.name, runs));
+        }
+    }
+    Ok(using)
+}
+
 /// The environments that run.
 pub(crate) fn running() -> anyhow::Result<Vec<Listed>> {
     let mut running = Vec::new();

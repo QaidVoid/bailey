@@ -1,0 +1,28 @@
+# Download caches that every sandbox with this profile shares.
+#
+# They are bailey's own and not those of your home. A sandbox can change what the
+# others find there, so use it for projects that you trust alike. To keep a group of
+# projects apart, write a profile with other names. A name with `false` drops one.
+#
+# A cache is the whole directory that holds the locks of its tool, so `cargo` shares
+# a login made inside as well. cargo and pnpm are told to use another place than the
+# usual one, where other profiles grant your programs. pnpm listens from version 11 on.
+#
+# Playwright deletes browsers whose project it cannot see, which in a sandbox is every
+# other project's.
+
+[caches]
+cargo = "~/.cache/cargo"
+npm = "~/.npm"
+bun = "~/.bun/install/cache"
+pnpm = "~/.cache/pnpm"
+uv = "~/.cache/uv"
+pip = "~/.cache/pip"
+go = "~/go/pkg/mod"
+playwright = "~/.cache/ms-playwright"
+puppeteer = "~/.cache/puppeteer"
+
+[env.set]
+CARGO_HOME = "~/.cache/cargo"
+pnpm_config_store_dir = "~/.cache/pnpm/store"
+PLAYWRIGHT_SKIP_BROWSER_GC = "1"

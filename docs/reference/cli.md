@@ -319,6 +319,20 @@ can be shown, compared and discarded, and it cannot be committed. One listed as
 `interrupted` was [on the disk](/guide/workspace#a-layer-on-the-disk) when its bailey was
 killed, and is settled like any other.
 
+## `bailey cache`
+
+```
+bailey cache list
+bailey cache clear [NAME]
+```
+
+Works on the [shared caches](/guide/profiles#sharing-caches).
+
+| Command | Description |
+| --- | --- |
+| `list` | List each with its size, and the environments that were last started with it |
+| `clear` | Delete all that one holds, or that every one holds without a name. One that a running sandbox uses is left as it is, and the command names that sandbox and fails |
+
 ## `bailey env`
 
 ```

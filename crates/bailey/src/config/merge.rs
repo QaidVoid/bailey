@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use crate::config::read::{Layer, RawCredential, RawHttpRule, RawNetwork, RawSocket};
+use crate::config::read::{Layer, RawCache, RawCredential, RawHttpRule, RawNetwork, RawSocket};
 use crate::config::validate::finalize;
 use crate::config::values::{
     each_version, expand_connect_entry, expand_value, is_token, parse_access, parse_broker,
@@ -16,6 +16,7 @@ use crate::policy::{
     Access, DenyRule, EgressRule, EnvPolicy, FuseMount, PortForward, ResourceLimits, SocketRelay,
     Workspace,
 };
+use crate::registry::check_name;
 
 #[derive(Default)]
 pub(super) struct Accumulator {
@@ -53,6 +54,8 @@ pub(super) struct Accumulator {
     pub(super) hooks: Hooks,
     pub(super) env: EnvPolicy,
     pub(super) home: Option<PathBuf>,
+    /// The place of each shared cache, with the layer that set it.
+    pub(super) caches: BTreeMap<String, (PathBuf, PathBuf)>,
     pub(super) fuse: Vec<FuseMount>,
     /// The self-serve FUSE switch, with the path of the layer that set it,
     /// so a conflicting policy can name where the switch came from.
@@ -181,6 +184,7 @@ fn apply_layer(acc: &mut Accumulator, layer: &Layer) -> Result<(), ConfigError> 
         acc.sockets.clear();
         // A port forward is the same kind of promise, made about a TCP port.
         acc.forwards.clear();
+        acc.caches.clear();
         acc.publish_ports.clear();
         // A broker is the same kind of promise made about the whole egress
         // path: a run held to one inherits it silently unless the reset
@@ -412,6 +416,9 @@ fn apply_layer(acc: &mut Accumulator, layer: &Layer) -> Result<(), ConfigError> 
             acc.resources.disk_bytes = Some(bytes);
             acc.workspace.disk_source = Some(layer.path.display().to_string());
         }
+        if let Some(size) = &resources.caches {
+            acc.resources.cache_bytes = Some(size_value(size, &layer.path)?);
+        }
     }
 
     if let Some(overlay) = &layer.raw.workspace.overlay {
@@ -468,6 +475,28 @@ fn apply_layer(acc: &mut Accumulator, layer: &Layer) -> Result<(), ConfigError> 
         && let Some(path) = resolve_path(home, &layer.base)
     {
         acc.home = Some(path);
+    }
+
+    for (name, cache) in &layer.raw.caches {
+        let invalid = |reason: String| ConfigError::Invalid {
+            path: layer.path.clone(),
+            reason: format!("the cache `{name}`: {reason}"),
+        };
+        check_name(name).map_err(invalid)?;
+        match cache {
+            RawCache::Named(false) => {
+                acc.caches.remove(name);
+            }
+            RawCache::Named(true) => {
+                return Err(invalid(
+                    "give the path where it appears, or `false` to drop it".to_owned(),
+                ));
+            }
+            RawCache::At(place) => {
+                let at = resolve_named_path(place, &layer.base).map_err(invalid)?;
+                acc.caches.insert(name.clone(), (at, layer.path.clone()));
+            }
+        }
     }
 
     if let Some(hooks) = &layer.raw.hooks {

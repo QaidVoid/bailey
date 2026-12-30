@@ -51,6 +51,9 @@ pub(super) struct RawLayer {
     pub(super) hooks: Option<RawHooks>,
     pub(super) env: Option<RawEnv>,
     pub(super) home: Option<String>,
+    /// The shared caches, each with its place or `false` to drop it.
+    #[serde(default)]
+    pub(super) caches: BTreeMap<String, RawCache>,
     #[serde(default)]
     pub(super) fuse: Vec<RawFuse>,
     /// The self-serve FUSE switch. A top-level key, since [[fuse]] owns the
@@ -70,6 +73,14 @@ pub(super) struct RawLayer {
     #[serde(default)]
     #[allow(dead_code)]
     applies_to: Vec<String>,
+}
+
+/// An entry of the `[caches]` table.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub(super) enum RawCache {
+    Named(bool),
+    At(String),
 }
 
 /// The `[http]` table: interception, rules, credential bindings and the audit
@@ -272,6 +283,7 @@ pub(super) struct RawResources {
     pub(super) shm_size: Option<String>,
     pub(super) tmp_dir: Option<String>,
     pub(super) disk: Option<String>,
+    pub(super) caches: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

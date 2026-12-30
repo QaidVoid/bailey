@@ -489,6 +489,8 @@ pub struct ResourceLimits {
     pub tmp_dir: Option<std::path::PathBuf>,
     /// The most a run may write into its workspace overlay, in bytes.
     pub disk_bytes: Option<u64>,
+    /// The most that all shared caches may take together, in bytes.
+    pub cache_bytes: Option<u64>,
 }
 
 /// What becomes of a workspace's changes once the run is over.
@@ -1010,6 +1012,15 @@ pub struct PortForward {
     pub host_port: u16,
 }
 
+/// A cache that bailey keeps, which every sandbox that names it shares.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SharedCache {
+    /// What it is called. Sandboxes that give the same name share one directory.
+    pub name: String,
+    /// Where the target sees it, beneath its home.
+    pub at: PathBuf,
+}
+
 /// A fully resolved, deny-by-default sandbox policy.
 ///
 /// Any access not explicitly granted here is denied. This is the single value
@@ -1043,6 +1054,9 @@ pub struct Policy {
     /// Host directory to use as the target's private home, overriding the
     /// derived one.
     pub home: Option<PathBuf>,
+    /// The caches it shares with other sandboxes, sorted by name.
+    #[serde(default)]
+    pub caches: Vec<SharedCache>,
     /// Whether the target may mount and unmount its own filesystems.
     ///
     /// Keeps `CAP_SYS_ADMIN` in the run's user namespace and allows the mount

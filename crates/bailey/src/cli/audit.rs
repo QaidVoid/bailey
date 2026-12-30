@@ -74,6 +74,10 @@ pub(crate) fn cmd_audit(args: AuditArgs) -> anyhow::Result<i32> {
         );
     }
     launch.report_rejected();
+    if !launch.policy.caches.is_empty() {
+        launch.policy.caches.clear();
+        eprintln!("bailey: the shared caches are left out, since an audit has no isolation");
+    }
 
     // The target listens on the host itself here, so what a run would publish
     // is a port it means to bind.

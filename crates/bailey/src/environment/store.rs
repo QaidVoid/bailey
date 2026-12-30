@@ -19,7 +19,7 @@ use crate::backend::random_suffix;
 use crate::cli::flags::{GRANTS, NetworkArgs, PolicyArgs};
 use crate::hooks::Hooks;
 use crate::policy::Policy;
-use crate::registry::{self, Process, check_name, flock, names_inode};
+use crate::registry::{self, Process, check_name, flock, names_inode, try_flock};
 use crate::workspace::layer::ChangeSet;
 use crate::workspace::part::Moments;
 use crate::workspace::store::{State, make_private, state_dir, sync_directory};
@@ -676,15 +676,6 @@ pub(super) enum Lock {
     Entry,
     /// Held while the environment is being started.
     Start,
-}
-
-/// Apply `operation` to `file`, or return whether another holds it.
-pub(super) fn try_flock(file: &File, operation: i32) -> io::Result<bool> {
-    match flock(file, operation | libc::LOCK_NB) {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
-        Err(error) => Err(error),
-    }
 }
 
 /// Seconds since the Unix epoch, as a record keeps them.

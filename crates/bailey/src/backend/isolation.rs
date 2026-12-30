@@ -123,6 +123,8 @@ pub struct IsolationPlan {
     /// The private home: where it lives on the host, and where it appears
     /// inside.
     pub home: Option<(PathBuf, PathBuf)>,
+    /// Directories to show beneath the home, writable, each with its place.
+    pub caches: Vec<(PathBuf, PathBuf)>,
     /// Whether to give the target a private `/tmp`.
     pub private_tmp: bool,
     /// Size of the private `/tmp`, in bytes, when it is a tmpfs.
@@ -813,6 +815,16 @@ fn setup_root(plan: &IsolationPlan, handoff: RawFd) -> io::Result<()> {
             None::<&str>,
         )
         .map_err(errno)?;
+    }
+
+    for (source, at) in &plan.caches {
+        let relative = at.strip_prefix("/").unwrap_or(at);
+        make_beneath(&new_root, relative, true)
+            .and_then(|(_, target)| bind_writable(open_directory(source)?.as_fd(), target.as_fd()))
+            .map_err(|error| {
+                let at = at.display();
+                io::Error::new(error.kind(), format!("the shared cache at `{at}`: {error}"))
+            })?;
     }
 
     if !plan.run_files.is_empty() {

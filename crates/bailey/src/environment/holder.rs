@@ -18,11 +18,11 @@ use nix::sys::signal::SigmaskHow::SIG_BLOCK;
 use nix::sys::signal::{SigSet, Signal};
 
 use super::mapping;
-use super::store::try_flock;
 use crate::backend::enforce::{drop_capabilities, environment_seccomp_program, send_setup_error};
 use crate::backend::idmap::{Ids, Range};
 use crate::backend::isolation;
 use crate::backend::privileges::Capability;
+use crate::registry::try_flock;
 
 /// The argument that makes bailey the holder of an environment.
 const ARGUMENT: &str = "--hold-environment";

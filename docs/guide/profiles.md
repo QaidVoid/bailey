@@ -141,7 +141,7 @@ bailey run --profile project --profile rust cargo build --offline
 bailey env create --profile ai-agent --profile rust --profile node
 ```
 
-Caches and logins are not shared. A build fills a cache in the
+Caches and logins are not shared unless you [say so](#sharing-caches). A build fills a cache in the
 [private home](/guide/environment), and files that can hold a token, such as `.npmrc`,
 `.pypirc` and `~/.cargo/credentials.toml`, are not granted. That includes a global
 `npmrc` or `pip.conf` that is kept with an installed version, which needs the isolation
@@ -151,6 +151,41 @@ itself goes to `~/.local/bin` of the private home, which an
 
 A tool in another place takes a grant and an entry in
 [`path`](/reference/config#env).
+
+## Sharing caches
+
+Every project downloads its own copy of what it needs. With the profile `caches` the
+projects that use it share one:
+
+```sh
+bailey env create --profile ai-agent --profile rust --profile caches
+```
+
+It covers cargo, npm, pnpm from version 11, Bun, uv, pip, Go modules, and the browsers of Playwright and
+Puppeteer. The caches are bailey's own. Yours are neither used nor changed.
+
+::: warning A shared cache joins the projects that use it
+A program in one of them can replace a download that another one builds or runs later, and
+the tools do not notice. cargo, for example, compares the checksum of a crate when it
+downloads it and not when it unpacks it. Share caches among projects that you trust alike.
+:::
+
+The name of a cache is the group. To keep some projects apart, give them a
+[profile of their own](#writing-your-own) instead. Start from `bailey profile show caches`
+and change the names:
+
+```toml
+[caches]
+cargo-work = "~/.cache/cargo"
+npm-work = "~/.npm"
+```
+
+A cache is the whole directory that holds the locks of its tool. For cargo that is
+`CARGO_HOME`, which the profile sets to `~/.cache/cargo`, so a `cargo login` made inside is
+shared as well.
+
+`bailey cache list` shows what each takes, and `bailey cache clear` empties one or all. The
+[config reference](/reference/config#caches) describes the table and the cap.
 
 ## Combining profiles
 

@@ -5,6 +5,7 @@
 //! `show`, `profile`, and `trust` subcommands.
 
 pub(crate) mod audit;
+pub(crate) mod cache;
 pub(crate) mod changes;
 pub(crate) mod doctor;
 pub(crate) mod env;
@@ -28,6 +29,7 @@ use clap::{Parser, Subcommand};
 use nix::sys::signal::Signal;
 
 use crate::cli::audit::{AuditArgs, cmd_audit};
+use crate::cli::cache::{CacheArgs, cmd_cache};
 use crate::cli::changes::{ChangesArgs, cmd_changes};
 use crate::cli::doctor::cmd_doctor;
 use crate::cli::env::{EnvArgs, cmd_env};
@@ -78,6 +80,8 @@ pub(crate) enum Command {
     /// Give coding agents environments that persist, in which they can run
     /// sandboxes of their own.
     Env(EnvArgs),
+    /// List or clear the download caches that sandboxes share.
+    Cache(CacheArgs),
     /// Resolve and print the effective policy for a target.
     Show(ShowArgs),
     /// Inspect bundled profiles and generate profiles from audit traces.
@@ -188,6 +192,7 @@ fn dispatch(command: Command) -> anyhow::Result<i32> {
         Command::Ps { json } => cmd_ps(json),
         Command::Kill { name, signal } => cmd_kill(&name, signal),
         Command::Changes(args) => cmd_changes(args),
+        Command::Cache(args) => cmd_cache(args),
         Command::Env(args) => cmd_env(args),
         Command::Show(args) => cmd_show(args),
         Command::Profile(args) => cmd_profile(args),

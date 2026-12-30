@@ -477,6 +477,7 @@ pub(super) fn build_isolation_plan(
             .home_host
             .as_ref()
             .map(|host| (host.clone(), world.home_inside.clone())),
+        caches: Vec::new(),
         private_tmp: world.private_tmp,
         tmp_bytes: policy.resources.tmp_bytes.unwrap_or(DEFAULT_TMP_BYTES),
         tmp_dir: policy.resources.tmp_dir.clone(),

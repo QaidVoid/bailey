@@ -318,7 +318,8 @@ impl EnforceBackend {
             }
         }
 
-        let (policy, fuse) = prepare::mount_fuse(policy, &self.mounted, isolated, &mut report)?;
+        let (mut policy, fuse) = prepare::mount_fuse(policy, &self.mounted, isolated, &mut report)?;
+        let caches = prepare::hold_caches(&mut policy, &world, isolated, nested, &mut report)?;
         let (policy, relays) = prepare::serve_relays(policy, isolated, &mut report)?;
         let forwards = prepare::forwards(&policy, mode)?;
 
@@ -346,6 +347,7 @@ impl EnforceBackend {
         let mut landlock =
             LandlockPlan::build(&policy, isolated, mode != NetworkMode::LandlockOnly);
         landlock.add_world_grants(&world);
+        landlock.add_cache_grants(&caches);
         if !isolated {
             report_unplaced_grants(&policy, &mut report);
         }
@@ -381,6 +383,10 @@ impl EnforceBackend {
                         .map_err(BackendError::Command)?;
                 }
             }
+            let shown = caches
+                .iter()
+                .map(|cache| (cache.files.clone(), cache.at.clone()));
+            plan.caches = shown.collect();
             staging.dirs.push(plan.staging.clone());
             if let Some(dir) = &plan.tmp_dir {
                 std::fs::create_dir_all(dir).map_err(BackendError::Io)?;
@@ -486,6 +492,7 @@ impl EnforceBackend {
                 .chain(opening.iter().flat_map(Opening::kept))
                 .chain(session.as_ref().and_then(workspace::Session::lock))
                 .chain(announce.as_ref().map(|(fd, _)| *fd))
+                .chain(caches.iter().map(|cache| cache.lock.as_raw_fd()))
                 .collect(),
             forwards: announce,
         };

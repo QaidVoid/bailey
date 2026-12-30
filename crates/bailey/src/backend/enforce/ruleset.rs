@@ -12,6 +12,7 @@ use landlock::{
 use crate::backend::enforce::broker::landlock_abi_of;
 use crate::backend::report::RunReport;
 use crate::backend::world::World;
+use crate::caches::Shown;
 use crate::policy::{self, Egress, Policy};
 use crate::workspace::tree::open_path;
 
@@ -124,6 +125,16 @@ impl LandlockPlan {
             connect_ports,
             bind_ports: policy.network.bind_ports.clone(),
         }
+    }
+
+    /// Grant at each shared cache what the policy grants at its place. The home
+    /// around it can be read and written already.
+    pub(super) fn add_cache_grants(&mut self, caches: &[Shown]) {
+        let granted = caches.iter().filter_map(|cache| {
+            let bits = fs_access_bits(cache.access)?;
+            Some((cache.at.clone(), bits))
+        });
+        self.filesystem.extend(granted);
     }
 
     /// Grant the writable areas the sandbox itself provides.

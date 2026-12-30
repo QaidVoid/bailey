@@ -944,6 +944,7 @@ fn needs_isolation(policy: &Policy) -> Option<&'static str> {
             "mounts of the target's own",
         ),
         (!policy.sockets.is_empty(), "socket relays"),
+        (!policy.caches.is_empty(), "shared caches"),
         (
             !policy.forwards.is_empty()
                 || !network.publish_ports.is_empty()

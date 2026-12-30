@@ -37,7 +37,7 @@ pub(crate) fn measure(dirs: &[&Path]) -> io::Result<u64> {
 
 /// Whether something in `dirs` may belong to another user than this one, or
 /// cannot be looked at.
-pub(super) fn has_others(dirs: &[&Path]) -> bool {
+pub(crate) fn has_others(dirs: &[&Path]) -> bool {
     let own = unsafe { libc::geteuid() };
     let foreign =
         |meta: &fs::Metadata| meta.uid() != own || (meta.is_dir() && meta.mode() & 0o500 != 0o500);
@@ -169,7 +169,7 @@ fn unlink(dir: &File, name: &OsStr, flags: libc::c_int) -> io::Result<()> {
 /// Open the directory of the user's own at `dir`, letting them in first if its
 /// mode keeps them out: an agent may change the modes of the project's root and
 /// of its home.
-pub(super) fn open_own(dir: &Path) -> io::Result<File> {
+pub(crate) fn open_own(dir: &Path) -> io::Result<File> {
     let_in(open_path(dir, OWN)?, 0o500)
 }
 

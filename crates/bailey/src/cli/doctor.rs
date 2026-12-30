@@ -93,6 +93,12 @@ pub(crate) fn cmd_doctor() -> anyhow::Result<i32> {
         }
     }
 
+    let caches = crate::caches::all().unwrap_or_default();
+    if !caches.is_empty() {
+        let names: Vec<_> = caches.iter().map(|cache| cache.name.as_str()).collect();
+        println!("  shared caches: {}", names.join(", "));
+    }
+
     // The same decision a run makes from these facts, stated before anything
     // runs: automatic mode does one thing on this host and refuses another,
     // and a policy that names its mode outright is refused where the host

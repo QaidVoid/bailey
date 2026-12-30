@@ -1,15 +1,15 @@
 //! The steps a run takes before its fork, in the order it takes them.
 
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::backend::enforce::plan::{policy_with_fuse, policy_with_relays, to_host_path};
 use crate::backend::network::{self, NetworkMode};
 use crate::backend::report::RunReport;
 use crate::backend::world::{self, World};
 use crate::backend::{BackendError, Target, forward, fuse, isolation, relay};
-use crate::policy::{Egress, Policy, PortForward};
-use crate::{environment, workspace};
+use crate::policy::{Egress, FsRule, Policy, PortForward};
+use crate::{caches, environment, workspace};
 
 /// What a run can build on: the host, and any sandbox it is already inside.
 #[derive(Clone, Copy)]
@@ -111,6 +111,84 @@ pub(super) fn begin_session(
         ));
     }
     Ok(session)
+}
+
+/// Hold the shared caches of `policy`, and take out the grants on the same place,
+/// whose rights go to the cache.
+///
+/// Nothing else of the policy may be mounted in a cache. What it would be mounted
+/// on is a directory that the other sandboxes can delete, and it goes with that.
+pub(super) fn hold_caches(
+    policy: &mut Policy,
+    world: &World,
+    isolated: bool,
+    nested: bool,
+    report: &mut RunReport,
+) -> Result<Vec<caches::Shown>, BackendError> {
+    if policy.caches.is_empty() {
+        return Ok(Vec::new());
+    }
+    if nested && !isolated {
+        report.note("the shared caches are left out, since this run is inside a sandbox");
+        return Ok(Vec::new());
+    }
+    let refused = |reason: String| Err(BackendError::Command(reason));
+    if !isolated {
+        return refused(
+            "the policy names shared caches, which need namespace isolation to be placed; run \
+             without --no-isolate, or drop them from `[caches]`"
+                .into(),
+        );
+    }
+    if world.home_host.is_none() {
+        return refused(
+            "the policy grants your home, and a shared cache would cover a part of it; drop \
+             the grant, or the caches from `[caches]`"
+                .into(),
+        );
+    }
+    let is_same = |rule: &FsRule, at: &Path| rule.at.is_none() && rule.path == at;
+    let grants = policy.filesystem.iter();
+    let grants = grants.filter(|rule| rule.path.exists());
+    let sockets = policy.sockets.iter().map(|socket| &socket.at);
+    let placed: Vec<&PathBuf> = grants.map(FsRule::visible).chain(sockets).collect();
+    let read_only = policy.read_only.iter().filter(|path| path.exists());
+    let beneath: Vec<&PathBuf> = placed.iter().copied().chain(read_only).collect();
+    for cache in &policy.caches {
+        let at = &cache.at;
+        let is_replaced = policy.filesystem.iter().any(|rule| is_same(rule, at));
+        let above = placed.iter().find(|path| at.starts_with(path));
+        let above = above.filter(|path| **path != at || !is_replaced);
+        let within = beneath
+            .iter()
+            .find(|path| path.starts_with(at) && **path != at);
+        let (how, other) = match (above, within) {
+            (Some(path), _) => ("lies in", path),
+            (_, Some(path)) => ("holds", path),
+            _ => continue,
+        };
+        return refused(format!(
+            "the shared cache `{}` at `{}` {how} `{}`, which the policy places there as well; \
+             give the cache a place of its own, and set the variable that tells its tool",
+            cache.name,
+            at.display(),
+            other.display()
+        ));
+    }
+    let mut held =
+        caches::hold(policy).map_err(|error| BackendError::Command(format!("{error:#}")))?;
+    for cache in &mut held {
+        for rule in policy
+            .filesystem
+            .extract_if(.., |rule| is_same(rule, &cache.at))
+        {
+            cache.access |= rule.access;
+        }
+    }
+    if let Some(shared) = caches::announcement(policy) {
+        report.detail(shared);
+    }
+    Ok(held)
 }
 
 /// Mount what the `[[fuse]]` entries name, as the caller and before any

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 
-use super::store::{Environment, Holder, Launch, Lock, Record, Run, try_flock};
+use super::store::{Environment, Holder, Launch, Lock, Record, Run};
 use super::{RECHECK, accept, engine, join, keep_only, live, owner, usage};
 use crate::backend::BackendError;
 use crate::backend::enforce::{
@@ -27,9 +27,11 @@ use crate::backend::network::NetworkMode;
 use crate::backend::pidfd::PidFd;
 use crate::backend::terminal::{Opening, Relay, Users};
 use crate::backend::world::{self, World};
+use crate::caches;
 use crate::launch::signals::{Signals, follow};
 use crate::launch::{Request, bare};
 use crate::policy::{Access, FsRule, Policy, ResourceLimits};
+use crate::registry::try_flock;
 use crate::workspace;
 use crate::workspace::layer::size;
 
@@ -334,6 +336,9 @@ fn announce(environment: &Environment, record: &Record, holder: &Holder) {
         }
         false => "",
     };
+    let shared = record.launch.as_ref();
+    let shared = shared.and_then(|launch| caches::announcement(&launch.policy));
+    let shared = shared.map_or(String::new(), |shared| format!("bailey: {shared}\n"));
     let used = record.usage.map_or(0, |usage| usage.bytes);
     let _ = writeln!(
         io::stderr(),
@@ -343,7 +348,7 @@ fn announce(environment: &Environment, record: &Record, holder: &Holder) {
          bailey: network: {network}\n\
          bailey: not enforced here: execute rights, rules on ports to bind, read against write \
          on devices, and connecting to a socket in a granted directory\n\
-         {containers}{live}\
+         {containers}{live}{shared}\
          bailey: storage: {} of {} (a soft cap)",
         environment.name,
         workspace::layer::shown(&record.baseline.project),
