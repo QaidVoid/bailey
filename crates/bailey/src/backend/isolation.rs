@@ -10,7 +10,7 @@ use std::ffi::{CString, OsStr, OsString};
 use std::fs;
 use std::io::{self, Read};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::ffi::OsStringExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -19,7 +19,6 @@ use std::process::{Command, ExitStatus};
 
 use nix::mount::{MntFlags, MsFlags, mount, umount2};
 use nix::sched::{CloneFlags, unshare};
-use nix::sys::statvfs::statvfs;
 use nix::unistd::{chdir, pivot_root};
 
 use crate::backend::Target;
@@ -1197,7 +1196,7 @@ fn remount_read_only(new_root: &Path, paths: &[ReadOnly]) -> io::Result<()> {
             None::<&str>,
         )
         .map_err(errno)?;
-        let carried = statvfs(&target).map_err(errno)?.flags().bits();
+        let carried = mount_bits(&target)?;
         mount(
             None::<&str>,
             &target,
@@ -1214,12 +1213,27 @@ fn remount_read_only(new_root: &Path, paths: &[ReadOnly]) -> io::Result<()> {
     Ok(())
 }
 
+/// The flags that the kernel reports for the mount that holds `path`.
+///
+/// `nix` drops every flag that the headers of the target do not name, and
+/// those of musl do not name relatime.
+fn mount_bits(path: &Path) -> io::Result<libc::c_ulong> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` ends with a NUL and `stat` has room for the result.
+    if unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a successful call has filled `stat`.
+    Ok(unsafe { stat.assume_init() }.f_flag)
+}
+
 /// The flags of a mount that a remount inside a user namespace must repeat.
 ///
 /// A mount inherited from a more privileged namespace has nosuid, nodev,
 /// noexec and its atime mode locked, and a remount that leaves one out is
 /// refused with EPERM. A read grant beneath a `nosuid,nodev` /tmp failed every
-/// run that way. `bits` is what `statvfs` reports for the mount.
+/// run that way. `bits` is what [`mount_bits`] reports for the mount.
 fn locked_flags(bits: libc::c_ulong) -> MsFlags {
     // The kernel reports this on musl as well, but musl's headers do not name
     // it, and both shipped binaries are musl.
@@ -1352,15 +1366,12 @@ fn mount_ca_bundle(new_root: &Path, source: &Path, overlays: &[PathBuf]) -> io::
         // its flags from the host filesystem the bundle sits on, so the
         // remount repeats what `locked_flags` says the kernel refuses to see
         // dropped, exactly as `remount_read_only` does for its grants.
-        let carried = statvfs(&visible)
-            .map_err(|err| {
-                io::Error::other(format!(
-                    "reading the mount flags of the CA bundle at {}: {err}",
-                    path.display()
-                ))
-            })?
-            .flags()
-            .bits();
+        let carried = mount_bits(&visible).map_err(|err| {
+            io::Error::other(format!(
+                "reading the mount flags of the CA bundle at {}: {err}",
+                path.display()
+            ))
+        })?;
         mount(
             None::<&str>,
             &visible,
@@ -1868,6 +1879,21 @@ mod tests {
             }),
             0
         );
+    }
+
+    #[test]
+    fn the_atime_mode_of_every_mount_is_seen() {
+        let mounts = fs::read_to_string("/proc/self/mounts").unwrap();
+        let mut last = std::collections::HashMap::new();
+        for line in mounts.lines() {
+            let fields: Vec<&str> = line.split(' ').collect();
+            last.insert(fields[1], fields[3]);
+        }
+        for path in ["/", "/proc"] {
+            let relatime = last[path].split(',').any(|option| option == "relatime");
+            let flags = locked_flags(mount_bits(Path::new(path)).unwrap());
+            assert_eq!(flags.contains(MsFlags::MS_RELATIME), relatime, "{path}");
+        }
     }
 
     #[test]
