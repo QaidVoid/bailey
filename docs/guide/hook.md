@@ -42,8 +42,8 @@ So the hook tells you, and can start something confined for you. With
 | A config that changed since you accepted it | that it changed, and the command to accept it again |
 | None of them | nothing at all |
 
-An environment comes before a config in the same directory, because the changes made in
-it are held back until you apply them. Moving around within the project says nothing
+An environment comes before a config in the same directory, because you made it for that
+project. Moving around within the project says nothing
 more. A `bailey.toml` in your home itself is not a project's, and `bailey show` lists it
 with the others that apply.
 

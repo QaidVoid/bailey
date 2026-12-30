@@ -11,6 +11,7 @@ use std::time::Duration;
 use anyhow::Context;
 use serde::{Deserialize, Deserializer, Serialize};
 
+use super::live::Live;
 use super::{owner, usage};
 use crate::backend::idmap::{OWNER, Range, lend};
 use crate::backend::pidfd::PidFd;
@@ -59,6 +60,9 @@ pub(super) struct Record {
     /// When it was last started, as filesystems note the time.
     #[serde(default)]
     pub period: Option<(i64, i64)>,
+    /// What it left in the project it works on, when it is a live one.
+    #[serde(default)]
+    pub live: Live,
 }
 
 fn one_or_several<'de, D: Deserializer<'de>>(record: D) -> Result<Vec<String>, D::Error> {
@@ -86,6 +90,9 @@ pub(crate) struct Flags {
     /// Whether container engines are to work in it.
     #[serde(default)]
     pub containers: bool,
+    /// Whether the project is written itself, in place of a layer over it.
+    #[serde(default)]
+    pub live: bool,
 }
 
 /// A config file as it was when the user named it.
@@ -99,7 +106,7 @@ pub(crate) struct NamedConfig {
 }
 
 impl Flags {
-    pub(crate) fn of(args: PolicyArgs, containers: bool) -> anyhow::Result<Self> {
+    pub(crate) fn of(args: PolicyArgs, containers: bool, live: bool) -> anyhow::Result<Self> {
         let config = args.config.map(|path| {
             let text = fs::read_to_string(&path)
                 .with_context(|| format!("`{}` cannot be read", path.display()))?;
@@ -111,6 +118,7 @@ impl Flags {
             grants: args.quick_grants.layer()?,
             network: args.network,
             containers,
+            live,
         })
     }
 
@@ -296,6 +304,7 @@ impl Environment {
             launch: None,
             range: None,
             period: None,
+            live: Live::default(),
         })
     }
 
@@ -690,6 +699,20 @@ fn private_dir(path: &Path) -> io::Result<()> {
 /// The directory environments are in, whether or not it exists.
 pub(super) fn root() -> Option<PathBuf> {
     state_dir().map(|state| state.join("envs"))
+}
+
+/// Hold what every environment takes before it gives files of a project to the
+/// user, and before one starts that may leave such files.
+pub(super) fn lock_giving() -> io::Result<File> {
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(prepare()?.join(".giving"))?;
+    flock(&lock, libc::LOCK_EX)?;
+    Ok(lock)
 }
 
 fn prepare() -> io::Result<PathBuf> {

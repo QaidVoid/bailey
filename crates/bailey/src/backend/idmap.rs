@@ -31,6 +31,14 @@ pub(crate) struct Ids {
 }
 
 impl Ids {
+    /// Whether `id` is one of them.
+    pub(crate) fn has(self, id: u32) -> bool {
+        self.holds(Self {
+            first: id,
+            count: 1,
+        })
+    }
+
     fn holds(self, other: Self) -> bool {
         let end = |ids: Self| u64::from(ids.first) + u64::from(ids.count);
         self.first <= other.first && end(other) <= end(self)
@@ -154,6 +162,14 @@ pub(crate) const READER: [Capability; 1] = [Capability::DacReadSearch];
 
 /// What changing and deleting them takes.
 pub(crate) const OWNER: [Capability; 3] = [
+    Capability::DacOverride,
+    Capability::DacReadSearch,
+    Capability::Fowner,
+];
+
+/// What giving them to the user takes.
+pub(crate) const GIVER: [Capability; 4] = [
+    Capability::Chown,
     Capability::DacOverride,
     Capability::DacReadSearch,
     Capability::Fowner,

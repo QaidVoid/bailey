@@ -12,7 +12,7 @@ use std::io::Read;
 use std::net::{TcpListener, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -626,6 +626,32 @@ fn a_start_waits_for_whoever_holds_the_environment() {
     assert!(session.wait().unwrap().success());
 }
 
+/// Kill the processes that keep the environment whose first process is `holder`,
+/// once each is known to be the bailey under test.
+fn kill_keepers(holder: u32) {
+    let parent = |pid: u32| -> u32 {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let (_, fields) = stat.rsplit_once(')').unwrap();
+        fields.split_whitespace().nth(1).unwrap().parse().unwrap()
+    };
+    let is_bailey = |pid: u32| {
+        let text = fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+        text.starts_with(env!("CARGO_BIN_EXE_bailey").as_bytes())
+    };
+    let mut keepers = vec![parent(parent(holder))];
+    loop {
+        let keeper = keepers[0];
+        assert!(is_bailey(keeper), "{keeper} is not bailey");
+        if unsafe { libc::getsid(keeper as i32) } == keeper as i32 {
+            break;
+        }
+        keepers.insert(0, parent(keeper));
+    }
+    for keeper in keepers {
+        unsafe { libc::kill(keeper as i32, libc::SIGKILL) };
+    }
+}
+
 #[test]
 fn an_environment_without_its_owner_is_still_one() {
     if !environments() {
@@ -634,18 +660,7 @@ fn an_environment_without_its_owner_is_still_one() {
     let user = User::new();
     let session = user.stay();
     let holder = user.holder().unwrap();
-    let parent = |pid: u32| -> u32 {
-        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
-        let (_, fields) = stat.rsplit_once(')').unwrap();
-        fields.split_whitespace().nth(1).unwrap().parse().unwrap()
-    };
-    let mut keepers = vec![parent(parent(holder))];
-    while unsafe { libc::getsid(keepers[0] as i32) } != keepers[0] as i32 {
-        keepers.insert(0, parent(keepers[0]));
-    }
-    for keeper in keepers {
-        unsafe { libc::kill(keeper as i32, libc::SIGKILL) };
-    }
+    kill_keepers(holder);
     let second = user.stay();
     assert_eq!(user.holder(), Some(holder));
     session.leave();
@@ -978,6 +993,123 @@ end(child)
         .says("the project is closed to you")
         .prints("/\n");
     user.env(&["remove", "--force", "work"]).succeeded();
+}
+
+/// Has a container take over the project and leave a program there that runs as
+/// its user.
+const TAKE_OVER: &str = r#"
+def container():
+    os.mkdir("theirs", 0o700)
+    with open("theirs/file", "w") as file:
+        file.write("kept\n")
+    os.chown("theirs/file", 70, 70)
+    os.chmod("theirs/file", 0o4700)
+    os.chown("theirs", 70, 70)
+    os.chown("a", -1, 70)
+    os.chown(".", 70, 70)
+child = nested(1, container)
+print(mapped("newuidmap", child[0], 0, me, 1, 1, first, 1000))
+print(mapped("newgidmap", child[0], 0, group, 1, 1, groups, 1000))
+end(child)
+"#;
+
+#[test]
+fn files_of_containers_in_a_live_project_go_to_the_user() {
+    if !environments() || !containers() {
+        return;
+    }
+    let user = User::without_environment();
+    for dir in ["work", "work/proj"] {
+        fs::set_permissions(user.path(dir), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    user.env(&["create", "work", "--live", "--containers"])
+        .succeeded();
+    let own = fs::metadata(user.project("a")).unwrap();
+    let is_given = || {
+        let paths = ["", "a", "b", "theirs", "theirs/file"];
+        let owners = paths.map(|path| {
+            let meta = fs::symlink_metadata(user.project(path)).ok()?;
+            Some((meta.uid(), meta.gid()))
+        });
+        owners == [Some((own.uid(), own.gid())); 5]
+    };
+    let program = format!("{HELPERS}{ENGINE}{TAKE_OVER}");
+    user.python(&program).succeeded().prints("mapped\nmapped\n");
+    user.env(&["stop", "work"]);
+    assert!(is_given());
+    let file = user.project("theirs/file");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "kept\n");
+    assert_eq!(fs::metadata(&file).unwrap().mode() & 0o7777, 0o700);
+    fs::remove_dir_all(user.project("theirs")).unwrap();
+
+    let waits = format!("{program}import time; time.sleep(60)\n");
+    user.write("probe.py", &waits);
+    let mut session = user.session("exec python3 probe.py").spawn().unwrap();
+    wait_for("the container to take over the project", || {
+        fs::metadata(user.project("")).unwrap().uid() != own.uid()
+    });
+    let holder = user.holder().unwrap();
+    kill_keepers(holder);
+    session.kill().unwrap();
+    unsafe { libc::kill(holder as i32, libc::SIGKILL) };
+    session.wait().unwrap();
+    wait_for("the end of the environment", || {
+        user.listed().contains("it ended without the process")
+    });
+    assert!(!is_given());
+    let is_foreign = |path: &str| {
+        let meta = fs::symlink_metadata(user.project(path)).unwrap();
+        meta.uid() != own.uid()
+    };
+    let env = |name: &str, args: &[&str]| {
+        let mut command = user.command(&["env", "enter", name, "--quiet", "--"]);
+        Outcome::of(command.args(args).output().unwrap())
+    };
+    user.env(&["create", "other", "--live", "--containers"])
+        .succeeded();
+    let said = env("other", &["true"]);
+    assert_eq!(said.stderr, "");
+    assert!(!is_given(), "what was there before is left");
+    user.env(&["stop", "work"]);
+    assert!(is_given());
+    user.enter("cat theirs/file").succeeded().prints("kept\n");
+
+    fs::remove_dir_all(user.project("theirs")).unwrap();
+    let hook = "    os.makedirs(\".git/hooks\", 0o700)\n    \
+                open(\".git/hooks/pre-commit\", \"w\").close()\n    \
+                os.chown(\".git/hooks\", 70, 70)\n    os.mkdir(\"theirs\", 0o700)";
+    user.write(
+        "probe.py",
+        &program.replace("    os.mkdir(\"theirs\", 0o700)", hook),
+    );
+    user.enter("sleep 60 > /dev/null 2>&1 & exit 0").succeeded();
+    env("other", &["python3", "probe.py"])
+        .says("the environment `work` works there too")
+        .says(".git/hooks  [closed to you, so not searched]");
+    assert!(!is_given());
+    env("other", &["true"]).says("the environment `work` works there too");
+    user.env(&["stop", "work"])
+        .says(".git/hooks/pre-commit  [git]");
+    assert!(is_given());
+    env("other", &["true"]).succeeded();
+    assert!(!user.listed().contains("files of containers are left"));
+
+    fs::remove_dir_all(user.project("theirs")).unwrap();
+    fs::remove_dir_all(user.project(".git")).unwrap();
+    fs::create_dir(user.project("db")).unwrap();
+    let mut inner = user.command(&["env", "create", "inner", "--live", "--containers"]);
+    inner.current_dir(user.project("db"));
+    Outcome::of(inner.output().unwrap()).succeeded();
+    env("inner", &["sh", "-c", "sleep 60 > /dev/null 2>&1 & exit 0"]).succeeded();
+    user.python(&program)
+        .says("the environment `inner` works there too");
+    assert!(is_foreign("theirs"));
+    let mut stops = ["inner", "work"].map(|name| user.command(&["env", "stop", name]).spawn());
+    for stop in &mut stops {
+        stop.as_mut().unwrap().wait().unwrap();
+    }
+    user.env(&["stop", "work"]);
+    assert!(is_given());
 }
 
 /// Only a step over files of a container needs the host's programs.
@@ -2064,6 +2196,229 @@ fn packages_that_the_project_had_are_replaced_in_full() {
     user.env(&["apply", "work"]).succeeded();
     assert_eq!(user.read("pkg/node_modules/right/dist/x"), "x\n");
     assert!(!user.project("pkg/node_modules/left").exists());
+}
+
+/// A user whose environment, `work`, is a live one with `config`.
+fn live(config: &str) -> User {
+    let user = User::without_environment();
+    user.configure(config);
+    user.env(&["create", "work", "--live"]).succeeded();
+    user
+}
+
+#[test]
+fn a_live_environment_writes_the_project_itself() {
+    if !environments() {
+        return;
+    }
+    let user = live("");
+    assert!(user.listed().contains("works on the project itself"));
+    let mut child = user
+        .session("echo agent > a; rm b; echo wrote; read go; cat c; touch ../out")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    stdout.read_exact(&mut [0; 6]).unwrap();
+    assert_eq!(user.read("a"), "agent\n");
+    assert!(!user.project("b").exists());
+    user.write("c", "user\n");
+    drop(child.stdin.take());
+    let mut said = String::new();
+    stdout.read_to_string(&mut said).unwrap();
+    assert_eq!(said, "user\n");
+    child.wait().unwrap();
+    assert!(!user.path("work/out").exists());
+
+    for command in ["diff", "apply", "reset"] {
+        user.env(&[command, "work"])
+            .exited(1)
+            .says("works on the project itself, so every change is in");
+    }
+    let said = Outcome::of(
+        user.command(&["env", "enter", "work", "--", "true"])
+            .output()
+            .unwrap(),
+    );
+    said.says("the project is the real directory");
+    user.env(&["remove", "work"]).succeeded();
+    assert_eq!(user.read("a"), "agent\n");
+    assert_eq!(user.read("c"), "user\n");
+}
+
+#[test]
+fn what_a_live_project_keeps_closed_stays_closed() {
+    if !environments() {
+        return;
+    }
+    let user = User::without_environment();
+    for dir in ["hooks", "secret"] {
+        fs::create_dir(user.project(dir)).unwrap();
+        user.write(&format!("{dir}/f"), "mine\n");
+    }
+    let (hooks, secret) = (user.project("hooks"), user.project("secret"));
+    user.configure(&format!(
+        "[filesystem]\nread_only = [{hooks:?}]\ndeny = [{secret:?}]\n"
+    ));
+    user.env(&["create", "work", "--live"]).succeeded();
+    let attempts = "touch hooks/new; echo x > hooks/f; rm hooks/f; mv hooks other; rm -r hooks; \
+                    umount hooks; mount -o remount,bind,rw hooks; umount -l hooks; touch hooks/new; \
+                    cat secret/f; mv secret open; umount secret; cat secret/f; umount .; \
+                    mount -o remount,bind,suid,dev .";
+    let nested = format!("unshare -Urm sh -c '{attempts}'; {attempts}; echo done > a");
+    let said = user.enter(&nested).succeeded();
+    assert_eq!(said.stdout, "", "{}", said.stderr);
+    assert_eq!(user.read("a"), "done\n");
+    assert_eq!(user.read("hooks/f"), "mine\n");
+    assert_eq!(user.read("secret/f"), "mine\n");
+    assert_eq!(fs::read_dir(&hooks).unwrap().count(), 1);
+    let there = user.enter("grep -c ' /[^ ]*proj [^ ]*nosuid,nodev' /proc/self/mountinfo");
+    assert_ne!(there.stdout.trim(), "0", "{}", there.stderr);
+}
+
+#[test]
+fn an_environment_becomes_live_only_without_changes() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.write(".gitignore", "out\n");
+    user.enter("echo agent > a; echo o > out").succeeded();
+    for _ in 0..2 {
+        user.env(&["update", "work", "--live"])
+            .exited(1)
+            .says("bailey env apply --ignored work")
+            .says("bailey env reset work");
+        user.env(&["apply", "work"]).succeeded();
+    }
+    assert!(!user.listed().contains("works on the project itself"));
+    user.env(&["reset", "work"]).succeeded();
+    user.env(&["update", "work", "--live"]).succeeded();
+    user.enter("echo live > a").succeeded();
+    assert_eq!(user.read("a"), "live\n");
+    user.env(&["update", "work"]).succeeded();
+    user.enter("cat a; echo layer > a")
+        .succeeded()
+        .prints("live\n");
+    assert_eq!(user.read("a"), "live\n");
+}
+
+#[test]
+fn a_live_session_names_changed_files_that_run_by_themselves() {
+    if !environments() {
+        return;
+    }
+    let user = live("");
+    fs::create_dir_all(user.project(".git/hooks")).unwrap();
+    user.write("mise.toml", "");
+    let said = user.enter("echo agent > a").succeeded();
+    assert!(!said.stderr.contains("by themselves"), "{}", said.stderr);
+    let said = user
+        .enter("echo true > .git/hooks/pre-commit; exit 3")
+        .exited(3)
+        .says("run on this machine by themselves")
+        .says(".git/hooks/pre-commit  [git]");
+    assert!(!said.stderr.contains("mise.toml"), "{}", said.stderr);
+    user.enter("(sleep 0.5; echo true > .git/hooks/late) & exit 0")
+        .succeeded();
+    wait_for("the end of the environment", || {
+        user.listed().contains("stopped")
+    });
+    user.enter("true").says(".git/hooks/late  [git]");
+    let said = user.enter("true");
+    assert!(!said.stderr.contains("by themselves"), "{}", said.stderr);
+}
+
+#[test]
+fn a_closed_path_that_was_replaced_outside_is_named() {
+    if !environments() {
+        return;
+    }
+    let user = User::without_environment();
+    let (a, b) = (user.project("a"), user.project("b"));
+    user.configure(&format!(
+        "[filesystem]\nread_only = [{a:?}]\ndeny = [{b:?}]\n"
+    ));
+    user.env(&["create", "work", "--live"]).succeeded();
+    user.write("a", "changed in place\n");
+    let said = user.enter("true").succeeded();
+    assert!(!said.stderr.contains("replaced"), "{}", said.stderr);
+    let replace = || {
+        user.write("c", "new\n");
+        fs::rename(user.project("c"), &a).unwrap();
+    };
+    let names_it = |said: &Outcome| {
+        assert!(!said.stderr.contains(&format!("{} was", b.display())));
+        said.stderr
+            .contains(&format!("{} was replaced", a.display()))
+    };
+    let session = user.stay();
+    replace();
+    assert!(names_it(&user.enter("true").succeeded()));
+    session.leave();
+    user.env(&["stop", "work"]);
+    assert!(!names_it(&user.enter("true").succeeded()));
+
+    let mut alone = user
+        .session("echo in; read go")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = alone.stdout.take().unwrap();
+    stdout.read_exact(&mut [0; 3]).unwrap();
+    replace();
+    drop(alone.stdin.take());
+    assert!(names_it(&Outcome::of(alone.wait_with_output().unwrap())));
+}
+
+#[test]
+fn a_live_project_may_be_another_directory_later() {
+    if !environments() {
+        return;
+    }
+    let user = live("");
+    user.enter("true").succeeded();
+    user.set_record(|record| record["baseline"]["device"] = 1.into());
+    user.enter("echo one > a").succeeded();
+    fs::rename(user.project(""), user.path("work/before")).unwrap();
+    fs::create_dir(user.project("")).unwrap();
+    user.enter("echo two > a").succeeded();
+    assert_eq!(user.read("a"), "two\n");
+    assert_eq!(
+        fs::read_to_string(user.path("work/before/a")).unwrap(),
+        "one\n"
+    );
+}
+
+#[test]
+fn an_environment_from_before_has_a_layer() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.set_record(|record| {
+        record.as_object_mut().unwrap().remove("live").unwrap();
+        let flags = record["flags"].as_object_mut().unwrap();
+        flags.remove("live").unwrap();
+    });
+    user.enter("echo agent > a").succeeded();
+    assert_ne!(user.read("a"), "agent\n");
+}
+
+#[test]
+fn what_could_not_be_given_is_tried_again_in_any_kind() {
+    if !environments() {
+        return;
+    }
+    let user = User::new();
+    user.set_record(|record| record["live"]["strays"] = "theirs: why".into());
+    assert!(user.listed().contains("theirs: why"));
+    let said = user.enter("true").succeeded();
+    assert!(!said.stderr.contains("theirs"), "{}", said.stderr);
+    assert!(!user.listed().contains("theirs"));
 }
 
 #[test]

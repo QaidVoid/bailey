@@ -30,7 +30,7 @@ use live::Live;
 use part::{Moments, Parts};
 use store::{Layer, Record, State};
 
-mod automatic;
+pub(crate) mod automatic;
 mod commit;
 pub(crate) mod ignored;
 pub(crate) mod layer;

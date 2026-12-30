@@ -23,11 +23,61 @@ each a name to have several for one project, as in `bailey env create review` an
 The agent sees the project at its usual path. What it changes goes to a layer on
 your disk, and the real directory stays as it is until you apply the layer.
 
+## Working on the project itself
+
+A layer suits an agent whose work you review. For your own work inside, make a live
+environment:
+
+```sh
+bailey env create --live
+```
+
+It writes the real directory, so each change is there at once on both sides, and there is
+nothing to apply. Everything else about the environment stays the same, and nothing outside
+the project can be written. `bailey env update --live` turns an environment without pending
+changes into a live one, and `update` without the flag turns it back. A config file cannot
+ask for it.
+
+What you give up is the review. A program in it can change a file that a tool on your
+machine runs by itself, such as `.git/config`, a git hook or a `mise.toml`. bailey names
+[such files](/guide/workspace#files-that-run-by-themselves) when a session ends, if they
+changed since the environment started. What a program does after its session is named when
+you stop the environment, or at the next session. That tells you afterwards and prevents
+nothing. bailey does not look in `node_modules`, `target`, `.venv` and `.jj`.
+
+A path that is there already can be closed in the config, such as the hooks of git:
+
+```toml
+[filesystem]
+read_only = ["./.git/hooks"]
+```
+
+::: warning A closed path in a live project may open again
+`deny` and `read_only` cover a path that exists when the environment starts. The cover is
+lost when a program outside replaces the file or directory, and most editors, and git with
+its config, save a file by replacing it. The sessions can then read and write the new one.
+bailey names the paths that lost their cover when a session ends, and closes them again at
+the next start. Keep a secret outside the project, or use an environment with a layer, where
+such a path stays closed.
+:::
+
+A process on your machine that listens on a socket in the project can be reached from
+inside, as an editor or a development server may do.
+
+Files that a container left in the project are given to you when the environment stops. Until
+then they belong to ids of the container, and you may not be able to open them outside. So
+the data of a database that runs in a container changes its owner at each stop. Keep it in a
+named volume. What belonged to such ids before the environment started is left as it is, and
+so is everything while another live environment with containers uses the project.
+
+Take the default for an agent that works alone or for code you do not trust yet, and
+`--live` where you would otherwise work on your machine directly.
+
 ## What an environment has
 
-- **The project**, copy-on-write. Your own edits show through where the agent did
-  not change the same file, though the kernel does not promise when, so stop the
-  environment before you edit much.
+- **The project**, copy-on-write unless the environment is live. Your own edits show
+  through where the agent did not change the same file, though the kernel does not promise
+  when, so stop the environment before you edit much.
 - **A home of its own**, empty at first. `create` prints where it is. Log in to
   the agent's service from inside, so that your own credentials stay out of it.
 - **What the policy grants**, read-only without exception. The policy is the one
@@ -75,7 +125,7 @@ ordinary [run with an overlay](/guide/workspace) for a program that needs no
 sandbox of its own, and a virtual machine for one you believe to be hostile.
 :::
 
-Every host path is mounted read-only from outside the namespaces an agent can
+Every host path, but the project of a live environment, is mounted read-only from outside the namespaces an agent can
 create, so it can neither make one writable nor take away what covers a denied
 path. The agent holds no capability in the environment itself.
 
@@ -148,6 +198,8 @@ those.
 them. Ignored files do not count, and go away with the environment.
 
 ## Disk use
+
+The disk cap does not cover the project of a live environment.
 
 The layer, the home and `/tmp` are on your disk, in `$XDG_STATE_HOME/bailey/envs`, or
 `~/.local/state/bailey/envs`. `[resources] disk` caps them together, at 20 GiB by

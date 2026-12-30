@@ -3,12 +3,14 @@
 //! An environment is a world bailey built for one project, which stays between
 //! sessions and in which programs may create user namespaces, and so build
 //! sandboxes of their own. The host stays read-only in it, and the project
-//! changes only when its layer is applied.
+//! changes only when its layer is applied, unless the user made the environment
+//! a live one.
 
 mod accept;
 pub(crate) mod engine;
 pub(crate) mod holder;
 mod join;
+mod live;
 pub(crate) mod mapping;
 mod owner;
 mod session;
@@ -51,10 +53,9 @@ const LISTED: usize = 50;
 
 /// What an environment's sandbox is built on.
 pub(crate) struct Place {
-    /// Where the project's changes are.
-    pub upper: PathBuf,
-    /// The directory overlayfs prepares them in.
-    pub work: PathBuf,
+    /// Where the project's changes are, and the directory overlayfs prepares
+    /// them in, unless the project is written itself.
+    pub layer: Option<(PathBuf, PathBuf)>,
     /// The directory on the disk that is its `/tmp`, unless that is in memory.
     pub tmp: Option<PathBuf>,
     /// The device and inode of the project.
@@ -112,6 +113,13 @@ pub(crate) fn update(name: &str, profiles: Vec<String>, flags: Flags) -> anyhow:
     if flags.containers {
         range()?;
     }
+    live::settle(&environment, &mut record);
+    if flags.live && !record.flags.live {
+        record = finish(&environment, record)?;
+        refuse_stopped(name, &record)?;
+        empty_unchanged(&environment, &mut record)?;
+    }
+    let ends_live = record.flags.live && !flags.live;
     record.flags = flags;
     if !profiles.is_empty() {
         record.profiles = profiles;
@@ -119,7 +127,45 @@ pub(crate) fn update(name: &str, profiles: Vec<String>, flags: Flags) -> anyhow:
     session::resolve(&environment, &record.baseline.project, &record)?;
     environment.write(&record)?;
     eprintln!("bailey: updated `{name}`");
+    if ends_live {
+        eprintln!(
+            "bailey: it no longer works on the project itself, so what it changes waits for \
+             `bailey env apply {name}`"
+        );
+    }
     Ok(())
+}
+
+/// Have the layer of `environment` hold nothing, which it refuses to while there
+/// are changes in it.
+fn empty_unchanged(environment: &Environment, record: &mut Record) -> anyhow::Result<()> {
+    let name = &environment.name;
+    lend(environment.borrowed(record), &OWNER, || {
+        let upper = usage::open_own(&environment.upper())?;
+        let changes = environment.pending(record, &upper)?;
+        if changes.differing().next().is_some() {
+            anyhow::bail!(
+                "`{name}` holds changes its project does not: {}. Write them with `bailey env \
+                 apply --ignored {name}` or drop them with `bailey env reset {name}` first",
+                changes.counts()
+            );
+        }
+        environment.empty_layer(record)?;
+        Ok(0)
+    })?;
+    *record = environment.read()?;
+    Ok(())
+}
+
+/// Refuse a command on the layer of an environment that has none.
+fn refuse_live(name: &str, record: &Record) -> anyhow::Result<()> {
+    if !record.flags.live {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "`{name}` works on the project itself, so every change is in {} already",
+        shown(&record.baseline.project)
+    )
 }
 
 /// Run `command` in the environment called `name`, on an `own_terminal` in place
@@ -273,6 +319,15 @@ pub(crate) fn list() -> anyhow::Result<()> {
         if record.flags.containers {
             println!("{:<width$}  containers can run in it", "");
         }
+        if record.flags.live {
+            println!("{:<width$}  works on the project itself", "");
+        }
+        if let Some(strays) = record.live.strays() {
+            println!(
+                "{:<width$}  files of containers are left in it: {strays}",
+                ""
+            );
+        }
         if let Run::Stopped(reason) = &record.run
             && state == "stopped"
         {
@@ -332,6 +387,7 @@ fn hold(name: &str) -> anyhow::Result<(Environment, File, Record)> {
 pub(crate) fn diff(name: &str, program: &Path, wanted: bool) -> anyhow::Result<()> {
     let environment = Environment::find(name)?;
     let record = environment.read()?;
+    refuse_live(name, &record)?;
     if environment.is_dropped() {
         println!("{}: nothing", shown(&record.baseline.project));
         return Ok(());
@@ -356,9 +412,11 @@ pub(crate) fn diff(name: &str, program: &Path, wanted: bool) -> anyhow::Result<(
     Ok(())
 }
 
-/// The project of the environment called `name`.
+/// The project of the environment called `name`, whose layer a command is about.
 pub(crate) fn project(name: &str) -> anyhow::Result<PathBuf> {
-    Ok(Environment::find(name)?.read()?.baseline.project)
+    let record = Environment::find(name)?.read()?;
+    refuse_live(name, &record)?;
+    Ok(record.baseline.project)
 }
 
 /// What of `changes` the project of `record` ignores.
@@ -596,6 +654,7 @@ fn sweep(environment: &Environment, record: &Record) {
 pub(crate) fn stop(name: &str) -> anyhow::Result<bool> {
     let environment = Environment::find(name)?;
     if environment.hold_stopped()?.is_some() {
+        live::tell(&environment)?;
         return Ok(false);
     }
     let start = environment.take(Lock::Start)?;
@@ -614,13 +673,15 @@ pub(crate) fn stop(name: &str) -> anyhow::Result<bool> {
     }
     drop(environment.take(Lock::Life)?);
     eprintln!("bailey: stopped `{name}`");
+    live::tell(&environment)?;
     Ok(true)
 }
 
 /// Delete the environment called `name`. Project changes that were not applied
 /// go with it only when `force` is given.
 pub(crate) fn remove(name: &str, force: bool) -> anyhow::Result<()> {
-    let (environment, _life, record) = hold(name)?;
+    let (environment, _life, mut record) = hold(name)?;
+    live::settle(&environment, &mut record);
     let range = environment.borrowed(&record);
     if let Some(range) = range
         && let Err(error) = range.probe()
@@ -639,12 +700,12 @@ pub(crate) fn remove(name: &str, force: bool) -> anyhow::Result<()> {
         );
     }
     lend(range, &OWNER, || {
-        remove_held(environment, &record, force).map(|()| 0)
+        remove_held(environment, &mut record, force).map(|()| 0)
     })?;
     Ok(())
 }
 
-fn remove_held(environment: Environment, record: &Record, force: bool) -> anyhow::Result<()> {
+fn remove_held(environment: Environment, record: &mut Record, force: bool) -> anyhow::Result<()> {
     let name = environment.name.clone();
     let mut unasked = None;
     let changes = match environment.is_dropped() {
@@ -678,6 +739,7 @@ fn remove_held(environment: Environment, record: &Record, force: bool) -> anyhow
     if let Some(holds) = holds {
         eprintln!("bailey: it held {holds}");
     }
+    live::tell_settled(record);
     if let Some(told) = unasked {
         eprintln!("bailey: it held {told}");
     }

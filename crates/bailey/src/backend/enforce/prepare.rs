@@ -64,7 +64,7 @@ pub(super) fn overlay(policy: &Policy) -> Result<(Policy, Option<Project>), Back
     Ok((policy, Some(Project { path, overridden })))
 }
 
-/// The layer that takes the writes to an environment's project, on the disk.
+/// How an environment's project is mounted, and where writes to it go.
 pub(super) fn environment_layer(
     policy: &Policy,
     project: &Project,
@@ -74,9 +74,12 @@ pub(super) fn environment_layer(
         project: project.path.clone(),
         visible: workspace::visible(policy, &project.path),
         identity: place.identity,
-        layer: isolation::Layer::Disk {
-            upper: place.upper.clone(),
-            work: place.work.clone(),
+        layer: match &place.layer {
+            Some((upper, work)) => isolation::Layer::Disk {
+                upper: upper.clone(),
+                work: work.clone(),
+            },
+            None => isolation::Layer::Project,
         },
     }
 }

@@ -158,13 +158,13 @@ pub struct IsolationPlan {
     /// The overlay path the CA variables name: the first one the root
     /// carries.
     pub ca_bundle_visible: Option<PathBuf>,
-    /// The project directory to mount copy-on-write.
+    /// The project directory to mount copy-on-write, or writable itself.
     pub overlay: Option<Overlay>,
     /// Whether everything bound from the host is read-only.
     pub read_only_binds: bool,
 }
 
-/// A project directory to mount copy-on-write.
+/// A project directory that the target may change.
 pub struct Overlay {
     /// The project on the host.
     pub project: PathBuf,
@@ -178,6 +178,8 @@ pub struct Overlay {
 
 /// Where the changes to an [`Overlay`] go.
 pub enum Layer {
+    /// Into the project itself.
+    Project,
     /// A filesystem in memory of this many bytes, dropped with the run.
     Memory(u64),
     /// Two directories of one filesystem, which outlive it.
@@ -903,8 +905,13 @@ fn setup_root(plan: &IsolationPlan, handoff: RawFd) -> io::Result<()> {
     // and before the covers and the read-only remounts, which have to apply to
     // what the target sees.
     if let Some(overlay) = &plan.overlay {
-        let layer = mount_workspace(&new_root, overlay)
-            .map_err(|error| io::Error::other(format!("the workspace overlay: {error}")))?;
+        let layer = mount_workspace(&new_root, overlay).map_err(|error| {
+            let what = match overlay.layer {
+                Layer::Project => "the project cannot be written",
+                _ => "the workspace overlay",
+            };
+            io::Error::other(format!("{what}: {error}"))
+        })?;
         if let Some(layer) = layer {
             send_fds(handoff, &[layer.as_raw_fd()])?;
         }
@@ -998,6 +1005,11 @@ fn mount_workspace(new_root: &Path, overlay: &Overlay) -> io::Result<Option<Owne
     };
 
     let cap = match &overlay.layer {
+        Layer::Project => {
+            let (_, target) = make_beneath(new_root, relative, true)?;
+            bind_writable(lower.as_fd(), target.as_fd())?;
+            return Ok(None);
+        }
         Layer::Memory(cap) => *cap,
         Layer::Disk { upper, work } => {
             place(open_directory(upper)?, open_directory(work)?)?;
@@ -1693,9 +1705,54 @@ fn bind_into(new_root: &Path, bind: &BindMount, read_only: bool) -> io::Result<(
     .map_err(errno)
 }
 
+const MOUNT_ATTR_RDONLY: u64 = 1;
+const MOUNT_ATTR_NOSUID: u64 = 2;
+const MOUNT_ATTR_NODEV: u64 = 4;
+
 /// Mount `source` and everything mounted in it over `target`, read-only from
 /// the moment it is there.
 fn bind_read_only(source: &Path, target: BorrowedFd<'_>) -> io::Result<()> {
+    let tree = clone_mounts(source)?;
+    set_mount_attributes(&tree, libc::AT_RECURSIVE, MOUNT_ATTR_RDONLY, 0)?;
+    attach_mounts(&tree, target)
+}
+
+/// Bind the directory `source` at `target` so that it can be written, with every
+/// mount beneath it read-only.
+fn bind_writable(source: BorrowedFd<'_>, target: BorrowedFd<'_>) -> io::Result<()> {
+    let source = format!("/proc/self/fd/{}", source.as_raw_fd());
+    let tree = clone_mounts(Path::new(&source))?;
+    let closed = MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV;
+    set_mount_attributes(&tree, libc::AT_RECURSIVE, closed, 0)?;
+    set_mount_attributes(&tree, 0, 0, MOUNT_ATTR_RDONLY)?;
+    attach_mounts(&tree, target)
+}
+
+/// A copy of the mount at `source` and of those beneath it, which is nowhere yet.
+fn clone_mounts(source: &Path) -> io::Result<OwnedFd> {
+    const OPEN_TREE_CLONE: libc::c_uint = 1;
+
+    let source = CString::new(source.as_os_str().as_encoded_bytes())?;
+    let tree = unsafe {
+        libc::syscall(
+            libc::SYS_open_tree,
+            libc::AT_FDCWD,
+            source.as_ptr(),
+            OPEN_TREE_CLONE | (libc::O_CLOEXEC | libc::AT_RECURSIVE) as libc::c_uint,
+        )
+    };
+    match tree {
+        -1 => Err(io::Error::last_os_error()),
+        tree => Ok(unsafe { OwnedFd::from_raw_fd(tree as RawFd) }),
+    }
+}
+
+fn set_mount_attributes(
+    tree: &OwnedFd,
+    flags: libc::c_int,
+    set: u64,
+    clear: u64,
+) -> io::Result<()> {
     #[repr(C)]
     struct MountAttributes {
         set: u64,
@@ -1704,42 +1761,33 @@ fn bind_read_only(source: &Path, target: BorrowedFd<'_>) -> io::Result<()> {
         user_namespace: u64,
     }
 
-    const OPEN_TREE_CLONE: libc::c_uint = 1;
-    const MOUNT_ATTR_RDONLY: u64 = 1;
-    const MOVE_MOUNT_F_EMPTY_PATH: libc::c_uint = 0x4;
-    const MOVE_MOUNT_T_EMPTY_PATH: libc::c_uint = 0x40;
-
-    let check = |answer: libc::c_long| match answer {
-        -1 => Err(io::Error::last_os_error()),
-        answer => Ok(answer as RawFd),
-    };
-    let source = CString::new(source.as_os_str().as_encoded_bytes())?;
-    let tree = check(unsafe {
-        libc::syscall(
-            libc::SYS_open_tree,
-            libc::AT_FDCWD,
-            source.as_ptr(),
-            OPEN_TREE_CLONE | (libc::O_CLOEXEC | libc::AT_RECURSIVE) as libc::c_uint,
-        )
-    })?;
-    let tree = unsafe { OwnedFd::from_raw_fd(tree) };
     let attributes = MountAttributes {
-        set: MOUNT_ATTR_RDONLY,
-        clear: 0,
+        set,
+        clear,
         propagation: 0,
         user_namespace: 0,
     };
-    check(unsafe {
+    let answer = unsafe {
         libc::syscall(
             libc::SYS_mount_setattr,
             tree.as_raw_fd(),
             c"".as_ptr(),
-            libc::AT_EMPTY_PATH | libc::AT_RECURSIVE,
+            libc::AT_EMPTY_PATH | flags,
             &attributes,
             size_of::<MountAttributes>(),
         )
-    })?;
-    check(unsafe {
+    };
+    match answer {
+        -1 => Err(io::Error::last_os_error()),
+        _ => Ok(()),
+    }
+}
+
+fn attach_mounts(tree: &OwnedFd, target: BorrowedFd<'_>) -> io::Result<()> {
+    const MOVE_MOUNT_F_EMPTY_PATH: libc::c_uint = 0x4;
+    const MOVE_MOUNT_T_EMPTY_PATH: libc::c_uint = 0x40;
+
+    let answer = unsafe {
         libc::syscall(
             libc::SYS_move_mount,
             tree.as_raw_fd(),
@@ -1748,8 +1796,11 @@ fn bind_read_only(source: &Path, target: BorrowedFd<'_>) -> io::Result<()> {
             c"".as_ptr(),
             MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH,
         )
-    })?;
-    Ok(())
+    };
+    match answer {
+        -1 => Err(io::Error::last_os_error()),
+        _ => Ok(()),
+    }
 }
 
 /// Sets the hostname inside the new UTS namespace.

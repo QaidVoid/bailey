@@ -1,6 +1,6 @@
 //! Measuring and deleting what a program wrote into the store.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File};
 use std::io;
@@ -9,6 +9,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
+use crate::backend::idmap::Range;
+use crate::workspace::layer::shown;
 use crate::workspace::open_directory;
 use crate::workspace::tree::{Node, names, open_path, open_within};
 
@@ -27,6 +29,7 @@ pub(crate) fn measure(dirs: &[&Path]) -> io::Result<u64> {
             if meta.nlink() < 2 || meta.is_dir() || seen.insert((meta.dev(), meta.ino())) {
                 bytes += meta.blocks() * 512;
             }
+            true
         })?;
     }
     Ok(bytes)
@@ -41,9 +44,85 @@ pub(super) fn has_others(dirs: &[&Path]) -> bool {
     let mut found = false;
     for dir in dirs {
         found |= dir.symlink_metadata().is_ok_and(|meta| foreign(&meta));
-        found |= visit(dir, &mut |node| found |= foreign(&node.meta)).is_err();
+        found |= visit(dir, &mut |node| {
+            found |= foreign(&node.meta);
+            true
+        })
+        .is_err();
     }
     found
+}
+
+/// The inodes of what in `dir` belongs to an id of `range`, `dir`
+/// itself included. What is beneath such a directory, or one of `kept`, is left
+/// out.
+pub(super) fn foreign(dir: &Path, range: Range, kept: &BTreeSet<u64>) -> io::Result<BTreeSet<u64>> {
+    let mut found = BTreeSet::new();
+    let mut look = |node: &Node| {
+        let is_kept = kept.contains(&node.meta.ino());
+        let is_foreign = is_foreign(&node.meta, range) != (false, false);
+        if is_foreign && !is_kept {
+            found.insert(node.meta.ino());
+        }
+        !is_foreign && !is_kept
+    };
+    if look(&Node::of(open_path(dir, OWN)?)?) {
+        visit(dir, &mut look)?;
+    }
+    Ok(found)
+}
+
+/// Whether the user and the group of a file are ids of `range`.
+fn is_foreign(meta: &fs::Metadata, range: Range) -> (bool, bool) {
+    (range.uids.has(meta.uid()), range.gids.has(meta.gid()))
+}
+
+/// Give the user what [`foreign`] finds in `dir`, with all beneath it. The
+/// kernel takes the set-user-id bit off a file on the way.
+pub(super) fn give_back(dir: &Path, range: Range, kept: &BTreeSet<u64>) -> io::Result<()> {
+    let own = unsafe { (libc::geteuid(), libc::getegid()) };
+    let mut failed = 0;
+    let mut first = None;
+    let mut give = |node: &Node| {
+        if kept.contains(&node.meta.ino()) {
+            return false;
+        }
+        let (user, group) = is_foreign(&node.meta, range);
+        if !user && !group {
+            return true;
+        }
+        let file = node.file.as_raw_fd();
+        let uid = if user { own.0 } else { libc::uid_t::MAX };
+        let gid = if group { own.1 } else { libc::gid_t::MAX };
+        let given = unsafe { libc::fchownat(file, c"".as_ptr(), uid, gid, libc::AT_EMPTY_PATH) };
+        if given != 0 {
+            let error = io::Error::last_os_error();
+            let path = fs::read_link(format!("/proc/self/fd/{file}"));
+            failed += 1;
+            first.get_or_insert((path.unwrap_or_default(), error));
+        }
+        true
+    };
+    if !give(&Node::of(open_path(dir, OWN)?)?) {
+        return Ok(());
+    }
+    let unopened = visit(dir, &mut give)?;
+    if let Some((path, error)) = first {
+        let others = match failed - 1 {
+            0 => String::new(),
+            others => format!(" and {others} more"),
+        };
+        return Err(io::Error::other(format!(
+            "{}{others}: {error}",
+            shown(&path)
+        )));
+    }
+    if unopened > 0 {
+        return Err(io::Error::other(format!(
+            "what is in {unopened} directories that could not be opened"
+        )));
+    }
+    Ok(())
 }
 
 /// Delete `dir` and everything in it, whatever its directories allow, unless
@@ -107,34 +186,43 @@ fn let_in(named: OwnedFd, needed: u32) -> io::Result<File> {
 }
 
 /// Visit everything beneath `dir` without following a symlink or crossing a
-/// mount, in no more than one open directory for each level.
-fn visit(dir: &Path, seen: &mut dyn FnMut(&Node)) -> io::Result<()> {
+/// mount, in no more than one open directory for each level. What is in a
+/// directory is visited if `seen` says so. Returns how many could not be opened,
+/// without those that another user keeps closed.
+fn visit(dir: &Path, seen: &mut dyn FnMut(&Node) -> bool) -> io::Result<usize> {
     let root = match open_directory(dir) {
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Ok(0),
         root => root?,
     };
     let listed = names(&root)?;
+    let mut unopened = 0;
     let mut levels: Vec<(File, Vec<OsString>)> = vec![(root, listed)];
     while let Some((dir, left)) = levels.last_mut() {
         let Some(name) = left.pop() else {
             levels.pop();
             continue;
         };
-        let find = |dir: &File| open_within(dir, Path::new(&name), libc::O_PATH).and_then(Node::of);
-        let Ok(node) = find(dir) else {
-            continue;
+        let found = open_within(dir, Path::new(&name), libc::O_PATH).and_then(Node::of);
+        let inner = match found {
+            Ok(node) if !seen(&node) || !node.is_dir() => continue,
+            Ok(node) => node.directory(),
+            Err(error) => Err(error),
         };
-        seen(&node);
-        if !node.is_dir() {
-            continue;
-        }
-        if let Ok(inner) = node.directory()
-            && let Ok(listed) = names(&inner)
-        {
-            levels.push((inner, listed));
+        match inner.and_then(|inner| Ok((names(&inner)?, inner))) {
+            Ok((listed, inner)) => levels.push((inner, listed)),
+            Err(error) => unopened += usize::from(!is_expected(&error)),
         }
     }
-    Ok(())
+    Ok(unopened)
+}
+
+/// Whether `error` says that a name is gone, leads onto another mount, or is
+/// closed to the caller.
+fn is_expected(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::ENOENT | libc::EXDEV | libc::EACCES)
+    )
 }
 
 #[cfg(test)]

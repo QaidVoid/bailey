@@ -348,6 +348,10 @@ which programs may build sandboxes of their own.
 | `stop` | End every process in it |
 | `remove`, `rm` | Delete it with its home. Refused while it holds changes that were not applied and are not ignored, unless `--force` is given |
 
+`--live` for `create` and `update` has the environment [write the project
+itself](/guide/agent-environments#working-on-the-project-itself). `diff`, `apply` and `reset`
+then have nothing to work on and refuse.
+
 Without a name, `create` uses the name of the directory. The other commands use the
 environment of the current directory or of the nearest one above it, and fail with a
 list if there are several. `remove` always needs a name.

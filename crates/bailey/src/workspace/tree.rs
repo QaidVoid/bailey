@@ -6,7 +6,7 @@
 //! open instead of passing over it.
 
 use std::ffi::{CString, OsStr, OsString};
-use std::fs::{File, Metadata};
+use std::fs::{File, FileType, Metadata};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -187,6 +187,16 @@ fn walk_names(
         }
     }
     Ok(())
+}
+
+/// The names in `dir`, in order, each with what it is unless the filesystem
+/// does not say.
+pub(crate) fn entries(dir: &File) -> io::Result<Vec<(OsString, Option<FileType>)>> {
+    let mut entries = std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))?
+        .map(|entry| entry.map(|entry| (entry.file_name(), entry.file_type().ok())))
+        .collect::<io::Result<Vec<_>>>()?;
+    entries.sort_by(|(one, _), (other, _)| one.cmp(other));
+    Ok(entries)
 }
 
 /// The names in `dir`, in order.

@@ -25,7 +25,7 @@ enum EnvCommand {
         #[command(flatten)]
         choices: PolicyArgs,
         #[command(flatten)]
-        containers: ContainerArgs,
+        kind: KindArgs,
     },
     /// Change what an environment is started with. The config file, grants and
     /// flags given here replace all it had. The profile stays unless named.
@@ -36,7 +36,7 @@ enum EnvCommand {
         #[command(flatten)]
         choices: PolicyArgs,
         #[command(flatten)]
-        containers: ContainerArgs,
+        kind: KindArgs,
     },
     /// Run a command in an environment, or a shell, starting it if needed.
     #[command(visible_alias = "exec")]
@@ -112,11 +112,15 @@ struct IgnoredArg {
 }
 
 #[derive(Debug, clap::Args)]
-struct ContainerArgs {
+struct KindArgs {
     /// Give programs in it the ids that the host assigns to you, which a
     /// container engine such as Podman needs.
     #[arg(long)]
     containers: bool,
+    /// Work on the project itself, so that what a program writes in it is in the
+    /// real directory at once and nothing is left to apply.
+    #[arg(long)]
+    live: bool,
 }
 
 pub(crate) fn cmd_env(args: EnvArgs) -> anyhow::Result<i32> {
@@ -128,20 +132,20 @@ pub(crate) fn cmd_env(args: EnvArgs) -> anyhow::Result<i32> {
         EnvCommand::Create {
             name,
             mut choices,
-            containers,
+            kind,
         } => {
             let profiles = std::mem::take(&mut choices.profile);
             let name = name.map_or_else(environment::name_here, Ok)?;
-            let flags = environment::Flags::of(choices, containers.containers)?;
+            let flags = environment::Flags::of(choices, kind.containers, kind.live)?;
             environment::create(&name, profiles, flags)?;
         }
         EnvCommand::Update {
             name,
             mut choices,
-            containers,
+            kind,
         } => {
             let profiles = std::mem::take(&mut choices.profile);
-            let flags = environment::Flags::of(choices, containers.containers)?;
+            let flags = environment::Flags::of(choices, kind.containers, kind.live)?;
             environment::update(&named(name)?, profiles, flags)?;
         }
         EnvCommand::Enter {

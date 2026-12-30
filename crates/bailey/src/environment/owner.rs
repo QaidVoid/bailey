@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use super::store::{Environment, Holder, Lock, Reason, Record, Run};
-use super::{NAMESPACES, Place, keep_only, silence, usage};
+use super::{NAMESPACES, Place, keep_only, live, silence, usage};
 use crate::backend::enforce::{EnforceBackend, Summary, reap};
 use crate::backend::idmap::{OWNER, READER, Range, lend};
 use crate::backend::network::Inherited;
@@ -110,6 +110,7 @@ fn own(
     };
     let mut record = environment.read()?;
     record.run = Run::Stopped(reason);
+    live::settle(environment, &mut record);
     let emptied = lend(record.range, &OWNER, || {
         environment.empty_tmp()?;
         Ok(0)
@@ -199,8 +200,7 @@ fn keep(
     };
     let target = bare(launch.shell.clone());
     let place = Place {
-        upper: environment.upper(),
-        work: environment.work(),
+        layer: (!record.flags.live).then(|| (environment.upper(), environment.work())),
         tmp: policy
             .resources
             .tmp_bytes

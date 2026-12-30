@@ -378,7 +378,7 @@ fn a_shell_enters_on_arrival_and_once() {
         says(&mut terminal, "cd proj/deep", "`exit` leads back");
         assert!(terminal.seen.contains("has a policy"), "{}", terminal.seen);
         says(&mut terminal, WHERE, "[1]");
-        says(&mut terminal, "true typed", "true typed");
+        terminal.insist("true typed\n", "true typed");
         leaves(&mut terminal, WHERE);
         says(&mut terminal, "cd er", "");
         says(&mut terminal, WHERE, "[]");
@@ -502,17 +502,29 @@ fn an_environment_comes_before_a_config() {
         status("proj/deep")
     );
 
-    for shell in shells() {
-        let command = user.shell(shell, "--enter");
-        let mut terminal = Terminal::start(command);
-        says(&mut terminal, "cd proj/deep", "`exit` leads back");
-        says(&mut terminal, WHERE, "[1]");
-        says(&mut terminal, "pwd", &format!("{project}/deep"));
-        leaves(&mut terminal, WHERE);
-        terminal.send("exit\n");
-        terminal.finish();
+    for kind in [
+        &["env", "update", "one"][..],
+        &["env", "update", "one", "--live"],
+    ] {
+        bailey("proj", kind);
+        for shell in shells() {
+            let command = user.shell(shell, "--enter");
+            let mut terminal = Terminal::start(command);
+            says(&mut terminal, "cd proj/deep", "`exit` leads back");
+            says(&mut terminal, WHERE, "[1]");
+            says(&mut terminal, "pwd", &format!("{project}/deep"));
+            says(&mut terminal, "echo made > made", "");
+            leaves(&mut terminal, WHERE);
+            terminal.send("exit\n");
+            terminal.finish();
+        }
+        assert_eq!(
+            user.path("proj/deep/made").exists(),
+            kind.contains(&"--live")
+        );
+        bailey("proj", &["env", "stop", "one"]);
+        bailey("proj", &["env", "reset", "one"]);
     }
-    bailey("proj", &["env", "stop", "one"]);
 
     bailey("proj", &["env", "create", "two"]);
     let several = status("proj/deep");

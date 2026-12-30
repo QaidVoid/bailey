@@ -23,7 +23,8 @@ Everything runs inside the environment, so a container can do no more than a ses
 - It reaches only the destinations that the policy allows.
 - A volume on the project is copy-on-write. What a container changes there shows in
   `bailey env diff`, and reaches the real directory only with `bailey env apply`, as files
-  of your own.
+  of your own. In a [live environment](/guide/agent-environments#working-on-the-project-itself)
+  it is the real directory, and the files are given to you when the environment stops.
 - A denied path is as absent in a container as it is in the session.
 - The limits of the environment hold for all its containers together. Limits for one
   container, such as `--memory`, have no effect, because an environment has no cgroups of its

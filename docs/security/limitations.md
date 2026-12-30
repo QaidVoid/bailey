@@ -268,9 +268,25 @@ while bailey reads it.
 
 A project that is granted with `--allow-write` is the real one. A target that writes a
 `mise.toml`, an `.envrc` or a hook of git there has a tool on the host run it, at your
-next prompt or commit and with your authority. An overlay or an environment holds it
-back, and [names the ones bailey knows](/guide/workspace#files-that-run-by-themselves)
+next prompt or commit and with your authority. An overlay, or an environment with a layer, holds
+it back, and [names the ones bailey knows](/guide/workspace#files-that-run-by-themselves)
 before a commit.
+
+An environment made with
+[`--live`](/guide/agent-environments#working-on-the-project-itself) writes the real project
+as well. It names such files when a session ends, which may be after a tool has run them. It
+does not search `node_modules`, `target`, `.venv` and `.jj`, or anything more than 32
+directories deep.
+
+### A closed path in a project that is written directly may open again
+
+`deny` and `read_only` cover a path with a mount, and the kernel takes that away when the
+file or directory beneath is replaced or removed from elsewhere. Where the project is the
+real one, an editor or git on the host does so whenever it saves the file. The environment
+then sees the new one, open, until it is stopped. `bailey env` names such a path when a
+session ends. Whether a program inside can bring this about has not been ruled out either,
+so do not take a `read_only` path in a live project for a guarantee. In a layer the host
+cannot take the cover away.
 
 ### A commit is atomic per file, not as a whole
 

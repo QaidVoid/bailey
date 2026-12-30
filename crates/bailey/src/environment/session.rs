@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 
 use super::store::{Environment, Holder, Launch, Lock, Record, Run, try_flock};
-use super::{RECHECK, accept, engine, join, keep_only, owner, usage};
+use super::{RECHECK, accept, engine, join, keep_only, live, owner, usage};
 use crate::backend::BackendError;
 use crate::backend::enforce::{
     Exit, address_space_fallback, drop_capabilities, environment_seccomp_program, send_setup_error,
@@ -89,10 +89,14 @@ pub(super) fn enter(
                 command,
                 launch,
                 terminal,
+                is_live: record.flags.live,
             };
             run(session, &holder, &init, entry)
         });
     let _ = leave(environment, &init);
+    if let Err(error) = live::tell(environment) {
+        eprintln!("bailey: warning: {error:#}");
+    }
     let code = ended?;
     if let Err(error) = launch.hooks.run_post_exit(code) {
         eprintln!("bailey: post-exit hook failed: {error}");
@@ -166,6 +170,8 @@ fn attempt(
         }
         record = super::finish(environment, record)?;
         super::refuse_stopped(&environment.name, &record)?;
+        live::settle(environment, &mut record);
+        live::tell_settled(&mut record);
         give_range(environment, &mut record)?;
         lend(record.range, &OWNER, || {
             environment.empty_tmp()?;
@@ -181,8 +187,7 @@ fn attempt(
             let _ = environment.write(&record);
             return Err(full);
         }
-        record.run = Run::Starting;
-        environment.write(&record)?;
+        live::begin(environment, &mut record)?;
         owner::start(environment, record, life, start, quiet)?;
     } else {
         drop(start);
@@ -297,13 +302,17 @@ fn refuse_full(environment: &Environment, record: &mut Record) -> anyhow::Result
     record.measured(bytes);
     let cap = record.cap();
     if bytes > cap {
+        let name = &environment.name;
+        let layer = match record.flags.live {
+            true => String::new(),
+            false => format!(", drop its project changes with `bailey env reset {name}`"),
+        };
         anyhow::bail!(
-            "`{name}` uses {}, which is over its disk cap of {}. Free space in its home, `{}`, \
-             drop its project changes with `bailey env reset {name}`, or raise `[resources] disk`",
+            "`{name}` uses {}, which is over its disk cap of {}. Free space in its home, `{}`\
+             {layer}, or raise `[resources] disk`",
             size(bytes),
             size(cap),
             environment.home().display(),
-            name = environment.name,
         );
     }
     Ok(())
@@ -319,6 +328,12 @@ fn announce(environment: &Environment, record: &Record, holder: &Holder) {
         true => "bailey: programs may use the ids the host assigns to you, for containers\n",
         false => "",
     };
+    let live = match record.flags.live {
+        true => {
+            "bailey: the project is the real directory, and what is written there is not reviewed\n"
+        }
+        false => "",
+    };
     let used = record.usage.map_or(0, |usage| usage.bytes);
     let _ = writeln!(
         io::stderr(),
@@ -328,7 +343,7 @@ fn announce(environment: &Environment, record: &Record, holder: &Holder) {
          bailey: network: {network}\n\
          bailey: not enforced here: execute rights, rules on ports to bind, read against write \
          on devices, and connecting to a socket in a granted directory\n\
-         {containers}\
+         {containers}{live}\
          bailey: storage: {} of {} (a soft cap)",
         environment.name,
         workspace::layer::shown(&record.baseline.project),
@@ -346,6 +361,8 @@ struct Joining {
     directories: [PathBuf; 2],
     before: Signals,
     terminal: Option<Opening>,
+    /// What becomes of a project that a container took over.
+    remedy: &'static str,
 }
 
 /// The user's terminal, and the two ends of what hands the session's over.
@@ -359,6 +376,7 @@ struct Session<'a> {
     command: &'a [OsString],
     launch: &'a Launch,
     terminal: Option<Terminal>,
+    is_live: bool,
 }
 
 fn run(session: Session, holder: &Holder, init: &PidFd, entry: File) -> anyhow::Result<i32> {
@@ -368,6 +386,7 @@ fn run(session: Session, holder: &Holder, init: &PidFd, entry: File) -> anyhow::
         command,
         launch,
         terminal,
+        is_live,
     } = session;
     let policy = &launch.policy;
     let shell = launch.shell.as_os_str();
@@ -397,6 +416,10 @@ fn run(session: Session, holder: &Holder, init: &PidFd, entry: File) -> anyhow::
         terminal: terminal
             .as_ref()
             .map(|(users, (_, sessions))| users.opening(sessions.as_raw_fd())),
+        remedy: match is_live {
+            true => "it is yours again once the environment stops",
+            false => "`bailey env apply` still writes its files",
+        },
     };
     let errors = tell.as_raw_fd();
     let mut session = Command::new(program);
@@ -520,7 +543,8 @@ fn join_and_confine(joining: &Joining) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
             eprintln!(
                 "bailey: the project is closed to you here, so this starts in `/`; a container may \
-                 have taken it over, and `bailey env apply` still writes its files"
+                 have taken it over, and {}",
+                joining.remedy
             );
             std::env::set_current_dir("/")?;
         }
