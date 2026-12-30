@@ -296,6 +296,8 @@ fn report_envelope(envelope: &Policy, policy: &Policy) {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::process::CommandExt;
+
     use super::*;
     use crate::event::{AccessKind, Resource};
     use crate::test_support::skip;
@@ -369,53 +371,34 @@ mod tests {
             skip("the fallback observer is unavailable on this host");
             return;
         }
-        // The installs only take on a fresh task: a filter installed in a
-        // libtest worker thread does not reach `/proc/self/status` on every
-        // kernel, and the target would inherit nothing. The fork makes the
-        // inherited stack real.
-        //
-        // The child runs far more than a call or two, so no other thread may hold
-        // the environment when it is made: the child would wait for it forever.
-        let pid = unsafe { libc::fork() };
-        assert!(pid >= 0, "fork failed: {}", std::io::Error::last_os_error());
-        if pid == 0 {
-            install_plain_filter();
-            install_plain_filter();
-            let policy = system_floor();
-            let outcome = AuditBackend {
+        if std::env::var_os("BAILEY_TEST_FILTERED").is_some() {
+            let audit = AuditBackend {
                 unconfined: false,
                 observer: ObserverChoice::Seccomp,
                 timeout: None,
                 claim: None,
-            }
-            .run_and_record(&policy, &target());
-            match outcome {
-                Ok((Exit { code: 0, .. }, _trace)) => unsafe { libc::_exit(0) },
-                Ok((status, _)) => {
-                    eprintln!("the audited target exited {}", status.code);
-                    unsafe { libc::_exit(1) }
-                }
-                Err(err) => {
-                    eprintln!("the fallback audit failed over the inherited stack: {err}");
-                    unsafe { libc::_exit(2) }
-                }
-            }
+            };
+            let (exit, _) = audit.run_and_record(&system_floor(), &target()).unwrap();
+            assert_eq!(exit.code, 0);
+            return;
         }
-        let mut status = 0;
-        let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
-        assert_eq!(
-            waited,
-            pid,
-            "waitpid failed: {}",
-            std::io::Error::last_os_error()
-        );
-        assert!(libc::WIFEXITED(status), "the forked child did not exit");
-        match libc::WEXITSTATUS(status) {
-            0 => {}
-            1 => panic!("the audited target did not exit cleanly over plain inherited filters"),
-            2 => panic!("the fallback audit was refused over plain inherited filters"),
-            other => panic!("the forked child exited with unexpected code {other}"),
+        let mut again = std::process::Command::new(std::env::current_exe().unwrap());
+        again
+            .args(["--exact", "--nocapture"])
+            .arg("backend::audit::tests::a_fallback_audit_runs_over_inherited_plain_filters")
+            .env("BAILEY_TEST_FILTERED", "1");
+        // SAFETY: the filters are installed with system calls alone.
+        unsafe {
+            again.pre_exec(|| {
+                install_plain_filter();
+                install_plain_filter();
+                Ok(())
+            });
         }
+        let output = again.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("1 passed"), "{output:?}");
     }
 
     /// The process that executes the target of an isolated run is a grandchild,

@@ -20,7 +20,7 @@ use crate::backend::isolation::{
 use crate::backend::network::enter_proxy_namespace;
 use crate::backend::pidfd::PidFd;
 use crate::backend::privileges::{Capability, hold_only, trim_bounding_set};
-use crate::test_support::skip;
+use crate::test_support::{env_lock, skip};
 
 type Checked = Result<(), String>;
 
@@ -37,6 +37,9 @@ fn holds(what: &str, condition: bool) -> Checked {
 
 /// Run `body` in a forked child, since it changes what the process is in, and
 /// return what it reports.
+///
+/// A `body` that starts a program waits for whoever changes the environment. No
+/// other thread may do so while the child is made, so its test holds `env_lock`.
 fn forked(body: impl FnOnce() -> Checked) -> Checked {
     let (mut answer, mut tell) = io::pipe().unwrap();
     match unsafe { libc::fork() } {
@@ -364,6 +367,7 @@ fn enter_environment_with(more: CloneFlags) -> Checked {
 
 #[test]
 fn a_nested_namespace_cannot_touch_the_network_rules() {
+    let _env = env_lock();
     if unavailable() {
         return;
     }
@@ -660,6 +664,7 @@ fn become_the_service() -> Checked {
 
 #[test]
 fn a_container_beneath_an_environment_has_a_range_of_ids() {
+    let _env = env_lock();
     let Some(range) = mapped_range() else {
         return;
     };
@@ -718,6 +723,7 @@ fn a_container_beneath_an_environment_has_a_range_of_ids() {
 
 #[test]
 fn a_session_cannot_map_the_range_itself() {
+    let _env = env_lock();
     let Some(range) = mapped_range() else {
         return;
     };
