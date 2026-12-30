@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.5.0](https://github.com/QaidVoid/bailey/compare/v0.4.1...v0.5.0) - 2026-12-30
+
+### ⛰️  Features
+
+- *(env)* Work on the project itself with --live - ([bc64438](https://github.com/QaidVoid/bailey/commit/bc644386c8426f99bf9be459487ad0bc2995ae2c))
+- *(env)* [**breaking**] Leave what the project ignores in the environment - ([33f85ff](https://github.com/QaidVoid/bailey/commit/33f85ffeb412532a466bff45825f7709b6c33da4))
+- Share download caches between sandboxes - ([b037971](https://github.com/QaidVoid/bailey/commit/b03797193889c0b555aa23a5ed6f672c5b0eec6b))
+
+### 🐛 Bug Fixes
+
+- *(env)* Notice a file changed right after a live start - ([86e2a3e](https://github.com/QaidVoid/bailey/commit/86e2a3ec8bfa417a56d9559478501d26c9f712d9))
+
+### 🧪 Testing
+
+- Free the socket name when the broker tests end - ([6ce19c4](https://github.com/QaidVoid/bailey/commit/6ce19c4f0321089b2bf581d9e5b32ad8dd3302eb))
+- Leave no process behind and hand over descriptor 9 - ([cd341e4](https://github.com/QaidVoid/bailey/commit/cd341e44bd44fd12e0c55b3982456ed132feac82))
+- Repeat a key that a shell may not have the terminal for - ([c67ae65](https://github.com/QaidVoid/bailey/commit/c67ae653c98af89d467bca957673f61dc2986410))
+
 ## [0.4.1](https://github.com/QaidVoid/bailey/compare/v0.4.0...v0.4.1) - 2026-12-30
 
 ### 🐛 Bug Fixes
