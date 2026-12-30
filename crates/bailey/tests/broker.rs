@@ -112,7 +112,7 @@ fn probe_value(lines: &[String], name: &str) -> String {
 
 /// Bind a listening UNIX socket at `path`, by pathname.
 fn bind_path_socket(path: &std::path::Path) -> std::io::Result<i32> {
-    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -146,7 +146,7 @@ fn bind_path_socket(path: &std::path::Path) -> std::io::Result<i32> {
 
 /// Bind a listening UNIX socket at an abstract `name`.
 fn bind_abstract_socket(name: &str) -> std::io::Result<i32> {
-    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -508,7 +508,7 @@ fn below_landlock_abi_six_the_layers_are_reported_and_unix_still_fails() {
     let dir = tempfile::tempdir().unwrap();
     let path_socket = dir.path().join("service.sock");
     let pathname_listener = bind_path_socket(&path_socket).unwrap();
-    let abstract_name = "bailey-broker-test-abstract-4";
+    let abstract_name = &format!("bailey-broker-test-abi-{}", std::process::id());
     let abstract_listener = bind_abstract_socket(abstract_name).unwrap();
     let unix_path = path_socket.into_os_string();
     let (_, probes) = output_of(run_broker(&[
@@ -556,7 +556,8 @@ fn killing_bailey_takes_the_broker_with_it() {
         .arg("run")
         .arg("-c")
         .arg(&config)
-        .args([python, "-c", "import time; time.sleep(60)"])
+        .args([python, "-c", "import sys; sys.stdin.read()"])
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
