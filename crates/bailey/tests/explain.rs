@@ -453,10 +453,11 @@ fn an_explanation_needs_an_observer() {
     let hook = user.path("project/ran");
     let config = format!("[hooks]\npre_launch = [\"touch {}\"]\n", hook.display());
     user.write("hook.toml", &config);
+    let bailey = env!("CARGO_BIN_EXE_bailey");
     let nested = format!(
-        "bailey audit --observer seccomp --allow-read / --allow-exec / {} run --explain \
-         --no-isolate -c {} /bin/true",
-        env!("CARGO_BIN_EXE_bailey"),
+        "bailey audit --observer seccomp --allow-read /proc --allow-read {} --allow-exec {bailey} \
+         {bailey} run --explain --no-isolate -c {} /bin/true",
+        user.path("").display(),
         user.path("hook.toml").display()
     );
     let refused = user.shell(&nested);

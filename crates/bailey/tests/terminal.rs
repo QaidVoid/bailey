@@ -643,7 +643,8 @@ fn an_editor_draws_and_gives_the_terminal_back() {
 }
 
 /// The multiplexer is only ever started by bailey, with a socket in the private
-/// `/tmp`, so that no server of whoever runs this is in reach.
+/// `/tmp`, so that no server of whoever runs this is in reach. It takes keys
+/// that follow each other at once for pasted text unless it is told not to.
 #[test]
 fn a_multiplexer_has_a_shell_in_a_new_pane() {
     if !terminals() || !installed("tmux") {
@@ -651,7 +652,8 @@ fn a_multiplexer_has_a_shell_in_a_new_pane() {
     }
     let user = User::new();
     let mut command = user.command("bailey");
-    let tmux = "exec tmux -S /tmp/socket -f /dev/null new 'echo first $((6 * 7)); exec sh'";
+    let tmux = "exec tmux -S /tmp/socket -f /dev/null start \\; set -g assume-paste-time 0 \\; \
+                new 'echo first $((6 * 7)); exec sh'";
     command.args(["run", "--quiet", "/bin/sh", "-c", tmux]);
     let mut terminal = Terminal::start(command);
     terminal.resize(24, 80);
