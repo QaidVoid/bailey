@@ -5,11 +5,11 @@
 //! descriptor it opened, never follows a symlink, and reports what it cannot
 //! open instead of passing over it.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::{CString, OsStr, OsString};
 use std::fs::{File, Metadata};
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, OwnedFd};
-use std::os::unix::ffi::OsStringExt;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -73,6 +73,23 @@ impl Node {
     /// Whether it was changed at `time` or later, in seconds and nanoseconds.
     pub(super) fn changed_since(&self, time: (i64, i64)) -> bool {
         (self.meta.ctime(), self.meta.ctime_nsec()) >= time
+    }
+}
+
+/// Open `path` without opening the file itself, which takes no permission on it.
+///
+/// This is `O_PATH`, so a grant installs on `/dev/tty` where there is no
+/// controlling terminal. `std::fs::OpenOptions` masks custom flags with
+/// `!O_ACCMODE`, and musl counts `O_PATH` within `O_ACCMODE`, so on musl it
+/// drops the flag and the open degrades to a plain read.
+pub(crate) fn open_path(path: &Path, flags: libc::c_int) -> io::Result<OwnedFd> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    let flags = flags | libc::O_PATH | libc::O_CLOEXEC;
+    // SAFETY: `path` ends with a NUL, and a descriptor that is returned is
+    // owned from here on.
+    match unsafe { libc::open(path.as_ptr(), flags) } {
+        -1 => Err(io::Error::last_os_error()),
+        fd => Ok(unsafe { OwnedFd::from_raw_fd(fd) }),
     }
 }
 

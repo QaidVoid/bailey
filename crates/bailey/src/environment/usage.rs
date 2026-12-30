@@ -6,11 +6,14 @@ use std::fs::{self, File};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
 use crate::workspace::open_directory;
-use crate::workspace::tree::{Node, names, open_within};
+use crate::workspace::tree::{Node, names, open_path, open_within};
+
+/// How a directory of the user's own is named before its mode is looked at.
+const OWN: libc::c_int = libc::O_DIRECTORY | libc::O_NOFOLLOW;
 
 /// The bytes on disk of everything in `dirs`.
 ///
@@ -46,7 +49,7 @@ pub(super) fn has_others(dirs: &[&Path]) -> bool {
 /// Delete `dir` and everything in it, whatever its directories allow, unless
 /// something is mounted there. Nothing being there is what was asked for.
 pub(crate) fn erase(dir: &Path) -> io::Result<()> {
-    let root = match open_named(dir).and_then(|named| let_in(named, 0o700)) {
+    let root = match open_path(dir, OWN).and_then(|named| let_in(named, 0o700)) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         root => root?,
     };
@@ -88,15 +91,7 @@ fn unlink(dir: &File, name: &OsStr, flags: libc::c_int) -> io::Result<()> {
 /// mode keeps them out: an agent may change the modes of the project's root and
 /// of its home.
 pub(super) fn open_own(dir: &Path) -> io::Result<File> {
-    let_in(open_named(dir)?, 0o500)
-}
-
-fn open_named(dir: &Path) -> io::Result<OwnedFd> {
-    let named = File::options()
-        .read(true)
-        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(dir)?;
-    Ok(named.into())
+    let_in(open_path(dir, OWN)?, 0o500)
 }
 
 /// Open the directory that `named` names for reading. Its owner gets every

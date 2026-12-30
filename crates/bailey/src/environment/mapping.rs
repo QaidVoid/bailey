@@ -11,7 +11,7 @@ use std::io::{self, PipeWriter, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::linux::net::SocketAddrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -22,7 +22,7 @@ use super::keep_only;
 use crate::backend::cgroup::peer_uid;
 use crate::backend::idmap::{Ids, Range};
 use crate::backend::privileges::{Capability, hold_here};
-use crate::workspace::tree::open_within;
+use crate::workspace::tree::{open_path, open_within};
 
 /// The name of the service's socket, which only the environment's own network
 /// namespace has.
@@ -169,10 +169,7 @@ fn listen(mut caller: &UnixStream) -> io::Result<String> {
 /// The map is opened before the namespace is looked at: what it belongs to is
 /// settled then, and a process can only move further in.
 fn write_map(kind: Kind, process: u32, uid: u32, own: u32, lines: &[Line]) -> io::Result<()> {
-    let dir = File::options()
-        .read(true)
-        .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
-        .open(format!("/proc/{process}"))?;
+    let dir = open_path(Path::new(&format!("/proc/{process}")), libc::O_DIRECTORY)?.into();
     let within = |name: &str, flags| open_within(&dir, Path::new(name), flags).map(File::from);
     let mut map = within(kind.file(), libc::O_WRONLY)?;
     if !created_here(&dir, uid)? {

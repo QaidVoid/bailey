@@ -1,8 +1,7 @@
 //! The Landlock ruleset a policy becomes.
 
 use std::io;
-use std::os::fd::{FromRawFd, OwnedFd};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use enumflags2::BitFlags;
 use landlock::{
@@ -14,6 +13,7 @@ use crate::backend::enforce::broker::landlock_abi_of;
 use crate::backend::report::RunReport;
 use crate::backend::world::World;
 use crate::policy::{self, Egress, Policy};
+use crate::workspace::tree::open_path;
 
 /// Landlock ABI the backend targets. Best-effort compatibility degrades this
 /// gracefully on older kernels.
@@ -35,33 +35,6 @@ pub(crate) const ABI_SOCKET_CONNECT: u32 = 9;
 /// written for the connect list.
 pub(crate) const CONNECT_SKIP_REASON: &str = "needs Landlock ABI 9 (Linux 7.1); any socket the target can reach by path \
      can be connected to";
-
-/// Open a granted path for Landlock without opening the file itself.
-///
-/// `O_PATH` names the path while performing no device open and requiring no
-/// permission on the file, which is what lets a grant install on `/dev/tty`
-/// where there is no controlling terminal, and on anything unreadable.
-///
-/// Written against `libc::open` rather than `landlock::PathFd::new`, which
-/// opens through `std::fs::OpenOptions`: that masks custom flags with
-/// `!O_ACCMODE`, and musl counts `O_PATH` within `O_ACCMODE`, so the flag is
-/// dropped and the open degrades to a plain read. Both shipped binaries are
-/// musl, where that failed every run with an unopenable grant.
-fn open_grant(path: &Path) -> io::Result<OwnedFd> {
-    let raw = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("grant holds a nul byte: {}", path.display()),
-        )
-    })?;
-    // SAFETY: `raw` is a valid nul-terminated string, and the returned
-    // descriptor, when non-negative, is owned from here on.
-    let fd = unsafe { libc::open(raw.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-}
 
 /// The Landlock rules derived from a policy, owned so it can move into the
 /// `pre_exec` closure.
@@ -220,7 +193,7 @@ impl LandlockPlan {
 
         let mut created = ruleset.create().map_err(landlock_err)?;
         for (path, access) in &self.filesystem {
-            match open_grant(path) {
+            match open_path(path, 0) {
                 Ok(fd) => {
                     created = created
                         .add_rule(PathBeneath::new(fd, *access))
@@ -305,7 +278,7 @@ impl LandlockPlan {
                     format!("could not grant {}: {error}", path.display()),
                 )
             };
-            let file = match open_grant(path) {
+            let file = match open_path(path, 0) {
                 Ok(fd) => std::fs::File::from(fd),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     report.note(format!(
@@ -412,6 +385,9 @@ fn landlock_err(err: impl std::fmt::Display) -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    use std::os::fd::OwnedFd;
+    use std::path::Path;
+
     use super::*;
     use crate::policy::{Access, DeviceRule, FsRule};
 
@@ -447,7 +423,7 @@ mod tests {
 
     #[test]
     fn grant_descriptors_are_path_only() {
-        let fd = open_grant(Path::new("/dev/null")).expect("a grant opens");
+        let fd = open_path(Path::new("/dev/null"), 0).expect("a grant opens");
         assert_path_only(&fd);
     }
 
@@ -460,7 +436,7 @@ mod tests {
         if !Path::new("/dev/tty").exists() {
             return;
         }
-        let fd = open_grant(Path::new("/dev/tty")).expect("a tty grant installs");
+        let fd = open_path(Path::new("/dev/tty"), 0).expect("a tty grant installs");
         assert_path_only(&fd);
     }
 
