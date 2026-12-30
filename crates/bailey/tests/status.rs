@@ -153,9 +153,11 @@ fn a_report_goes_to_a_descriptor_and_not_to_the_target() {
         command.args(start).args(["--report", "fd:9", "/bin/sh"]);
         command.args(["-c", "echo out; echo no 2>/dev/null >&9"]);
         unsafe {
-            command.pre_exec(move || match libc::dup2(fd, 9) {
-                9 => Ok(()),
-                _ => Err(std::io::Error::last_os_error()),
+            command.pre_exec(move || {
+                match libc::dup2(fd, 9) == 9 && libc::fcntl(9, libc::F_SETFD, 0) == 0 {
+                    true => Ok(()),
+                    false => Err(std::io::Error::last_os_error()),
+                }
             });
         }
         let output = command.output().unwrap();

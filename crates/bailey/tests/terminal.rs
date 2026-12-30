@@ -577,7 +577,9 @@ fn a_process_left_behind_reads_nothing_of_the_user() {
         PROMPT,
     );
     assert!(!read.contains("for my"), "{read}");
-    shell.step("bailey env remove --force work\n", PROMPT);
+    shell.step("bailey env stop work\n", PROMPT);
+    let gone = shell.step("bailey env remove --force work\n", PROMPT);
+    assert!(gone.contains("removed `work`"), "{gone}");
 }
 
 /// A shell names the job it resumes before that has the terminal, so a ^C typed
