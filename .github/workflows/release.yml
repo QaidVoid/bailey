@@ -72,6 +72,11 @@ jobs:
           CC_aarch64_unknown_linux_musl: musl-gcc
         run: cargo build --release --locked --target ${{ matrix.target }} -p bailey -p bailey-broker
 
+      - name: Start a sandbox with the binary that ships
+        run: |
+          sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
+          target/${{ matrix.target }}/release/bailey run /usr/bin/true
+
       - name: Generate the completions and the man page
         run: |
           bailey=target/${{ matrix.target }}/release/bailey

@@ -215,9 +215,9 @@ jobs:
 
   # The shipped binaries are musl, where the same source behaves differently:
   # std drops `O_PATH` from a custom open flag because musl's `O_ACCMODE`
-  # contains its bit, which no glibc run can observe (issue #32). The
-  # integration tests stay on the host job, since what they exercise is the
-  # runner's sandbox rather than anything that varies by target.
+  # contains its bit, which no glibc run can observe (issue #32), and musl does
+  # not name every mount flag. So the whole suite runs on this target too, with
+  # the user namespaces that Ubuntu's AppArmor withholds by default.
   musl:
     runs-on: ubuntu-24.04
     steps:
@@ -232,18 +232,31 @@ jobs:
           key: musl
 
       # The broker's TLS stack builds C through cc, which needs a musl compiler.
-      - name: Install the musl toolchain
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Install the musl toolchain and what the tests drive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools passt nftables bubblewrap fish tmux vim zsh
+
+      - name: Allow user namespaces
+        run: sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Check everything compiles for the release target
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
         run: cargo check --all-targets --target x86_64-unknown-linux-musl
 
-      - name: Unit tests on the release target
+      - name: Build
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
-        run: cargo test --target x86_64-unknown-linux-musl --lib
+        run: cargo build --target x86_64-unknown-linux-musl
+
+      - name: Start a sandbox
+        run: target/x86_64-unknown-linux-musl/debug/bailey run /usr/bin/true
+
+      - name: Test
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: cargo test --target x86_64-unknown-linux-musl --no-fail-fast
 
   # The eBPF programs, checked for the BPF target.
   #
