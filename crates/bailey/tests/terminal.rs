@@ -580,6 +580,8 @@ fn a_process_left_behind_reads_nothing_of_the_user() {
     shell.step("bailey env remove --force work\n", PROMPT);
 }
 
+/// A shell names the job it resumes before that has the terminal, so a ^C typed
+/// then may be lost.
 #[test]
 fn a_session_has_job_control() {
     if !common::environments() {
@@ -596,7 +598,7 @@ fn a_session_has_job_control() {
     let stopped = shell.step("\x1a", "$ ");
     assert!(stopped.contains("Stopped"), "{stopped}");
     shell.step("fg\n", "sleep 60'\r\n");
-    shell.step("\x03", "$ ");
+    shell.insist("\x03", "$ ");
     let suspended = shell.step("suspend\n", PROMPT);
     assert!(suspended.contains("Stopped"), "{suspended}");
     shell.step("fg\n", "$ ");
